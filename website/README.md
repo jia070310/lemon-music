@@ -1,8 +1,8 @@
 # 柠檬音乐 · 产品介绍静态站
 
-中英双语单页介绍站，无构建依赖。对标 Songloft / Subsonic 类产品站，展示自托管、音源插件、Subsonic 与飞牛 / Docker 部署。
+中英双语单页介绍站，无构建依赖。展示自托管本地曲库、播客 / 电台、Subsonic 与飞牛 / Docker 部署。
 
-插件规范 / 教程 / 示例入口在页面 **`#plugins`**，链到仓库 `docs/plugin-spec.md`、`docs/plugin-tutorial.md`、`docs/plugin-examples/`。
+插件商店与规范入口在页面 **`#plugins`**，链到公开仓库 `docs/plugin-spec.md`、`docs/plugin-tutorial.md`、`docs/plugin-examples/`。
 
 ## 在线浏览
 
