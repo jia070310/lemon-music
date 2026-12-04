@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const root = path.resolve(__dirname, '..')
 const fnpackPath = path.join(root, 'fnpack.json')
-const repo = 'jia070310/lemon-muisc'
+const repo = 'jia070310/lemon-music'
 const appName = 'lemon-music'
 
 function arg(name, fallback = undefined) {
