@@ -8,7 +8,9 @@
 
 GitHub Pages（推送 `main` 且改动 `website/` 后自动部署）：
 
-**https://jia070310.github.io/lemon-muisc/** · [插件章节](https://jia070310.github.io/lemon-muisc/#plugins)
+**https://jia070310.github.io/lemon-music/** · [插件章节](https://jia070310.github.io/lemon-music/#plugins)
+
+> 仓库私有化后旧地址 `jia070310.github.io/lemon-muisc` 的 Pages 已不可用；介绍站改由公开仓 `lemon-music` 部署。
 
 ## 本地预览
 
