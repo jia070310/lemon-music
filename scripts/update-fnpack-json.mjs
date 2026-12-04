@@ -104,7 +104,7 @@ const base = {
   apps: {
     [appName]: {
       display_name: '柠檬音乐',
-      desc: '<b>多平台搜歌、本地音乐库、网络电台、标签整理与高品质下载</b>。兼容落雪、澜音、MusicFree、BakaMusic 音源插件，浏览器内完成找歌 → 试听 → 下载 → 整理。<br><br><b>亮点</b><br>· 搜索：酷我 / 酷狗 / QQ / 网易云 / 咪咕等（依导入脚本）；FLAC · Hi-Res · 母带，支持批量下载<br>· 音乐库：每日推荐（本地+平台混搭）、推荐歌单、漫游播放<br>· 电台：拟物收音机、我的收藏、Radio Browser 公共目录与搜索<br>· 文件管理：标签编辑、清理、伪 FLAC 检测、按歌手整理<br>· 播放：全屏逐字歌词、频谱与风格配色<br><br><b>依赖</b>：应用中心 <b>Node.js v22</b>。目录可在安装向导或「访问权限」中指定；卸载可选保留配置。<br><br><b>免责声明</b>：仅供个人合法使用，请遵守当地法律与平台条款。',
+      desc: "<b>本地音乐库、标签整理、播放、播客与网络电台</b>。支持 Subsonic / OpenSubsonic 与柠檬开放 API，第三方播放器可连本机曲库与播客。<br><br><b>亮点</b><br>· 音乐库：扫库、每日推荐、推荐歌单、漫游<br>· 播客 / 电台：订阅收听、拟物收音机、Radio Browser<br>· 文件：标签编辑、清理、伪 FLAC 检测、按歌手整理<br>· 播放：全屏逐字歌词、频谱与风格配色<br><br><b>依赖</b>：应用中心 <b>Node.js v22</b>。目录可在安装向导或「访问权限」中指定；卸载可选保留配置。<br><br><b>免责声明</b>：仅供个人合法使用，请遵守当地法律与平台条款。",
       platform: ['x86', 'arm'],
       categories: ['影音娱乐'],
       icon_url: './icon.png',
@@ -174,3 +174,4 @@ if (versions.length > keep) {
 
 fs.writeFileSync(fnpackPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8')
 console.log(`updated ${fnpackPath} → ${version} (kept ${Object.keys(doc.apps[appName].releases).length} releases)`)
+
