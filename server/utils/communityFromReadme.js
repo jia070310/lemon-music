@@ -10,7 +10,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..')
 
-const REPO = 'jia070310/lemon-muisc'
+const REPO = 'jia070310/lemon-music'
 const BRANCH = 'main'
 const README_RAW = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/README.md`
 const README_API = `https://api.github.com/repos/${REPO}/contents/README.md?ref=${BRANCH}`
