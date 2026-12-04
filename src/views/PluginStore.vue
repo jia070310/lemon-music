@@ -45,7 +45,9 @@
       <div v-if="onlineLoading && !onlinePlugins.length" class="empty">正在拉取插件目录…</div>
       <p v-else-if="onlineError" class="banner error soft">{{ onlineError }}</p>
       <div v-else-if="!onlinePlugins.length" class="empty">
-        在线目录暂无条目（若刚推送 GitHub，点刷新；或确认本机 plugin-packs/catalog.json 已有插件）
+        {{ (online.value?.plugins || []).length
+          ? '目录中的插件均已在本机安装（有新版本时会出现在此处）'
+          : '在线目录暂无条目（若刚推送 GitHub，点刷新；或确认本机 plugin-packs/catalog.json 已有插件）' }}
       </div>
       <ul v-else class="plugin-list">
         <li v-for="p in onlinePlugins" :key="'online-' + p.id" class="plugin-card card">
@@ -195,7 +197,16 @@ const online = ref(null)
 
 const plugins = computed(() => catalog.value?.plugins || [])
 const capabilities = computed(() => catalog.value?.capabilities || [])
-const onlinePlugins = computed(() => online.value?.plugins || [])
+/** 在线目录：已装本机的隐藏；仅「可更新」仍露出 */
+const onlinePlugins = computed(() => {
+  const list = online.value?.plugins || []
+  const localIds = new Set(plugins.value.map((p) => p.id).filter(Boolean))
+  return list.filter((p) => {
+    const installed = Boolean(p.installed) || localIds.has(p.id)
+    if (!installed) return true
+    return Boolean(p.updateAvailable)
+  })
+})
 const onlineMeta = computed(() => {
   if (!online.value) return null
   return {
