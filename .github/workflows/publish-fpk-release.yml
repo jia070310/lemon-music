@@ -243,5 +243,6 @@ jobs:
             echo "fnpack.json unchanged"
           else
             git commit -m "chore: update fnpack.json for v${VERSION}"
-            git push origin HEAD:${{ github.ref_name }}
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
           fi
