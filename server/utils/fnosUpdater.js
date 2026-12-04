@@ -61,12 +61,12 @@ export function isFnOSHost() {
 
 /**
  * 应用内静默升级开关。
- * 默认开启；仅当显式设为 0/false/off/no 时关闭。
+ * 默认关闭；仅当显式设为 1/true/on/yes 时开启。
  */
 export function isInAppUpdateAllowed() {
   const raw = String(process.env.LEMON_ALLOW_INAPP_UPDATE || '').trim().toLowerCase()
-  if (!raw) return true
-  return !['0', 'false', 'off', 'no'].includes(raw)
+  if (!raw) return false
+  return ['1', 'true', 'on', 'yes'].includes(raw)
 }
 
 function delay(ms) {
