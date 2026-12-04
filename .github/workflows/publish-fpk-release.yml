@@ -1,4 +1,5 @@
-# Build FPK and publish GitHub Release for the current manifest version.
+# Build signed FPK on Linux (GitHub Actions) and publish GitHub Release.
+# Windows fnpack 1.3.3 has known pack bugs — do not sign-pack on Windows.
 # Trigger: Actions → Publish FPK Release → Run workflow
 # Public docs (README / release notes) must not mention this trigger.
 
@@ -6,6 +7,11 @@ name: Publish FPK Release
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and replace FPK assets even if the release already exists
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -27,25 +33,34 @@ jobs:
       - name: Resolve version
         id: ver
         run: |
-          VERSION="$(awk -F= '/^version/{gsub(/ /,"",$2); print $2; exit}' fpk/manifest)"
+          VERSION="$(awk -F= '/^version/{gsub(/ /,"",$2); gsub(/\r/,"",$2); print $2; exit}' fpk/manifest | tr -d '\r')"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Skip if release exists
+      - name: Decide whether to build
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
+          FORCE="${{ inputs.force }}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Release $TAG already exists"
+            if [ "$FORCE" = "true" ]; then
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              echo "mode=rebuild" >> "$GITHUB_OUTPUT"
+              echo "Force rebuild of existing release $TAG"
+            else
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "mode=exists" >> "$GITHUB_OUTPUT"
+              echo "Release $TAG already exists (pass force=true to rebuild)"
+            fi
           else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "mode=create" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Sync README from release notes
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.mode == 'create'
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           NOTES="fpk/release-notes-v${VERSION}.md"
@@ -73,7 +88,7 @@ jobs:
           cp -f "$NOTES" docs/github-release.md
 
       - name: Commit README sync
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.mode == 'create'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -86,14 +101,14 @@ jobs:
           fi
 
       - name: Setup Node.js
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
       - name: Install fnpack
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.skip != 'true'
         run: |
           curl -fsSL "https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-amd64" -o fnpack
           echo "1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e  fnpack" | sha256sum -c -
@@ -101,7 +116,7 @@ jobs:
           sudo mv fnpack /usr/local/bin/fnpack
 
       - name: Prepare developer signing cert
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.skip != 'true'
         env:
           FNPACK_DEVELOPER_KEY: ${{ secrets.FNPACK_DEVELOPER_KEY }}
           FNPACK_DEVELOPER_CRT: ${{ secrets.FNPACK_DEVELOPER_CRT }}
@@ -119,7 +134,7 @@ jobs:
           rm -f "$RUNNER_TEMP/developer.key" "$RUNNER_TEMP/developer.crt"
 
       - name: Build frontend and stage native app
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.skip != 'true'
         run: |
           npm ci
           npm run build
@@ -139,7 +154,7 @@ jobs:
 
       # 日活密钥只经 Actions Secrets 打进包内 .env，不进公开源码
       - name: Inject DAU env into FPK app
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.skip != 'true'
         env:
           LEMON_DAU_URL: ${{ secrets.LEMON_DAU_URL }}
           LEMON_DAU_TOKEN: ${{ secrets.LEMON_DAU_TOKEN }}
@@ -152,8 +167,8 @@ jobs:
           chmod 600 fpk/app/dau.release.env
           echo "DAU env written to fpk/app/dau.release.env"
 
-      - name: Build FPK
-        if: steps.guard.outputs.exists != 'true'
+      - name: Build signed FPK
+        if: steps.guard.outputs.skip != 'true'
         id: build
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
@@ -178,12 +193,18 @@ jobs:
               ls -la fpk lemon-music.fpk 2>/dev/null || true
               exit 1
             fi
+            # 签名自检：无 META-INF 即未签上
+            if ! tar -tzf "$FPK" | grep -q '^META-INF/signature.json$'; then
+              echo "FPK missing META-INF/signature.json — signing failed for $PLATFORM" >&2
+              tar -tzf "$FPK" | grep META-INF || true
+              exit 1
+            fi
             mv "$FPK" "lemon-music-${VERSION}-${PLATFORM}.fpk"
             ls -lh "lemon-music-${VERSION}-${PLATFORM}.fpk"
           done
 
       - name: Create release and upload
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -208,7 +229,7 @@ jobs:
             --clobber --repo "${{ github.repository }}"
 
       - name: Update fnpack.json (FnDepot V2)
-        if: steps.guard.outputs.exists != 'true'
+        if: steps.guard.outputs.skip != 'true'
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           node scripts/update-fnpack-json.mjs \

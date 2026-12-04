@@ -232,7 +232,9 @@ try {
 
     Set-Location $FpkDir
     Write-Host ">>> fnpack build ($platform)" -ForegroundColor Cyan
-    # fnpack 1.3.3+：已 import 开发者证书时自动签名；可用 --key/--cert 显式指定，或 --nosign 跳过。
+    # 正式签名发布请用 GitHub Actions（scripts/publish-fpk-release.ps1 → Publish FPK Release）。
+    # Windows fnpack 1.3.3 打包有已知 bug；本机 tools/fnpack.exe 多为 1.2.3，无法签名。
+    # Linux CI：import Secrets 里的开发者证书后 fnpack build 会自动签名。
     & $fnpackPath build
 
     $fpk = Join-Path $FpkDir "lemon-music.fpk"

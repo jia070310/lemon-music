@@ -1,14 +1,17 @@
-# Pack FPK on this machine and upload GitHub Release. Requires: gh auth, fnpack.
+# Publish signed FPK via GitHub Actions (Linux fnpack 1.3.3 + developer cert).
+# Windows local fnpack cannot reliably sign-pack — this script only dispatches CI.
+# Requires: gh auth login; repo Secrets FNPACK_DEVELOPER_KEY / FNPACK_DEVELOPER_CRT.
 
 param(
-  [switch]$SkipBuild,
-  [switch]$SkipFrontendBuild
+  [switch]$Force,
+  [switch]$SkipWait,
+  [string]$Repo = "jia070310/lemon-music",
+  [string]$Ref = ""
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$FpkDir = Join-Path $Root "fpk"
-$ManifestPath = Join-Path $FpkDir "manifest"
+$ManifestPath = Join-Path $Root "fpk\manifest"
 
 $env:Path = "C:\Tools\gh\bin;C:\Program Files\GitHub CLI;C:\Program Files\Git\cmd;C:\Tools\nodejs;" + $env:Path
 
@@ -22,75 +25,50 @@ $version = "0.0.0"
 $m = Select-String -Path $ManifestPath -Pattern '^\s*version\s*=\s*(.+)\s*$' | Select-Object -First 1
 if ($m) { $version = $m.Matches[0].Groups[1].Value.Trim() }
 $tag = "v$version"
-$x86 = Join-Path $FpkDir "lemon-music-$version-x86.fpk"
-$arm = Join-Path $FpkDir "lemon-music-$version-arm.fpk"
 
-if (-not $SkipBuild) {
-  Write-Host ">>> local fpk:build then pack" -ForegroundColor Cyan
-  $build = Join-Path $PSScriptRoot "build-fpk.ps1"
-  $args = @()
-  if ($SkipFrontendBuild) { $args += "-SkipFrontendBuild" }
-  & $build @args
-  if ($LASTEXITCODE -ne 0) { throw "fpk:build failed" }
+if (-not $Ref) {
+  $Ref = (git -C $Root rev-parse --abbrev-ref HEAD).Trim()
+  if (-not $Ref -or $Ref -eq "HEAD") { $Ref = "main" }
 }
 
-foreach ($p in @($x86, $arm)) {
-  if (-not (Test-Path $p)) { throw "missing pack: $p" }
+$forceFlag = if ($Force) { "true" } else { "false" }
+Write-Host ">>> dispatch Publish FPK Release on $Repo@$Ref (version $version, force=$forceFlag)" -ForegroundColor Cyan
+Write-Host "    Signing runs on GitHub Actions (Linux). Local Windows pack is not used." -ForegroundColor Yellow
+
+gh workflow run "Publish FPK Release" --repo $Repo --ref $Ref -f "force=$forceFlag"
+if ($LASTEXITCODE -ne 0) { throw "workflow dispatch failed" }
+
+if ($SkipWait) {
+  Write-Host "Dispatched. Watch: https://github.com/$Repo/actions"
+  exit 0
 }
 
-$notes = Join-Path $FpkDir "release-notes-$tag.md"
-if (-not (Test-Path $notes)) { $notes = Join-Path $Root "docs\github-release.md" }
-if (-not (Test-Path $notes)) { $notes = Join-Path $Root "docs\RELEASE-NOTES.md" }
+Write-Host ">>> waiting for workflow run..." -ForegroundColor Cyan
+Start-Sleep -Seconds 3
+$runJson = gh run list --repo $Repo --workflow "Publish FPK Release" --limit 1 --json databaseId,status,url,createdAt,headBranch
+if ($LASTEXITCODE -ne 0) { throw "gh run list failed" }
+$run = ($runJson | ConvertFrom-Json)[0]
+if (-not $run) { throw "no workflow run found" }
+$runId = $run.databaseId
+Write-Host "    run $runId $($run.url)"
 
-Set-Location $Root
-$remote = (git remote get-url origin).Trim()
-if ($remote -notmatch "jia070310/lemon-music") {
-  Write-Host ">>> origin is $remote (expected lemon-music)" -ForegroundColor Yellow
-}
-
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-git rev-parse --verify "refs/tags/$tag" 2>$null | Out-Null
-$tagExists = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = $prevEap
-if ($tagExists) {
-  Write-Host ">>> git tag $tag already exists"
-} else {
-  git tag $tag
-  git push origin $tag
-  if ($LASTEXITCODE -ne 0) { throw "git push tag failed" }
-}
-
-$repo = "jia070310/lemon-music"
-# gh 在 release 不存在时会写 stderr；Stop 模式下会被当成终止错误
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-gh release view $tag --repo $repo 2>$null | Out-Null
-$releaseExists = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = $prevEap
-if ($releaseExists) {
-  Write-Host ">>> updating GitHub Release $tag"
-  gh release edit $tag --title "柠檬音乐 $tag" --notes-file $notes --repo $repo
-} else {
-  Write-Host ">>> creating GitHub Release $tag"
-  gh release create $tag --title "柠檬音乐 $tag" --notes-file $notes --repo $repo
-}
-
-gh release upload $tag $x86 $arm --clobber --repo $repo
-
-Write-Host ">>> update fnpack.json (FnDepot V2)" -ForegroundColor Cyan
-node (Join-Path $PSScriptRoot "update-fnpack-json.mjs") --version $version --x86 $x86 --arm $arm
-if ($LASTEXITCODE -ne 0) { throw "update-fnpack-json failed" }
-git add fnpack.json
-git diff --cached --quiet
+gh run watch $runId --repo $Repo --exit-status
 if ($LASTEXITCODE -ne 0) {
-  git commit -m "chore: update fnpack.json for v$version"
-  if ($LASTEXITCODE -ne 0) { throw "git commit fnpack.json failed" }
-  git push origin HEAD
-  if ($LASTEXITCODE -ne 0) { throw "git push fnpack.json failed" }
-} else {
-  Write-Host ">>> fnpack.json unchanged"
+  gh run view $runId --repo $Repo --log-failed 2>&1 | Select-Object -Last 80 | Out-Host
+  throw "Publish FPK Release failed (run $runId)"
 }
 
-Write-Host "Done: https://github.com/jia070310/lemon-music/releases/tag/$tag" -ForegroundColor Green
-Write-Host "FnDepot source: https://github.com/jia070310/lemon-music" -ForegroundColor Green
+Write-Host ">>> verify signed assets on $tag" -ForegroundColor Cyan
+$tmp = Join-Path $env:TEMP "lemon-fpk-sign-check"
+if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+New-Item -ItemType Directory -Path $tmp | Out-Null
+gh release download $tag --repo $Repo -p "lemon-music-$version-x86.fpk" -D $tmp --clobber
+if ($LASTEXITCODE -ne 0) { throw "download release asset failed" }
+$fpk = Join-Path $tmp "lemon-music-$version-x86.fpk"
+$listing = & tar -tzf $fpk 2>&1 | Out-String
+if ($listing -notmatch "META-INF/signature.json") {
+  throw "uploaded FPK is missing META-INF/signature.json (unsigned)"
+}
+Write-Host "Signed OK: META-INF/signature.json present" -ForegroundColor Green
+Write-Host "Done: https://github.com/$Repo/releases/tag/$tag" -ForegroundColor Green
+Write-Host "FnDepot source: https://github.com/$Repo" -ForegroundColor Green

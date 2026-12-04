@@ -80,7 +80,7 @@ jobs:
       - name: Build FPK
         id: build
         run: |
-          VERSION="$(awk -F= '/^version/{gsub(/ /,"",$2); print $2; exit}' fpk/manifest)"
+          VERSION="$(awk -F= '/^version/{gsub(/ /,"",$2); gsub(/\r/,"",$2); print $2; exit}' fpk/manifest | tr -d '\r')"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Building FPK for version ${VERSION}"
           find fpk/cmd -type f -exec chmod +x {} +
@@ -102,6 +102,11 @@ jobs:
             else
               echo "lemon-music.fpk not found after fnpack"
               ls -la fpk lemon-music.fpk 2>/dev/null || true
+              exit 1
+            fi
+            if ! tar -tzf "$FPK" | grep -q '^META-INF/signature.json$'; then
+              echo "FPK missing META-INF/signature.json — signing failed for $PLATFORM" >&2
+              tar -tzf "$FPK" | grep META-INF || true
               exit 1
             fi
             mv "$FPK" "lemon-music-${VERSION}-${PLATFORM}.fpk"
