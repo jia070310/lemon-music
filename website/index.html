@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0b0b0c" />
+  <meta name="description" content="柠檬音乐 · Lemon Music — self-hosted music server for fnOS, Docker, and Subsonic clients." />
+  <title>柠檬音乐 · 自托管个人音乐服务器</title>
+  <link rel="icon" href="assets/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="assets/favicon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700&family=Noto+Sans+SC:wght@400;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top">
+        <img src="assets/logo.png" width="36" height="36" alt="" />
+        <span data-i18n="brand">柠檬音乐</span>
+      </a>
+      <button
+        type="button"
+        class="nav-toggle"
+        id="nav-toggle"
+        aria-expanded="false"
+        data-i18n-aria="menuOpen"
+        aria-label="打开菜单"
+      >
+        <span></span><span></span><span></span>
+      </button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="#features" data-i18n="navFeatures">能力</a>
+        <a href="#plugins" data-i18n="navPlugins">插件</a>
+        <a href="#gallery" data-i18n="navGallery">界面</a>
+        <a href="#deploy" data-i18n="navDeploy">部署</a>
+        <a href="#protocol" data-i18n="navProtocol">协议</a>
+      </nav>
+      <div class="nav-actions">
+        <button type="button" class="btn btn-lang" id="lang-toggle" data-i18n="langSwitch" data-i18n-aria="langSwitchAria" aria-label="切换到英文">EN</button>
+        <a class="btn btn-ghost nav-github" href="https://github.com/jia070310/lemon-muisc" rel="noopener noreferrer" data-i18n="navGithub">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap">
+        <div class="hero-copy">
+          <p class="hero-brand"><span data-i18n="heroBrand">柠檬音乐</span></p>
+          <h1 data-i18n="heroTitle">你的音乐，你的服务器</h1>
+          <p class="hero-lead" data-i18n="heroLead">
+            面向飞牛 NAS、Docker 与自托管的 Web 音乐工具：本地曲库、音源插件、网络电台，亦可作为 Subsonic / OpenSubsonic 服务端。
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="https://github.com/jia070310/lemon-muisc/releases" rel="noopener noreferrer" data-i18n="heroCtaPrimary">查看 Releases</a>
+            <a class="btn btn-ghost" href="https://github.com/jia070310/lemon-muisc#快速开始本地开发" rel="noopener noreferrer" data-i18n="heroCtaSecondary">快速开始</a>
+          </div>
+          <p class="hero-note" data-i18n="heroNote">空壳软件，不内置任何在线音源与版权曲库。</p>
+        </div>
+        <figure class="hero-visual">
+          <img
+            src="assets/shot-player.png"
+            width="1280"
+            height="720"
+            alt="Lemon Music fullscreen player with lyrics and spectrum"
+            fetchpriority="high"
+          />
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="wrap">
+        <header class="section-head reveal">
+          <p class="eyebrow" data-i18n="featuresEyebrow">核心能力</p>
+          <h2 data-i18n="featuresTitle">为自托管而生的音乐工作台</h2>
+        </header>
+
+        <article class="feature reveal">
+          <div class="feature-copy">
+            <h3 data-i18n="featLibraryTitle">本地音乐库</h3>
+            <p data-i18n="featLibraryBody">扫描多路径曲库，每日推荐、收藏与歌单与 Web / App 同步；热更新与增量检查可按 NAS 性能开关。</p>
+          </div>
+          <figure class="feature-media">
+            <img src="assets/shot-library.png" width="960" height="600" alt="" loading="lazy" />
+          </figure>
+        </article>
+
+        <article class="feature feature--flip reveal">
+          <div class="feature-copy">
+            <h3 data-i18n="featSearchTitle">发现与高品质下载</h3>
+            <p data-i18n="featSearchBody">导入落雪 / 澜音 / MusicFree / BakaMusic 兼容脚本后搜歌试听；支持 FLAC · Hi-Res · 母带，批量下载与假无损校验。在线能力将收拢为可导入的柠檬插件（见下方插件规范）。</p>
+          </div>
+          <figure class="feature-media">
+            <img src="assets/shot-discover.jpg" width="960" height="600" alt="" loading="lazy" />
+          </figure>
+        </article>
+
+        <article class="feature reveal">
+          <div class="feature-copy">
+            <h3 data-i18n="featRadioTitle">网络电台</h3>
+            <p data-i18n="featRadioBody">拟物收音机、我的电台，以及 Radio Browser 公共目录（热门 / 国内）；收藏与 Subsonic Internet Radio 同步。</p>
+          </div>
+          <figure class="feature-media">
+            <img src="assets/shot-radio.png" width="960" height="600" alt="" loading="lazy" />
+          </figure>
+        </article>
+
+        <article class="feature feature--flip reveal">
+          <div class="feature-copy">
+            <h3 data-i18n="featPodcastTitle">播客</h3>
+            <p data-i18n="featPodcastBody">粘贴 RSS 订阅、播放历史与最近更新；OpenSubsonic 播客协议与 Web 进度同源，箭头等客户端可续听。</p>
+          </div>
+          <figure class="feature-media">
+            <img src="assets/shot-podcast.png" width="960" height="600" alt="" loading="lazy" />
+          </figure>
+        </article>
+
+        <article class="feature reveal">
+          <div class="feature-copy">
+            <h3 data-i18n="featMoodTitle">情绪地图</h3>
+            <p data-i18n="featMoodBody">按 valence / arousal 坐标归类本地曲；概览卡片与标签一键进心情队列，也可通过 Subsonic 扩展 moodMap 拉取。</p>
+          </div>
+          <figure class="feature-media">
+            <img src="assets/shot-mood.png" width="960" height="600" alt="" loading="lazy" />
+          </figure>
+        </article>
+
+        <article class="feature feature--flip reveal">
+          <div class="feature-copy">
+            <h3 data-i18n="featFilesTitle">文件与标签</h3>
+            <p data-i18n="featFilesBody">批量改标签、查重、伪 FLAC 检测、按歌手整理；APE / DSD 等可转码流畅播放。</p>
+          </div>
+          <figure class="feature-media">
+            <img src="assets/shot-files.png" width="960" height="600" alt="" loading="lazy" />
+          </figure>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="plugins">
+      <div class="wrap">
+        <header class="section-head reveal">
+          <p class="eyebrow" data-i18n="pluginsEyebrow">扩展</p>
+          <h2 data-i18n="pluginsTitle">插件规范与示例</h2>
+          <p class="section-lead" data-i18n="pluginsLead">
+            核心可无在线音源运行。搜歌 / 发现 / 取链等将通过可导入的柠檬插件注册能力；官方音源大包一次还原全部在线功能。落雪等单源脚本协议不变。
+          </p>
+        </header>
+        <div class="deploy-grid">
+          <article class="deploy-item reveal">
+            <h3 data-i18n="pluginsSpecTitle">插件规范</h3>
+            <p data-i18n="pluginsSpecBody">能力清单、registerCapabilities、lemon-plugin.json、权限与沙箱（pluginApiVersion = 1）。</p>
+            <a class="btn btn-ghost" href="https://github.com/jia070310/lemon-muisc/blob/main/docs/plugin-spec.md" rel="noopener noreferrer" data-i18n="pluginsSpecCta">阅读规范</a>
+          </article>
+          <article class="deploy-item reveal">
+            <h3 data-i18n="pluginsTutorialTitle">编写教程</h3>
+            <p data-i18n="pluginsTutorialBody">如何导入、生命周期、与落雪脚本的区别；含 Hello 搜索示例说明。</p>
+            <a class="btn btn-ghost" href="https://github.com/jia070310/lemon-muisc/blob/main/docs/plugin-tutorial.md" rel="noopener noreferrer" data-i18n="pluginsTutorialCta">阅读教程</a>
+          </article>
+          <article class="deploy-item reveal">
+            <h3 data-i18n="pluginsExampleTitle">Hello 示例</h3>
+            <p data-i18n="pluginsExampleBody">最小只注册 onlineSearch 的示例包（lemon-plugin.json + index.js），可对照契约开发。</p>
+            <a class="btn btn-ghost" href="https://github.com/jia070310/lemon-muisc/tree/main/docs/plugin-examples/hello-search" rel="noopener noreferrer" data-i18n="pluginsExampleCta">查看示例</a>
+          </article>
+        </div>
+        <p class="hint reveal" style="margin-top:1.25rem;opacity:.75" data-i18n="pluginsNote">
+          加载器与设置「插件」页接线完成后即可在应用内导入；当前以文档与示例定稿契约。
+        </p>
+      </div>
+    </section>
+
+    <section class="section" id="gallery">
+      <div class="wrap">
+        <header class="section-head reveal">
+          <p class="eyebrow" data-i18n="galleryEyebrow">界面一览</p>
+          <h2 data-i18n="galleryTitle">日常主流程，一眼看清</h2>
+        </header>
+        <div class="gallery-track reveal">
+          <figure class="gallery-item">
+            <img src="assets/shot-library.png" width="640" height="480" alt="" loading="lazy" />
+            <figcaption data-i18n="galleryDaily">每日推荐</figcaption>
+          </figure>
+          <figure class="gallery-item">
+            <img src="assets/shot-discover.jpg" width="640" height="480" alt="" loading="lazy" />
+            <figcaption data-i18n="gallerySearch">发现</figcaption>
+          </figure>
+          <figure class="gallery-item">
+            <img src="assets/shot-radio.png" width="640" height="480" alt="" loading="lazy" />
+            <figcaption data-i18n="galleryRadio">柠檬电台</figcaption>
+          </figure>
+          <figure class="gallery-item">
+            <img src="assets/shot-podcast.png" width="640" height="480" alt="" loading="lazy" />
+            <figcaption data-i18n="galleryPodcast">播客</figcaption>
+          </figure>
+          <figure class="gallery-item">
+            <img src="assets/shot-mood.png" width="640" height="480" alt="" loading="lazy" />
+            <figcaption data-i18n="galleryMood">情绪地图</figcaption>
+          </figure>
+          <figure class="gallery-item">
+            <img src="assets/shot-files.png" width="640" height="480" alt="" loading="lazy" />
+            <figcaption data-i18n="galleryFiles">文件管理</figcaption>
+          </figure>
+          <figure class="gallery-item">
+            <img src="assets/shot-settings.png" width="640" height="480" alt="" loading="lazy" />
+            <figcaption data-i18n="gallerySettings">账号与 Subsonic</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="deploy">
+      <div class="wrap">
+        <header class="section-head reveal">
+          <p class="eyebrow" data-i18n="deployEyebrow">开始使用</p>
+          <h2 data-i18n="deployTitle">选择你的安装方式</h2>
+        </header>
+        <div class="deploy-grid">
+          <article class="deploy-item reveal">
+            <h3 data-i18n="deployFpkTitle">飞牛 FPK</h3>
+            <p data-i18n="deployFpkBody">原生应用，依赖应用中心 Node.js v22；FnDepot 可添加仓库自动更新。</p>
+            <a class="btn btn-ghost" href="https://github.com/jia070310/lemon-muisc/blob/main/docs/fpk-install.md" rel="noopener noreferrer" data-i18n="deployFpkCta">FPK 说明</a>
+          </article>
+          <article class="deploy-item reveal">
+            <h3 data-i18n="deployDockerTitle">Docker</h3>
+            <p data-i18n="deployDockerBody">拉取 ghcr 镜像即可；国内可用加速源。配置目录独立挂载，更新不丢数据。</p>
+            <a class="btn btn-ghost" href="https://github.com/jia070310/lemon-muisc/blob/main/docs/docker.md" rel="noopener noreferrer" data-i18n="deployDockerCta">Docker 文档</a>
+          </article>
+          <article class="deploy-item reveal">
+            <h3 data-i18n="deployLocalTitle">本地开发</h3>
+            <p data-i18n="deployLocalBody">Node.js 20+，clone 后 npm install && npm run dev，前后端默认 5174 / 7983。</p>
+            <a class="btn btn-ghost" href="https://github.com/jia070310/lemon-muisc#快速开始本地开发" rel="noopener noreferrer" data-i18n="deployLocalCta">仓库 README</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="protocol">
+      <div class="wrap">
+        <header class="section-head reveal">
+          <p class="eyebrow" data-i18n="protocolEyebrow">连接与客户端</p>
+          <h2 data-i18n="protocolTitle">开放协议，社区客户端</h2>
+        </header>
+        <div class="protocol-list reveal">
+          <div class="protocol-row">
+            <strong data-i18n="protocolApiTitle">柠檬开放 API</strong>
+            <span data-i18n="protocolApiBody">/api/v1 · Bearer 鉴权 · 建议带 X-Lemon-Client</span>
+          </div>
+          <div class="protocol-row">
+            <strong data-i18n="protocolSubsonicTitle">Subsonic / OpenSubsonic</strong>
+            <span data-i18n="protocolSubsonicBody">/rest · 曲库、播客、情绪地图与柠檬扩展</span>
+          </div>
+          <div class="protocol-row">
+            <strong data-i18n="protocolClientsTitle">社区客户端</strong>
+            <div>
+              <ul class="protocol-clients">
+                <li><a href="https://github.com/liangddyy/lemon-music-ios" rel="noopener noreferrer" data-i18n="protocolIos">iOS · lemon-music-ios</a></li>
+                <li><a href="https://github.com/zyhub/LMplayer" rel="noopener noreferrer" data-i18n="protocolAndroid">Android · LMplayer</a></li>
+                <li>
+                  <span data-i18n="protocolArrow">箭头音乐 · Subsonic 接入柠檬</span>
+                  · <a href="https://www.amcfy.com/" rel="noopener noreferrer" data-i18n="protocolArrowSite">官网</a>
+                  · <a href="https://github.com/amcfy-music/amcfy-music" rel="noopener noreferrer" data-i18n="protocolArrowRepo">仓库</a>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <div class="protocol-actions reveal">
+          <a class="btn btn-primary" href="https://github.com/jia070310/lemon-muisc/blob/main/docs/subsonic.md" rel="noopener noreferrer" data-i18n="protocolDocs">查看协议文档</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <div class="compliance reveal">
+          <h2 data-i18n="complianceTitle">合规与声明</h2>
+          <p data-i18n="complianceBody">
+            不内置、不分发任何受版权保护的音乐内容。请仅管理你合法拥有的资源，并遵守当地法律与各平台条款。音源脚本需自行导入，版权责任由使用者自负。本项目基于落雪音乐修改，采用 MIT License。
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-grid">
+      <div>
+        <div class="footer-brand">
+          <img src="assets/logo.png" width="32" height="32" alt="" />
+          <span data-i18n="brand">柠檬音乐</span>
+        </div>
+        <p class="footer-copy" style="margin:0" data-i18n="footerCopy">柠檬音乐 · 个人合法使用</p>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/jia070310/lemon-muisc" rel="noopener noreferrer" data-i18n="footerRepo">GitHub 仓库</a>
+        <a href="#plugins" data-i18n="footerPlugins">插件规范</a>
+        <a href="https://github.com/jia070310/lemon-muisc/blob/main/LICENSE" rel="noopener noreferrer" data-i18n="footerLicense">MIT License</a>
+        <span>
+          <span data-i18n="footerGroup">QQ 互动群</span>
+          ·
+          <span data-i18n="footerGroupNo">1群 1126326017 · 2群 1104393408</span>
+        </span>
+        <div class="footer-qq-qrs">
+          <figure>
+            <img src="assets/QQ1.png" width="120" height="120" alt="QQ group 1 QR" loading="lazy" />
+            <figcaption data-i18n="footerGroup1Cap">1群</figcaption>
+          </figure>
+          <figure>
+            <img src="assets/QQ2.PNG" width="120" height="120" alt="QQ group 2 QR" loading="lazy" />
+            <figcaption data-i18n="footerGroup2Cap">2群</figcaption>
+          </figure>
+        </div>
+      </div>
+      <div class="footer-tip">
+        <strong data-i18n="footerTip">赞赏支持</strong>
+        <img src="assets/tip-qr-wechat.png" width="280" height="350" alt="WeChat tip QR" loading="lazy" />
+        <p class="hint" data-i18n="footerTipHint">微信扫一扫，金额随意</p>
+      </div>
+      <p class="footer-copy">© Lemon Music · <a href="https://github.com/jia070310/lemon-muisc" rel="noopener noreferrer">jia070310/lemon-muisc</a></p>
+    </div>
+  </footer>
+
+  <script src="i18n.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

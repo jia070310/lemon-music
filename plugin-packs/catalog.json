@@ -1,0 +1,35 @@
+{
+  // 插件商店在线目录（托管于 GitHub main）
+  // 应用会拉取本文件；zipUrl 写 GitHub 原始链即可，下载时自动套加速器
+  // 字段说明：
+  //   id / name / version / description  — 展示与版本比较
+  //   capabilities                      — 可选，能力标签
+  //   badge                             — 可选，商店角标文案
+  //   zipUrl                            — 必填，插件 zip 直链
+  //   homepage                          — 可选
+  // 更新流程：改源码 → 重打 plugin-packs/<id>.zip → 改 version/updatedAt → 推送 main
+  "version": 1,
+  "updatedAt": "2026-12-04",
+  "plugins": [
+    {
+      // 官方预置：播客（应用内也可一键启用）
+      "id": "lemon.podcast",
+      "name": "播客",
+      "version": "1.0.0",
+      "description": "订阅与收听播客（官方预置亦可一键启用；此包供独立导入/更新）",
+      "capabilities": ["podcast"],
+      "badge": "官方预置",
+      "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/lemon.podcast.zip"
+    },
+    {
+      // 官方预置：网络电台
+      "id": "lemon.radio",
+      "name": "网络电台",
+      "version": "1.0.0",
+      "description": "收听网络电台（官方预置亦可一键启用；此包供独立导入/更新）",
+      "capabilities": ["radio"],
+      "badge": "官方预置",
+      "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/lemon.radio.zip"
+    }
+  ]
+}

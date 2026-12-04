@@ -1,0 +1,21 @@
+#!/bin/bash
+. "$(dirname "$0")/paths.sh"
+. "$(dirname "$0")/runtime.sh"
+
+# 停进程
+PID_FILE="${TRIM_PKGVAR}/lemon-music.pid"
+if [ -f "${PID_FILE}" ]; then
+  kill "$(tr -d ' \n\r' < "${PID_FILE}" 2>/dev/null)" 2>/dev/null || true
+  rm -f "${PID_FILE}" 2>/dev/null || true
+fi
+if command -v fuser >/dev/null 2>&1; then
+  fuser -k "$(read_saved_service_port)/tcp" >/dev/null 2>&1 || true
+fi
+
+# 兼容：若旧版 Docker 容器还在，尽量清掉（不依赖其成功）
+if command -v docker >/dev/null 2>&1; then
+  docker stop lemon-music >/dev/null 2>&1 || true
+  docker rm -f lemon-music >/dev/null 2>&1 || true
+fi
+
+exit 0

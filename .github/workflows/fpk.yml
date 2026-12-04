@@ -1,0 +1,137 @@
+name: Build FPK
+
+# 仅手动：Actions → Build FPK → Run workflow（提交代码不自动构建）
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fpk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install fnpack
+        run: |
+          curl -fsSL "https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-amd64" -o fnpack
+          echo "1464d6aa9b995ebecb263c5ec60f0f4a7cbf45e0ce887836755fd65abd647d1e  fnpack" | sha256sum -c -
+          chmod +x fnpack
+          sudo mv fnpack /usr/local/bin/fnpack
+
+      # 开发者签名（修复应用内更新卡在「即将重启」）；密钥仅存 Actions Secrets
+      - name: Prepare developer signing cert
+        env:
+          FNPACK_DEVELOPER_KEY: ${{ secrets.FNPACK_DEVELOPER_KEY }}
+          FNPACK_DEVELOPER_CRT: ${{ secrets.FNPACK_DEVELOPER_CRT }}
+        run: |
+          if [ -z "$FNPACK_DEVELOPER_KEY" ] || [ -z "$FNPACK_DEVELOPER_CRT" ]; then
+            echo "缺少 Secrets FNPACK_DEVELOPER_KEY / FNPACK_DEVELOPER_CRT" >&2
+            exit 1
+          fi
+          umask 077
+          printenv FNPACK_DEVELOPER_KEY > "$RUNNER_TEMP/developer.key"
+          printenv FNPACK_DEVELOPER_CRT > "$RUNNER_TEMP/developer.crt"
+          # 规范化换行，避免 Windows 粘贴进 Secret 时带 CRLF
+          sed -i 's/\r$//' "$RUNNER_TEMP/developer.key" "$RUNNER_TEMP/developer.crt"
+          fnpack cert import -key "$RUNNER_TEMP/developer.key" -crt "$RUNNER_TEMP/developer.crt"
+          fnpack cert status
+          rm -f "$RUNNER_TEMP/developer.key" "$RUNNER_TEMP/developer.crt"
+
+      - name: Build frontend and stage native app
+        run: |
+          npm ci
+          npm run build
+          test -d dist
+          rm -rf fpk/app/server fpk/app/dist fpk/app/bundle fpk/app/node_modules fpk/app/scripts fpk/app/docs
+          mkdir -p fpk/app
+          cp -a dist fpk/app/dist
+          cp -a server fpk/app/server
+          cp package.json fpk/app/package.json
+          if [ -f package-lock.json ]; then cp package-lock.json fpk/app/package-lock.json; fi
+          mkdir -p fpk/app/scripts
+          cp scripts/reset-password.js fpk/app/scripts/reset-password.js
+          test -f docs/openapi.json
+          mkdir -p fpk/app/docs
+          cp docs/openapi.json fpk/app/docs/openapi.json
+          if [ -f docs/openapi.yaml ]; then cp docs/openapi.yaml fpk/app/docs/openapi.yaml; fi
+
+      - name: Inject DAU env into FPK app
+        env:
+          LEMON_DAU_URL: ${{ secrets.LEMON_DAU_URL }}
+          LEMON_DAU_TOKEN: ${{ secrets.LEMON_DAU_TOKEN }}
+        run: |
+          if [ -z "$LEMON_DAU_URL" ] || [ -z "$LEMON_DAU_TOKEN" ]; then
+            echo "缺少 Secrets LEMON_DAU_URL / LEMON_DAU_TOKEN，FPK 将无法上报日活" >&2
+            exit 1
+          fi
+          printf 'LEMON_DAU_URL=%s\nLEMON_DAU_TOKEN=%s\n' "$LEMON_DAU_URL" "$LEMON_DAU_TOKEN" > fpk/app/dau.release.env
+          chmod 600 fpk/app/dau.release.env
+          echo "DAU env written to fpk/app/dau.release.env"
+
+      - name: Build FPK
+        id: build
+        run: |
+          VERSION="$(awk -F= '/^version/{gsub(/ /,"",$2); print $2; exit}' fpk/manifest)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building FPK for version ${VERSION}"
+          find fpk/cmd -type f -exec chmod +x {} +
+          find fpk/cmd -type f -exec sed -i 's/\r$//' {} +
+          ORIGINAL_MANIFEST="$(cat fpk/manifest)"
+          cleanup() {
+            printf '%s' "$ORIGINAL_MANIFEST" > fpk/manifest
+          }
+          trap cleanup EXIT
+          # 勿用顶格 heredoc：会截断 YAML run 块，导致 Invalid workflow file
+          SET_PLATFORM='import pathlib,re,sys;p=sys.argv[1];m=pathlib.Path("fpk/manifest");t=m.read_text(encoding="utf-8",errors="replace");t=re.sub(r"(?m)^(\s*platform\s*=\s*).+$",lambda mo:mo.group(1)+p,t);m.write_text(t,encoding="utf-8")'
+          for PLATFORM in x86 arm; do
+            python3 -c "$SET_PLATFORM" "$PLATFORM"
+            fnpack build --directory fpk
+            if [ -f fpk/lemon-music.fpk ]; then
+              FPK="fpk/lemon-music.fpk"
+            elif [ -f lemon-music.fpk ]; then
+              FPK="lemon-music.fpk"
+            else
+              echo "lemon-music.fpk not found after fnpack"
+              ls -la fpk lemon-music.fpk 2>/dev/null || true
+              exit 1
+            fi
+            mv "$FPK" "lemon-music-${VERSION}-${PLATFORM}.fpk"
+            ls -lh "lemon-music-${VERSION}-${PLATFORM}.fpk"
+          done
+
+      - name: Upload FPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lemon-music-fpk
+          path: |
+            lemon-music-${{ steps.build.outputs.version }}-x86.fpk
+            lemon-music-${{ steps.build.outputs.version }}-arm.fpk
+          if-no-files-found: error
+
+      - name: Attach FPK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.build.outputs.version }}"
+          TAG="v${VERSION}"
+          NOTES="docs/github-release.md"
+          if [ ! -f "$NOTES" ]; then NOTES="docs/RELEASE-NOTES.md"; fi
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "柠檬音乐 $TAG" --notes-file "$NOTES" --repo "${{ github.repository }}"
+          else
+            gh release edit "$TAG" --notes-file "$NOTES" --repo "${{ github.repository }}"
+          fi
+          gh release upload "$TAG" \
+            "lemon-music-${VERSION}-x86.fpk" \
+            "lemon-music-${VERSION}-arm.fpk" \
+            --clobber --repo "${{ github.repository }}"

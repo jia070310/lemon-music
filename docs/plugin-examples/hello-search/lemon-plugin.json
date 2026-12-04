@@ -1,0 +1,12 @@
+{
+  "id": "com.example.hello-search",
+  "name": "Hello 搜索示例",
+  "version": "0.1.0",
+  "description": "最小 onlineSearch 示例，勿用于生产；演示 lemon-plugin.json 与 registerCapabilities。",
+  "engines": { "lemonPlugin": 1 },
+  "main": "index.js",
+  "permissions": ["net"],
+  "contributes": {
+    "capabilities": ["onlineSearch"]
+  }
+}

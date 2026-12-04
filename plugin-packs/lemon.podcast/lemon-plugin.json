@@ -1,0 +1,12 @@
+{
+  "id": "lemon.podcast",
+  "name": "播客",
+  "version": "1.0.0",
+  "description": "订阅与收听播客（官方预置，可一键启用）",
+  "engines": { "lemonPlugin": 1 },
+  "main": "index.js",
+  "permissions": ["net", "ui.routes", "settings.read", "settings.write"],
+  "contributes": {
+    "capabilities": ["podcast"]
+  }
+}
