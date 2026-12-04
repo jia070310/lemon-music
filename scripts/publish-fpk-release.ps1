@@ -44,8 +44,8 @@ if (-not (Test-Path $notes)) { $notes = Join-Path $Root "docs\RELEASE-NOTES.md" 
 
 Set-Location $Root
 $remote = (git remote get-url origin).Trim()
-if ($remote -notmatch "jia070310/lemon-muisc") {
-  Write-Host ">>> origin is $remote" -ForegroundColor Yellow
+if ($remote -notmatch "jia070310/lemon-music") {
+  Write-Host ">>> origin is $remote (expected lemon-music)" -ForegroundColor Yellow
 }
 
 $prevEap = $ErrorActionPreference
@@ -61,9 +61,14 @@ if ($tagExists) {
   if ($LASTEXITCODE -ne 0) { throw "git push tag failed" }
 }
 
-$repo = "jia070310/lemon-muisc"
+$repo = "jia070310/lemon-music"
+# gh 在 release 不存在时会写 stderr；Stop 模式下会被当成终止错误
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 gh release view $tag --repo $repo 2>$null | Out-Null
-if ($LASTEXITCODE -eq 0) {
+$releaseExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEap
+if ($releaseExists) {
   Write-Host ">>> updating GitHub Release $tag"
   gh release edit $tag --title "柠檬音乐 $tag" --notes-file $notes --repo $repo
 } else {
@@ -87,5 +92,5 @@ if ($LASTEXITCODE -ne 0) {
   Write-Host ">>> fnpack.json unchanged"
 }
 
-Write-Host "Done: https://github.com/jia070310/lemon-muisc/releases/tag/$tag" -ForegroundColor Green
-Write-Host "FnDepot source: https://github.com/jia070310/lemon-muisc" -ForegroundColor Green
+Write-Host "Done: https://github.com/jia070310/lemon-music/releases/tag/$tag" -ForegroundColor Green
+Write-Host "FnDepot source: https://github.com/jia070310/lemon-music" -ForegroundColor Green
