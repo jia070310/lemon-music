@@ -149,8 +149,27 @@ if (fs.existsSync(publicIndex)) {
     next()
   })
   app.use(express.static(publicDir))
-  app.get(/^\/(?!api|ws|rest|abs|login|logout|status|ping).*/, (_req, res) => {
+  // SPA 回退须包含 /login 等前端路由；勿排除 login（否则直开后端会 Cannot GET /login）
+  // api/ws/rest/abs/share 已由上方路由认领；status/ping 等同理由 abs 等先匹配
+  app.get(/^\/(?!api(?:\/|$)|ws(?:\/|$)|rest(?:\/|$)|abs(?:\/|$)|share(?:\/|$)).*/, (_req, res) => {
     res.sendFile(publicIndex)
+  })
+} else {
+  // 仅起后端、尚未 npm run build 时：避免浏览器只看到光秃的 Cannot GET
+  app.get(/^\/(?!api(?:\/|$)|ws(?:\/|$)|rest(?:\/|$)|abs(?:\/|$)|share(?:\/|$)).*/, (_req, res) => {
+    res
+      .status(503)
+      .type('html')
+      .send(
+        '<!doctype html><meta charset="utf-8"><title>柠檬音乐</title>'
+          + '<body style="font-family:system-ui;padding:2rem;line-height:1.5">'
+          + '<h1>前端未构建</h1>'
+          + '<p>当前只启动了后端，没有 <code>dist/public</code>。</p>'
+          + '<ul>'
+          + '<li>开发：请用 <code>npm run dev</code>，浏览器打开 Vite 地址（默认 <code>http://主机:5174</code>）</li>'
+          + '<li>或先 <code>npm run build</code> 再 <code>npm start</code>，用后端端口打开</li>'
+          + '</ul></body>',
+      )
   })
 }
 
