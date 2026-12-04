@@ -22,12 +22,10 @@
 
 ## 打成 zip
 
-推荐压缩**目录内的文件**（zip 根下直接有 `lemon-plugin.json`）：
+推荐压缩**目录内的文件**（zip 根下直接有 `lemon-plugin.json`），并用仓库脚本打包（保证入口路径为 `/`，避免 Windows `Compress-Archive` 写入反斜杠导致 Linux 解压失败）：
 
-```powershell
-Compress-Archive -Path .\lemon.podcast\* -DestinationPath .\lemon.podcast.zip -Force
-Compress-Archive -Path .\lemon.radio\* -DestinationPath .\lemon.radio.zip -Force
-Compress-Archive -Path .\community.online-sources\* -DestinationPath .\community.online-sources.zip -Force
+```bash
+node scripts/pack-plugin-zip.mjs lemon.podcast lemon.radio community.online-sources
 ```
 
 商店也可「导入 zip」本地安装。每个包需含 `package.json`（`"type": "module"`）。

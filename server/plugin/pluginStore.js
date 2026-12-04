@@ -1,5 +1,6 @@
 import fs from 'fs'
 import path from 'path'
+import zlib from 'zlib'
 import { spawn } from 'child_process'
 import {
   getBundledPresetsRoot,
@@ -206,34 +207,102 @@ function runCmd(bin, args) {
   })
 }
 
+/**
+ * Node 自解压：把 Windows Compress-Archive 写入的反斜杠路径规范成 /。
+ * Linux tar 遇到 backslash path separators 会直接失败。
+ */
+function unzipWithNode(zipPath, destDir) {
+  const data = fs.readFileSync(zipPath)
+  if (data.length < 22 || data[0] !== 0x50 || data[1] !== 0x4b) {
+    throw new Error('不是有效的 zip 文件')
+  }
+  let eocd = -1
+  for (let i = data.length - 22; i >= 0; i--) {
+    if (data[i] === 0x50 && data[i + 1] === 0x4b && data[i + 2] === 0x05 && data[i + 3] === 0x06) {
+      eocd = i
+      break
+    }
+  }
+  if (eocd < 0) throw new Error('zip 缺少中央目录')
+  const cdOffset = data.readUInt32LE(eocd + 16)
+  const cdCount = data.readUInt16LE(eocd + 10)
+  let pos = cdOffset
+  let wrote = 0
+  for (let n = 0; n < cdCount; n++) {
+    if (pos + 46 > data.length || data[pos] !== 0x50 || data[pos + 1] !== 0x4b) {
+      throw new Error('zip 中央目录损坏')
+    }
+    const method = data.readUInt16LE(pos + 10)
+    const compSize = data.readUInt32LE(pos + 20)
+    const uncompSize = data.readUInt32LE(pos + 24)
+    const nameLen = data.readUInt16LE(pos + 28)
+    const extraLen = data.readUInt16LE(pos + 30)
+    const commentLen = data.readUInt16LE(pos + 32)
+    const localOff = data.readUInt32LE(pos + 42)
+    const rawName = data.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
+    pos += 46 + nameLen + extraLen + commentLen
+
+    // Windows 打的包：中央目录里是 lib\foo.js
+    let rel = rawName.replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!rel || rel.endsWith('/') || rel.includes('..')) continue
+
+    const dest = path.join(destDir, ...rel.split('/'))
+    if (!dest.startsWith(path.resolve(destDir))) {
+      throw new Error(`非法 zip 路径：${rawName}`)
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+
+    if (localOff + 30 > data.length) throw new Error(`zip 本地头越界：${rel}`)
+    const localNameLen = data.readUInt16LE(localOff + 26)
+    const localExtraLen = data.readUInt16LE(localOff + 28)
+    const payloadOff = localOff + 30 + localNameLen + localExtraLen
+    const payload = data.subarray(payloadOff, payloadOff + compSize)
+    let out
+    if (method === 0) out = Buffer.from(payload)
+    else if (method === 8) out = zlib.inflateRawSync(payload)
+    else throw new Error(`不支持的压缩方式 ${method}（${rel}）`)
+    if (uncompSize && out.length !== uncompSize) {
+      // 允许部分 zip 工具 uncompSize=0；长度不一致仍写入，由后续清单校验兜住
+    }
+    fs.writeFileSync(dest, out)
+    wrote += 1
+  }
+  if (!wrote) throw new Error('zip 内没有可解压的文件')
+}
+
 async function runUnzip(zipPath, destDir) {
   fs.mkdirSync(destDir, { recursive: true })
-  // Windows 10+ / macOS / 多数 Linux 自带 tar，对 zip 比 Expand-Archive 稳
   try {
-    await runCmd('tar', ['-xf', zipPath, '-C', destDir])
+    unzipWithNode(zipPath, destDir)
     return
-  } catch (tarErr) {
-    if (process.platform === 'win32') {
+  } catch (nodeErr) {
+    // 回退系统工具（兼容极大 zip / 特殊格式）
+    try {
+      await runCmd('tar', ['-xf', zipPath, '-C', destDir])
+      return
+    } catch (tarErr) {
+      if (process.platform === 'win32') {
+        try {
+          await runCmd('powershell.exe', [
+            '-NoProfile', '-NonInteractive', '-Command',
+            `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
+          ])
+          return
+        } catch (psErr) {
+          throw Object.assign(
+            new Error(`解压失败：${nodeErr?.message || psErr?.message || tarErr?.message || '未知错误'}`),
+            { code: 'UNZIP_FAILED' },
+          )
+        }
+      }
       try {
-        await runCmd('powershell.exe', [
-          '-NoProfile', '-NonInteractive', '-Command',
-          `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
-        ])
-        return
-      } catch (psErr) {
+        await runCmd('unzip', ['-o', zipPath, '-d', destDir])
+      } catch (unzipErr) {
         throw Object.assign(
-          new Error(`解压失败：${psErr?.message || tarErr?.message || '未知错误'}`),
+          new Error(`解压失败：${nodeErr?.message || unzipErr?.message || tarErr?.message || '未知错误'}`),
           { code: 'UNZIP_FAILED' },
         )
       }
-    }
-    try {
-      await runCmd('unzip', ['-o', zipPath, '-d', destDir])
-    } catch (unzipErr) {
-      throw Object.assign(
-        new Error(`解压失败：${unzipErr?.message || tarErr?.message || '未知错误'}`),
-        { code: 'UNZIP_FAILED' },
-      )
     }
   }
 }
