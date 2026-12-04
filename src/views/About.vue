@@ -9,14 +9,15 @@
           <div class="hero-title-row">
             <h1 class="about-title">{{ APP_DISPLAY_NAME }}</h1>
             <span class="version-pill">v{{ info?.currentVersion || '—' }}</span>
-            <span v-if="info?.updateAvailable" class="badge-new">有新版</span>
-            <span v-else-if="info?.latestVersion && !loading" class="badge-ok">已最新</span>
+            <span v-if="updateCheckEnabled && info?.updateAvailable" class="badge-new">有新版</span>
+            <span v-else-if="updateCheckEnabled && info?.latestVersion && !loading" class="badge-ok">已最新</span>
           </div>
           <p class="about-desc">{{ APP_DESCRIPTION }}</p>
         </div>
       </div>
       <div class="hero-actions">
         <button
+          v-if="updateCheckEnabled"
           class="btn-sm"
           :class="info?.updateAvailable ? 'btn-primary' : 'btn-ghost'"
           type="button"
@@ -25,13 +26,13 @@
         >
           {{ headerActionLabel }}
         </button>
-        <a :href="REPO_URL" target="_blank" rel="noopener" class="btn-ghost btn-sm">GitHub</a>
+        <a :href="info?.repoUrl || REPO_URL" target="_blank" rel="noopener" class="btn-ghost btn-sm">GitHub</a>
       </div>
       <div class="hero-foot">
         <ul class="feature-chips">
           <li v-for="(line, i) in APP_FEATURES" :key="i">{{ line }}</li>
         </ul>
-        <p v-if="!info?.updateAvailable" class="hero-meta">
+        <p v-if="updateCheckEnabled && !info?.updateAvailable" class="hero-meta">
           仓库最新
           <template v-if="loading">检测中…</template>
           <template v-else-if="info?.latestVersion"><code>v{{ info.latestVersion }}</code></template>
@@ -39,7 +40,7 @@
           <template v-else>暂无发布</template>
           <span v-if="info?.checkedAt" class="text-muted"> · {{ formatDate(info.checkedAt) }}</span>
         </p>
-        <p v-if="info?.checkError && !info?.updateAvailable" class="text-muted meta-error">{{ info.checkError }}</p>
+        <p v-if="updateCheckEnabled && info?.checkError && !info?.updateAvailable" class="text-muted meta-error">{{ info.checkError }}</p>
       </div>
     </header>
 
@@ -631,6 +632,7 @@ const tipQrUrl = computed(() => (theme.value === 'light' ? TIP_QR_LIGHT : TIP_QR
 
 const info = ref(null)
 const loading = ref(false)
+const updateCheckEnabled = computed(() => Boolean(info.value?.updateCheckEnabled))
 const serverHealth = ref(null)
 const pwa = ref(getPwaInstallState())
 const pwaInstalling = ref(false)
