@@ -117,6 +117,15 @@ const RULES = [
     message: '网络异常，无法连接服务器',
   },
   {
+    test: /PLUGIN_DEP_MISSING|Cannot find package|Cannot find module|ERR_MODULE_NOT_FOUND|插件缺少依赖/i,
+    message: '插件依赖未就绪，请更新柠檬音乐后重新导入该 zip',
+    keepRaw: true,
+  },
+  {
+    test: /解压失败|压缩包内未找到|清单缺少|引擎版本不匹配|入口不存在|入口未导出/i,
+    keepRaw: true,
+  },
+  {
     test: /NotAllowedError|user gesture|autoplay/i,
     message: '浏览器拦截了自动播放，请再点一次播放',
   },

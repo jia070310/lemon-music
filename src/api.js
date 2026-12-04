@@ -904,7 +904,12 @@ export const api = {
         body: form,
       })
       const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(formatUserError(data.error || '导入失败', '导入失败'))
+      if (!res.ok) {
+        const raw = String(data.error || '').trim()
+        throw new Error(
+          formatUserError(raw || '导入失败', raw && /[\u4e00-\u9fff]/.test(raw) ? raw : '导入失败'),
+        )
+      }
       return data
     },
   },

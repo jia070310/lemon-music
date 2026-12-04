@@ -1,12 +1,80 @@
 import fs from 'fs'
 import path from 'path'
-import { pathToFileURL } from 'url'
+import { createRequire } from 'module'
+import { fileURLToPath, pathToFileURL } from 'url'
 import {
   PLUGIN_API_VERSION,
   registerCapabilities,
   unregisterPlugin,
 } from './capabilityRegistry.js'
 import { bindOnlineMedia, unbindOnlineMedia } from './onlineMediaRegistry.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const hostRequire = createRequire(path.join(__dirname, '../../package.json'))
+
+/** 插件常装在 CONFIG_PATH（仓库外），裸 import 解析不到宿主 node_modules */
+const HOST_LINK_PACKAGES = ['needle']
+
+function resolveHostPackageDir(name) {
+  try {
+    const entry = hostRequire.resolve(name)
+    let dir = path.dirname(entry)
+    // needle 入口在 package 子路径时，上溯到含 package.json 的包根
+    for (let i = 0; i < 6; i++) {
+      if (fs.existsSync(path.join(dir, 'package.json'))) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'))
+          if (pkg?.name === name) return dir
+        } catch {}
+      }
+      const parent = path.dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  } catch {}
+  const fallback = path.resolve(__dirname, '../../node_modules', name)
+  return fs.existsSync(fallback) ? fallback : ''
+}
+
+function ensureHostPackageLinks(pluginDir) {
+  const nm = path.join(pluginDir, 'node_modules')
+  for (const name of HOST_LINK_PACKAGES) {
+    const src = resolveHostPackageDir(name)
+    if (!src) continue
+    const dest = path.join(nm, name)
+    try {
+      if (fs.existsSync(dest)) {
+        const st = fs.lstatSync(dest)
+        if (st.isSymbolicLink() || st.isDirectory()) continue
+      }
+      fs.mkdirSync(nm, { recursive: true })
+      try {
+        fs.symlinkSync(src, dest, process.platform === 'win32' ? 'junction' : 'dir')
+      } catch {
+        fs.cpSync(src, dest, { recursive: true })
+      }
+    } catch (e) {
+      console.warn(`[plugins] 链接宿主依赖 ${name} 失败:`, e?.message || e)
+    }
+  }
+}
+
+function wrapPluginLoadError(err) {
+  const msg = String(err?.message || err || '')
+  const missing = msg.match(/Cannot find package '([^']+)'/i)?.[1]
+    || msg.match(/Cannot find module ['"]([^'"]+)['"]/i)?.[1]
+  if (err?.code === 'ERR_MODULE_NOT_FOUND' || /Cannot find (?:package|module)/i.test(msg)) {
+    return Object.assign(
+      new Error(
+        missing
+          ? `插件缺少依赖「${missing}」（安装目录在配置路径下无法解析到宿主包）。请更新柠檬音乐后重试导入。`
+          : '插件依赖加载失败，请更新柠檬音乐后重试导入。',
+      ),
+      { code: 'PLUGIN_DEP_MISSING', cause: err },
+    )
+  }
+  return err
+}
 
 /**
  * @returns {{ id: string, name: string, version: string, description: string, main: string, permissions: string[], contributes: { capabilities: string[] }, engines: object }}
@@ -67,15 +135,21 @@ export async function activatePluginDir(pluginDir, meta = {}) {
   if (!fs.existsSync(entry)) {
     throw Object.assign(new Error(`入口不存在：${manifest.main}`), { code: 'ENTRY_MISSING' })
   }
-  // 配置目录在仓库外时，保证 ESM 能加载 export activate
+  // 配置目录在仓库外时，保证 ESM 能加载 export activate，并挂上宿主依赖
   const pkgPath = path.join(pluginDir, 'package.json')
   if (!fs.existsSync(pkgPath)) {
     fs.writeFileSync(pkgPath, `${JSON.stringify({ type: 'module', private: true }, null, 2)}\n`, 'utf8')
   }
+  ensureHostPackageLinks(pluginDir)
 
   unregisterPlugin(manifest.id)
 
-  const mod = await import(`${pathToFileURL(entry).href}?t=${Date.now()}`)
+  let mod
+  try {
+    mod = await import(`${pathToFileURL(entry).href}?t=${Date.now()}`)
+  } catch (e) {
+    throw wrapPluginLoadError(e)
+  }
   const activate = mod.activate || mod.default?.activate || mod.default
   if (typeof activate !== 'function') {
     throw Object.assign(new Error('入口未导出 activate()'), { code: 'ACTIVATE_MISSING' })
