@@ -325,7 +325,7 @@ npm run fpk:build
 
 - 项目定位为 NAS / 自托管上的个人音乐整理与播放工具。
 - 感谢 **[箭头音乐](https://www.amcfy.com/) 作者** 完成对柠檬的 **OpenSubsonic 播客适配**，让箭头端可直接听柠檬订阅的播客并续听进度。
-- 感谢老朋友 **狗哥**（QQ `390517840`）作为群管的热心肠，促成了柠檬与箭头之间的播客适配落地。
+- 感谢老朋友 **狗哥**作为群管的热心肠，促成了柠檬与箭头之间的播客适配落地。
 - 感谢所有提交建议、反馈 Bug、以及提交 PR 的朋友——篇幅所限，这里就不一一列举了；你们的反馈与贡献让柠檬越来越好。
 - 社区客户端：iOS [@liangddyy/lemon-music-ios](https://github.com/liangddyy/lemon-music-ios)、Android [@zyhub/LMplayer](https://github.com/zyhub/LMplayer)；全平台 Subsonic 客户端 [箭头音乐](https://www.amcfy.com/)；代码贡献致谢 [@theroad](https://github.com/theroad) 等。
 - 仅供个人合法使用。请确保你对所管理的音乐拥有相应权利，并遵守当地法律。
