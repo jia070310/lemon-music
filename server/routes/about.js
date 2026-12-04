@@ -29,8 +29,10 @@ import {
 
 export const aboutRouter = Router()
 
-const REPO = 'jia070310/lemon-muisc'
+const REPO = 'jia070310/lemon-music'
 const REPO_URL = `https://github.com/${REPO}`
+/** 关闭关于页版本检测与应用内/后台更新（仓库改为公开瘦核心后不再拉 Release） */
+const UPDATE_CHECK_ENABLED = false
 /**
  * GitHub Release 加速节点。
  * 每次加速下载前对节点做 Range 短测速，按实测吞吐排序后再拉取（稳定快的优先）。
@@ -578,34 +580,38 @@ aboutRouter.get('/', async (_req, res) => {
   let fpkAssets = []
   let checkError = null
   let fpkUpdateDir = ''
+  let updateAvailable = false
 
-  try {
-    const release = await fetchGithubJson(`https://api.github.com/repos/${REPO}/releases/latest`)
-    if (release?.tag_name) {
-      latestVersion = release.tag_name.replace(/^v/i, '')
-      releaseUrl = release.html_url || REPO_URL
-      publishedAt = release.published_at || null
-      releaseName = release.name || release.tag_name || null
-      releaseNotes = normalizeReleaseNotes(release.body)
-      fpkAssets = pickFpkAssets(release.assets)
-    } else {
-      const tags = await fetchGithubJson(`https://api.github.com/repos/${REPO}/tags?per_page=1`)
-      if (Array.isArray(tags) && tags[0]?.name) {
-        latestVersion = tags[0].name.replace(/^v/i, '')
-        releaseUrl = `${REPO_URL}/releases/tag/${encodeURIComponent(tags[0].name)}`
+  if (UPDATE_CHECK_ENABLED) {
+    try {
+      const release = await fetchGithubJson(`https://api.github.com/repos/${REPO}/releases/latest`)
+      if (release?.tag_name) {
+        latestVersion = release.tag_name.replace(/^v/i, '')
+        releaseUrl = release.html_url || REPO_URL
+        publishedAt = release.published_at || null
+        releaseName = release.name || release.tag_name || null
+        releaseNotes = normalizeReleaseNotes(release.body)
+        fpkAssets = pickFpkAssets(release.assets)
+      } else {
+        const tags = await fetchGithubJson(`https://api.github.com/repos/${REPO}/tags?per_page=1`)
+        if (Array.isArray(tags) && tags[0]?.name) {
+          latestVersion = tags[0].name.replace(/^v/i, '')
+          releaseUrl = `${REPO_URL}/releases/tag/${encodeURIComponent(tags[0].name)}`
+        }
       }
+    } catch (e) {
+      checkError = e.message || '无法连接 GitHub'
     }
-  } catch (e) {
-    checkError = e.message || '无法连接 GitHub'
+
+    try {
+      fpkUpdateDir = peekFpkUpdateDir()
+    } catch {
+      fpkUpdateDir = ''
+    }
+
+    updateAvailable = Boolean(latestVersion && compareVersion(latestVersion, currentVersion) > 0)
   }
 
-  try {
-    fpkUpdateDir = peekFpkUpdateDir()
-  } catch {
-    fpkUpdateDir = ''
-  }
-
-  const updateAvailable = Boolean(latestVersion && compareVersion(latestVersion, currentVersion) > 0)
   const logInfo = getAppLogInfo()
 
   let community = getCommunityPublicInfo()
@@ -615,6 +621,8 @@ aboutRouter.get('/', async (_req, res) => {
   } catch {
     /* 用同步回落 */
   }
+
+  const canAutoUpdate = UPDATE_CHECK_ENABLED && isFnOSHost() && isInAppUpdateAllowed()
 
   res.json({
     name: 'Lemon Music',
@@ -631,6 +639,7 @@ aboutRouter.get('/', async (_req, res) => {
     currentVersion,
     latestVersion,
     updateAvailable,
+    updateCheckEnabled: UPDATE_CHECK_ENABLED,
     autoBackup: null,
     releaseUrl,
     releaseName,
@@ -638,15 +647,16 @@ aboutRouter.get('/', async (_req, res) => {
     fpkAssets,
     fpkUpdateDir,
     hostArch: detectHostArch(),
-    // 开发者签名 + 应用包名登记后，飞牛 fnOS 默认可静默升级；设 LEMON_ALLOW_INAPP_UPDATE=0 可关闭。
-    canAutoUpdate: isFnOSHost() && isInAppUpdateAllowed(),
-    autoUpdateDisabledReason: !isFnOSHost()
-      ? '当前环境不支持应用内自动安装（仅飞牛 fnOS 原生应用可用）；可保存安装包后到应用中心手动安装。'
-      : (isInAppUpdateAllowed()
-        ? ''
-        : '已通过环境变量关闭应用内自动安装；可保存安装包后到「应用中心 → 手动安装」，或去掉 LEMON_ALLOW_INAPP_UPDATE=0。'),
-    lastAutoUpdate: readAutoUpdateState(),
-    installHints: latestVersion ? buildInstallHints(latestVersion, fpkAssets) : null,
+    canAutoUpdate,
+    autoUpdateDisabledReason: !UPDATE_CHECK_ENABLED
+      ? '版本检测与应用内更新已关闭。'
+      : (!isFnOSHost()
+        ? '当前环境不支持应用内自动安装（仅飞牛 fnOS 原生应用可用）；可保存安装包后到应用中心手动安装。'
+        : (isInAppUpdateAllowed()
+          ? ''
+          : '已通过环境变量关闭应用内自动安装；可保存安装包后到「应用中心 → 手动安装」，或去掉 LEMON_ALLOW_INAPP_UPDATE=0。')),
+    lastAutoUpdate: UPDATE_CHECK_ENABLED ? readAutoUpdateState() : null,
+    installHints: UPDATE_CHECK_ENABLED && latestVersion ? buildInstallHints(latestVersion, fpkAssets) : null,
     publishedAt,
     checkError,
     checkedAt: new Date().toISOString(),
@@ -804,6 +814,9 @@ aboutRouter.get('/download-fpk/status', requireAdmin, (req, res) => {
  */
 aboutRouter.post('/install-update', requireAdmin, async (req, res) => {
   try {
+    if (!UPDATE_CHECK_ENABLED) {
+      return res.status(400).json({ error: '版本检测与应用内更新已关闭' })
+    }
     if (!isFnOSHost()) {
       return res.status(400).json({ error: '当前环境不支持应用内升级，请保存安装包后到应用中心手动安装' })
     }
