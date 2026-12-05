@@ -224,19 +224,19 @@
           }
         },
         "1.2.23": {
-          "changelog": "飞牛上架适配；以包用户运行（不再 root）；桌面入口接入统一网关 `/app/lemon-music`；默认只监听本机 `127.0.0.1`；设置中可开启「局域网端口访问」供 Subsonic / Amcfy 等；其它；Subsonic 元数据深链相关能力与设置页说明完善",
-          "updated_at": "2026-12-05T23:08:08+08:00",
+          "changelog": "飞牛适配；入口改为浏览器打开（`type=url` + 服务端口），不再用桌面 iframe / 统一网关内嵌；以 root 运行，固定监听 `0.0.0.0`（局域网 / 公网端口可达），供 Subsonic / Amcfy 等；其它；Subsonic 元数据深链相关能力与设置页说明完善；第三方插件页（含 MV）宿主路由与开发态监视修复，避免打开空白/黑屏",
+          "updated_at": "2026-12-06T00:15:16+08:00",
           "os_min_version": "1.1.3100",
           "packages": {
             "x86": {
               "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.23/lemon-music-1.2.23-x86.fpk",
-              "sha256": "6b60b963f8919b73bed951ff7f33819de3df3d289218bb147ec86ab735b3d5ec",
-              "size": 7264925
+              "sha256": "44a55b0d1284c2720282923a70882ca821f006dec8e3c8a41b2bf46f62856790",
+              "size": 7080930
             },
             "arm": {
               "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.23/lemon-music-1.2.23-arm.fpk",
-              "sha256": "91b102541e666e3c5d628c87840a193acf810923da39c4d9e5857851ae38e8aa",
-              "size": 7264975
+              "sha256": "8920988b5121665aa46bf9426cb549236ec11f72ed94bc98343a70723e4e08bb",
+              "size": 7080937
             }
           }
         }
