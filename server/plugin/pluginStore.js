@@ -1,0 +1,479 @@
+import fs from 'fs'
+import path from 'path'
+import zlib from 'zlib'
+import { spawn } from 'child_process'
+import {
+  getBundledPresetsRoot,
+  getInstalledPluginsRoot,
+  getPluginInstallDir,
+  getPluginStatePath,
+} from './pluginPaths.js'
+import {
+  activatePluginDir,
+  deactivatePluginModule,
+  readPluginManifest,
+} from './loader.js'
+import {
+  hasCapability,
+  listCapabilities,
+  PLUGIN_API_VERSION,
+  snapshotRegistry,
+  unregisterPlugin,
+} from './capabilityRegistry.js'
+import { getPluginUiSnapshot } from './uiRegistry.js'
+
+/** 首次启动默认启用：官方预置播客 / 电台（MV / 在线音源等为第三方，不内置） */
+const DEFAULT_ENABLED = ['lemon.podcast', 'lemon.radio']
+const BUNDLED_ONLINE_SOURCES_ID = 'community.online-sources'
+const LEGACY_MV_PRESET_ID = 'lemon.mv'
+const STATE_VERSION = 3
+
+let bootPromise = null
+
+function readState() {
+  const p = getPluginStatePath()
+  try {
+    if (!fs.existsSync(p)) return null
+    return JSON.parse(fs.readFileSync(p, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function writeState(state) {
+  const p = getPluginStatePath()
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  const tmp = `${p}.${process.pid}.tmp`
+  fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+  fs.renameSync(tmp, p)
+}
+
+function ensureState() {
+  let state = readState()
+  if (!state || typeof state !== 'object') {
+    state = {
+      version: STATE_VERSION,
+      enabled: [...DEFAULT_ENABLED],
+      imported: [],
+    }
+    writeState(state)
+    return state
+  }
+  if (!Array.isArray(state.enabled)) state.enabled = [...DEFAULT_ENABLED]
+  if (!Array.isArray(state.imported)) state.imported = []
+  // 旧 id 迁移：音源包不再使用 lemon. 前缀
+  let dirty = false
+  const remap = (id) => (id === 'lemon.online-sources' ? BUNDLED_ONLINE_SOURCES_ID : id)
+  let nextEnabled = [...new Set(state.enabled.map(remap).filter(Boolean))]
+  const nextImported = [...new Set(state.imported.map(remap).filter(Boolean))]
+  // 在线音源不再随应用预置：未导入则从启用列表剔除
+  const importedSet = new Set(nextImported)
+  const filteredEnabled = nextEnabled.filter((id) => (
+    id !== BUNDLED_ONLINE_SOURCES_ID || importedSet.has(id)
+  ))
+  if (filteredEnabled.length !== nextEnabled.length) {
+    nextEnabled = filteredEnabled
+    dirty = true
+  }
+  // v3：MV 改为第三方 community.mv，不再预置；清掉旧 lemon.mv 启用项
+  const prevVersion = Number(state.version) || 1
+  if (prevVersion < 3) {
+    const filteredMv = nextEnabled.filter((id) => id !== LEGACY_MV_PRESET_ID)
+    if (filteredMv.length !== nextEnabled.length) {
+      nextEnabled = filteredMv
+      dirty = true
+    }
+  }
+  if (prevVersion !== STATE_VERSION) {
+    state.version = STATE_VERSION
+    dirty = true
+  }
+  if (nextEnabled.join('\0') !== state.enabled.join('\0') || nextImported.join('\0') !== state.imported.join('\0')) {
+    state.enabled = nextEnabled
+    state.imported = nextImported
+    dirty = true
+  }
+  if (dirty) writeState(state)
+  return state
+}
+
+function listPresetDirs() {
+  const root = getBundledPresetsRoot()
+  if (!fs.existsSync(root)) return []
+  return fs.readdirSync(root, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => path.join(root, d.name))
+}
+
+function listInstalledDirs() {
+  const root = getInstalledPluginsRoot()
+  return fs.readdirSync(root, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+    .map((d) => path.join(root, d.name))
+}
+
+function resolvePluginDir(pluginId, state = ensureState()) {
+  const id = String(pluginId || '').trim()
+  const installed = path.join(getInstalledPluginsRoot(), id)
+  if (fs.existsSync(path.join(installed, 'lemon-plugin.json'))) return { dir: installed, kind: 'installed' }
+  for (const dir of listPresetDirs()) {
+    try {
+      const m = readPluginManifest(dir)
+      if (m.id === id) return { dir, kind: 'preset' }
+    } catch {}
+  }
+  return null
+}
+
+function catalogEntry(manifest, { kind, enabled, dir }) {
+  const caps = manifest.contributes?.capabilities || []
+  const isSources = caps.some((c) => String(c).startsWith('online'))
+  const isCommunity = String(manifest.id || '').startsWith('community.')
+  const thirdParty = isSources || isCommunity || kind === 'installed'
+  return {
+    id: manifest.id,
+    name: manifest.name,
+    version: manifest.version,
+    description: manifest.description,
+    permissions: manifest.permissions,
+    capabilities: caps,
+    kind, // preset | installed
+    enabled: Boolean(enabled),
+    bundled: kind === 'preset',
+    // 音源包 / community.*：功能保留，但不以柠檬官方名义宣发
+    lemonBranded: kind === 'preset' && !thirdParty && String(manifest.id).startsWith('lemon.'),
+    sourcesPack: isSources,
+    thirdParty,
+    storeBadge: thirdParty
+      ? (kind === 'installed' && !isCommunity && !isSources ? '已导入' : '第三方功能包')
+      : (kind === 'preset' ? '官方预置' : '已导入'),
+    dir,
+  }
+}
+
+export function listPluginCatalog() {
+  const state = ensureState()
+  const enabled = new Set(state.enabled)
+  const byId = new Map()
+
+  for (const dir of listPresetDirs()) {
+    try {
+      const m = readPluginManifest(dir)
+      byId.set(m.id, catalogEntry(m, { kind: 'preset', enabled: enabled.has(m.id), dir }))
+    } catch (e) {
+      console.warn('[plugins] preset skip', dir, e?.message || e)
+    }
+  }
+  for (const dir of listInstalledDirs()) {
+    try {
+      const m = readPluginManifest(dir)
+      byId.set(m.id, catalogEntry(m, { kind: 'installed', enabled: enabled.has(m.id), dir }))
+    } catch (e) {
+      console.warn('[plugins] installed skip', dir, e?.message || e)
+    }
+  }
+
+  return {
+    pluginApiVersion: PLUGIN_API_VERSION,
+    capabilities: listCapabilities(),
+    plugins: [...byId.values()].sort((a, b) => {
+      const rank = (p) => (p.bundled && !p.sourcesPack ? 0 : p.sourcesPack ? 1 : 2)
+      const d = rank(a) - rank(b)
+      if (d) return d
+      return String(a.name).localeCompare(String(b.name), 'zh')
+    }),
+  }
+}
+
+export async function enablePlugin(pluginId) {
+  const state = ensureState()
+  const id = String(pluginId || '').trim()
+  const hit = resolvePluginDir(id, state)
+  if (!hit) {
+    throw Object.assign(new Error('未找到该插件（预置或已安装）'), { code: 'PLUGIN_NOT_FOUND' })
+  }
+  await activatePluginDir(hit.dir, { source: hit.kind })
+  if (!state.enabled.includes(id)) {
+    state.enabled.push(id)
+    writeState(state)
+  }
+  return listPluginCatalog()
+}
+
+export async function disablePlugin(pluginId) {
+  const state = ensureState()
+  const id = String(pluginId || '').trim()
+  const hit = resolvePluginDir(id, state)
+  if (hit) {
+    await deactivatePluginModule(hit.dir, id)
+  } else {
+    unregisterPlugin(id)
+  }
+  state.enabled = state.enabled.filter((x) => x !== id)
+  writeState(state)
+  return listPluginCatalog()
+}
+
+function runCmd(bin, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { windowsHide: true })
+    let err = ''
+    let out = ''
+    child.stderr?.on('data', (d) => { err += d.toString() })
+    child.stdout?.on('data', (d) => { out += d.toString() })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code === 0) resolve(out)
+      else reject(new Error((err || out).trim() || `${bin} 退出码 ${code}`))
+    })
+  })
+}
+
+/**
+ * Node 自解压：把 Windows Compress-Archive 写入的反斜杠路径规范成 /。
+ * Linux tar 遇到 backslash path separators 会直接失败。
+ */
+function unzipWithNode(zipPath, destDir) {
+  const data = fs.readFileSync(zipPath)
+  if (data.length < 22 || data[0] !== 0x50 || data[1] !== 0x4b) {
+    throw new Error('不是有效的 zip 文件')
+  }
+  let eocd = -1
+  for (let i = data.length - 22; i >= 0; i--) {
+    if (data[i] === 0x50 && data[i + 1] === 0x4b && data[i + 2] === 0x05 && data[i + 3] === 0x06) {
+      eocd = i
+      break
+    }
+  }
+  if (eocd < 0) throw new Error('zip 缺少中央目录')
+  const cdOffset = data.readUInt32LE(eocd + 16)
+  const cdCount = data.readUInt16LE(eocd + 10)
+  let pos = cdOffset
+  let wrote = 0
+  for (let n = 0; n < cdCount; n++) {
+    if (pos + 46 > data.length || data[pos] !== 0x50 || data[pos + 1] !== 0x4b) {
+      throw new Error('zip 中央目录损坏')
+    }
+    const method = data.readUInt16LE(pos + 10)
+    const compSize = data.readUInt32LE(pos + 20)
+    const uncompSize = data.readUInt32LE(pos + 24)
+    const nameLen = data.readUInt16LE(pos + 28)
+    const extraLen = data.readUInt16LE(pos + 30)
+    const commentLen = data.readUInt16LE(pos + 32)
+    const localOff = data.readUInt32LE(pos + 42)
+    const rawName = data.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
+    pos += 46 + nameLen + extraLen + commentLen
+
+    // Windows 打的包：中央目录里是 lib\foo.js
+    let rel = rawName.replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!rel || rel.endsWith('/') || rel.includes('..')) continue
+
+    const dest = path.join(destDir, ...rel.split('/'))
+    if (!dest.startsWith(path.resolve(destDir))) {
+      throw new Error(`非法 zip 路径：${rawName}`)
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+
+    if (localOff + 30 > data.length) throw new Error(`zip 本地头越界：${rel}`)
+    const localNameLen = data.readUInt16LE(localOff + 26)
+    const localExtraLen = data.readUInt16LE(localOff + 28)
+    const payloadOff = localOff + 30 + localNameLen + localExtraLen
+    const payload = data.subarray(payloadOff, payloadOff + compSize)
+    let out
+    if (method === 0) out = Buffer.from(payload)
+    else if (method === 8) out = zlib.inflateRawSync(payload)
+    else throw new Error(`不支持的压缩方式 ${method}（${rel}）`)
+    if (uncompSize && out.length !== uncompSize) {
+      // 允许部分 zip 工具 uncompSize=0；长度不一致仍写入，由后续清单校验兜住
+    }
+    fs.writeFileSync(dest, out)
+    wrote += 1
+  }
+  if (!wrote) throw new Error('zip 内没有可解压的文件')
+}
+
+async function runUnzip(zipPath, destDir) {
+  fs.mkdirSync(destDir, { recursive: true })
+  try {
+    unzipWithNode(zipPath, destDir)
+    return
+  } catch (nodeErr) {
+    // 回退系统工具（兼容极大 zip / 特殊格式）
+    try {
+      await runCmd('tar', ['-xf', zipPath, '-C', destDir])
+      return
+    } catch (tarErr) {
+      if (process.platform === 'win32') {
+        try {
+          await runCmd('powershell.exe', [
+            '-NoProfile', '-NonInteractive', '-Command',
+            `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
+          ])
+          return
+        } catch (psErr) {
+          throw Object.assign(
+            new Error(`解压失败：${nodeErr?.message || psErr?.message || tarErr?.message || '未知错误'}`),
+            { code: 'UNZIP_FAILED' },
+          )
+        }
+      }
+      try {
+        await runCmd('unzip', ['-o', zipPath, '-d', destDir])
+      } catch (unzipErr) {
+        throw Object.assign(
+          new Error(`解压失败：${nodeErr?.message || unzipErr?.message || tarErr?.message || '未知错误'}`),
+          { code: 'UNZIP_FAILED' },
+        )
+      }
+    }
+  }
+}
+
+function ensurePluginPackageJson(pluginDir) {
+  const pkgPath = path.join(pluginDir, 'package.json')
+  if (fs.existsSync(pkgPath)) return
+  // 配置目录常在仓库外：无此文件时 Node 会把 index.js 当 CJS，activate 的 export 会直接炸
+  fs.writeFileSync(pkgPath, `${JSON.stringify({ type: 'module', private: true }, null, 2)}\n`, 'utf8')
+}
+
+function findManifestRoot(dir, depth = 0) {
+  if (depth > 3) return ''
+  const direct = path.join(dir, 'lemon-plugin.json')
+  if (fs.existsSync(direct)) return dir
+  let entries = []
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return '' }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue
+    if (e.name.startsWith('.') || e.name === '__MACOSX') continue
+    const hit = findManifestRoot(path.join(dir, e.name), depth + 1)
+    if (hit) return hit
+  }
+  return ''
+}
+
+function copyDirSync(src, dest) {
+  fs.mkdirSync(dest, { recursive: true })
+  for (const name of fs.readdirSync(src)) {
+    if (name === '.' || name === '..') continue
+    const from = path.join(src, name)
+    const to = path.join(dest, name)
+    const st = fs.statSync(from)
+    if (st.isDirectory()) copyDirSync(from, to)
+    else fs.copyFileSync(from, to)
+  }
+}
+
+function rmDirSafe(dir) {
+  try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+}
+
+export async function importPluginZip(zipPath) {
+  const staging = path.join(getInstalledPluginsRoot(), `.import-${process.pid}-${Date.now()}`)
+  try {
+    if (!zipPath || !fs.existsSync(zipPath)) {
+      throw Object.assign(new Error('上传文件不存在或已失效'), { code: 'UPLOAD_MISSING' })
+    }
+    await runUnzip(zipPath, staging)
+    const root = findManifestRoot(staging)
+    if (!root) {
+      throw Object.assign(
+        new Error('压缩包内未找到 lemon-plugin.json（请打包目录内文件，或带一层插件文件夹均可）'),
+        { code: 'MANIFEST_MISSING' },
+      )
+    }
+    const manifest = readPluginManifest(root)
+    const dest = getPluginInstallDir(manifest.id)
+    rmDirSafe(dest)
+    copyDirSync(root, dest)
+    ensurePluginPackageJson(dest)
+    const state = ensureState()
+    if (!state.imported.includes(manifest.id)) state.imported.push(manifest.id)
+    writeState(state)
+    // 导入即启用
+    try {
+      await enablePlugin(manifest.id)
+    } catch (e) {
+      const raw = String(e?.message || e || '')
+      if (/registerHttpRouter is not a function/i.test(raw) || /registerUi is not a function/i.test(raw)) {
+        throw Object.assign(
+          new Error('当前应用缺少插件路由/页面挂载能力，无法启用此 MV 包。请安装含第三方插件宿主的版本后再导入（不要用未带宿主的旧 1.2.23）。'),
+          { code: 'HOST_API_MISSING', cause: e },
+        )
+      }
+      if (/Cannot find package|Cannot find module|PLUGIN_DEP_MISSING/i.test(raw) || e?.code === 'PLUGIN_DEP_MISSING') {
+        throw Object.assign(
+          new Error(e?.message || '插件依赖加载失败，请确认应用已更新到支持第三方插件的版本'),
+          { code: e?.code || 'PLUGIN_DEP_MISSING', cause: e },
+        )
+      }
+      throw Object.assign(
+        new Error(raw && /[\u4e00-\u9fff]/.test(raw) ? raw : `插件已解压但启用失败：${raw.slice(0, 160) || '未知错误'}`),
+        { code: e?.code || 'ENABLE_AFTER_IMPORT_FAILED', cause: e },
+      )
+    }
+    return listPluginCatalog()
+  } finally {
+    rmDirSafe(staging)
+  }
+}
+
+export async function uninstallPlugin(pluginId) {
+  const state = ensureState()
+  const id = String(pluginId || '').trim()
+  const hit = resolvePluginDir(id, state)
+  if (hit?.kind === 'preset') {
+    throw Object.assign(new Error('预置插件不能卸载，可改为停用'), { code: 'PRESET_NO_UNINSTALL' })
+  }
+  if (hit) await deactivatePluginModule(hit.dir, id)
+  else unregisterPlugin(id)
+  const dir = path.join(getInstalledPluginsRoot(), id)
+  rmDirSafe(dir)
+  state.enabled = state.enabled.filter((x) => x !== id)
+  state.imported = state.imported.filter((x) => x !== id)
+  writeState(state)
+  return listPluginCatalog()
+}
+
+/** 启动时按 state 启用插件；无 state 则写入默认三项 */
+export async function bootPlugins() {
+  if (bootPromise) return bootPromise
+  bootPromise = (async () => {
+    const state = ensureState()
+    const errors = []
+    for (const id of state.enabled) {
+      try {
+        await enablePlugin(id)
+      } catch (e) {
+        errors.push({ id, error: e?.message || String(e) })
+        console.warn(`[plugins] 启用失败: ${id} —`, e?.message || e)
+      }
+    }
+    return { ...snapshotRegistry(), errors }
+  })()
+  return bootPromise
+}
+
+export function getPluginBootstrap() {
+  return {
+    ...listPluginCatalog(),
+    registry: snapshotRegistry(),
+    ui: getPluginUiSnapshot(),
+    flags: {
+      hasPodcast: hasCapability('podcast'),
+      hasRadio: hasCapability('radio'),
+      hasMv: hasCapability('mv'),
+      hasOnlineSearch: hasCapability('onlineSearch'),
+      hasDiscover: hasCapability('discover'),
+      hasPlayUrl: hasCapability('playUrlResolve'),
+      hasOnlineDownload: hasCapability('onlineDownload'),
+      // 音源管理 UI 随音源包；歌词/封面/标签补全属核心（用已激活脚本，不依赖本 flag）
+      hasSourceManage: hasCapability('sourceManage'),
+      hasLyricCoverMeta: true,
+      hasOnlineSubsonic: hasCapability('onlineSubsonic'),
+      hasAnyOnline: ['onlineSearch', 'discover', 'playUrlResolve', 'onlineDownload', 'sourceManage', 'onlineSubsonic']
+        .some((c) => hasCapability(c)),
+    },
+  }
+}
+
+export { hasCapability, listCapabilities, PLUGIN_API_VERSION }

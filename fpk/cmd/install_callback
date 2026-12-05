@@ -1,0 +1,113 @@
+#!/bin/bash
+# 原生安装：准备目录 → 检查商店 Node（install_dep_apps）→ npm 安装业务依赖 → 启用启动
+
+. "$(dirname "$0")/paths.sh"
+. "$(dirname "$0")/runtime.sh"
+. "$(dirname "$0")/desktop_fix.sh"
+. "$(dirname "$0")/app-data.sh"
+
+init_log() {
+  mkdir -p "${TRIM_PKGVAR}/log" 2>/dev/null || true
+}
+
+log_line() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "${TRIM_PKGVAR}/log/install.log" 2>/dev/null || true
+}
+
+update_install_ui() {
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    echo "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+  fi
+}
+
+fail_install() {
+  update_install_ui "$1"
+  log_line "FAIL: $1"
+  exit 1
+}
+
+mark_install_complete() {
+  echo "install complete $(date -Iseconds)" > "${TRIM_PKGVAR}/install.status" 2>/dev/null || true
+  log_line "安装完成"
+}
+
+init_log
+echo "callback started $(date -Iseconds)" > "${TRIM_PKGVAR}/install.status" 2>/dev/null || true
+update_install_ui "安装脚本已启动…"
+
+restore_app_data >/dev/null 2>&1 || true
+load_paths
+
+music_path="${wizard_music_path:-}"
+downloads_path="${wizard_downloads_path:-}"
+config_path="$(default_config_path)"
+if declare -F resolve_config_path >/dev/null 2>&1; then
+  config_path="$(resolve_config_path)"
+fi
+
+if [ -z "${music_path}" ]; then
+  music_path="$(default_music_path)"
+fi
+if [ -z "${downloads_path}" ]; then
+  downloads_path="$(default_downloads_path)"
+fi
+
+mkdir -p "${config_path}" "${music_path}" "${downloads_path}" 2>/dev/null || true
+save_paths "${music_path}" "${downloads_path}" "${config_path}"
+
+# 写入运行环境（安装不填端口，默认 7983；占用时提示到应用设置修改）
+mkdir -p "${TRIM_PKGETC}" 2>/dev/null || true
+listen_port="$(resolve_service_port)"
+cat > "${TRIM_PKGETC}/app.env" <<EOF
+PORT=${listen_port}
+LEMON_NATIVE=1
+DOWNLOAD_PATH=${music_path}
+CONFIG_PATH=${config_path}
+MUSIC_HOST_PATH=${music_path}
+DOWNLOADS_HOST_PATH=${downloads_path}
+EOF
+export CONFIG_PATH="${config_path}"
+append_dau_env "${TRIM_PKGETC}/app.env" || true
+
+case "${music_path}" in
+  "${TRIM_PKGVAR}"/*) ;;
+  *)
+    touch "${config_path}/.user-paths-configured" 2>/dev/null || true
+    ;;
+esac
+
+log_line "paths music=${music_path} downloads=${downloads_path} config=${config_path} port=${listen_port}"
+
+# 确保 FPK 内业务代码就位（构建脚本应拷到 TRIM_APPDEST）
+APP_ROOT="$(app_root)"
+if [ ! -f "${APP_ROOT}/server/index.js" ]; then
+  fail_install "安装包缺少应用代码（server/index.js）。请使用完整构建的 FPK。"
+fi
+if [ ! -f "${APP_ROOT}/package.json" ]; then
+  fail_install "安装包缺少 package.json。请重新用 scripts/build-fpk.ps1 打包。"
+fi
+
+# 飞牛文档：依赖由 install_dep_apps=nodejs_v22 安装；脚本只检查 PATH
+update_install_ui "检查 Node.js v22…"
+log_line "ensure_store_node begin"
+ensure_store_node || fail_install "未找到 Node.js v22，请先在应用中心安装该依赖后重试安装。"
+log_line "ensure_store_node ok"
+
+update_install_ui "安装依赖…"
+if ! install_node_modules; then
+  fail_install "npm 依赖安装失败。请查看 ${TRIM_PKGVAR}/log/npm-install.log；确认可访问 registry.npmmirror.com"
+fi
+
+update_install_ui "检查 better-sqlite3…"
+ensure_better_sqlite3_native || fail_install "better-sqlite3 原生库缺失。请确认商店 Node.js v22 可用，并查看 ${TRIM_PKGVAR}/log/npm-install.log"
+
+ensure_desktop_entry || true
+mark_install_complete
+report_dau_event install || true
+if port_blocked_by_others "${listen_port}"; then
+  update_install_ui "【安装完成】默认端口 ${listen_port} 已被占用。请到「应用设置」改为 1024–65535 内的空闲端口，再点「启用」。"
+  log_line "port ${listen_port} occupied, ask user to change in app settings"
+else
+  update_install_ui "【安装完成】请点「启用」。若一直「启用中」，SSH：tail -n 80 ${TRIM_PKGVAR}/log/app.log"
+fi
+exit 0

@@ -1,0 +1,270 @@
+/**
+ * Radio Browser 公共电台本地索引。
+ * - 全站共享（非按用户）
+ * - 搜索 / 目录优先读本地，远程结果与用户搜索结果回写
+ * - 条目有 TTL，过期后由预热任务或命中时静默刷新
+ */
+import { getDB } from '../db.js'
+
+/** 默认 7 天；可用 LEMON_RADIO_INDEX_TTL_MS 覆盖（最小 1 小时） */
+export const RADIO_INDEX_TTL_MS = (() => {
+  const raw = Number.parseInt(String(process.env.LEMON_RADIO_INDEX_TTL_MS || ''), 10)
+  if (Number.isFinite(raw) && raw >= 60 * 60 * 1000) return raw
+  return 7 * 24 * 60 * 60 * 1000
+})()
+
+/** 本地命中条数达到请求量的该比例时，可不阻塞等待外网 */
+const LOCAL_ENOUGH_RATIO = 0.6
+
+let tablesReady = false
+
+export function ensureRadioBrowserIndexTables() {
+  const db = getDB()
+  if (!db) return
+  if (tablesReady) return
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS radio_browser_index (
+      stationuuid TEXT PRIMARY KEY,
+      name TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL DEFAULT '',
+      homepage TEXT NOT NULL DEFAULT '',
+      favicon TEXT NOT NULL DEFAULT '',
+      tags TEXT NOT NULL DEFAULT '',
+      country TEXT NOT NULL DEFAULT '',
+      countrycode TEXT NOT NULL DEFAULT '',
+      language TEXT NOT NULL DEFAULT '',
+      codec TEXT NOT NULL DEFAULT '',
+      bitrate INTEGER NOT NULL DEFAULT 0,
+      votes INTEGER NOT NULL DEFAULT 0,
+      fetched_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    CREATE INDEX IF NOT EXISTS idx_rb_index_votes ON radio_browser_index(votes DESC);
+    CREATE INDEX IF NOT EXISTS idx_rb_index_cc_votes ON radio_browser_index(countrycode, votes DESC);
+    CREATE INDEX IF NOT EXISTS idx_rb_index_updated ON radio_browser_index(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_rb_index_name ON radio_browser_index(name COLLATE NOCASE);
+  `)
+  tablesReady = true
+}
+
+function nowSec() {
+  return Math.floor(Date.now() / 1000)
+}
+
+function rowToStation(row) {
+  if (!row) return null
+  return {
+    stationuuid: row.stationuuid || '',
+    name: row.name || '',
+    url: row.url || '',
+    homepage: row.homepage || '',
+    favicon: row.favicon || '',
+    tags: row.tags || '',
+    country: row.country || '',
+    countrycode: row.countrycode || '',
+    language: row.language || '',
+    codec: row.codec || '',
+    bitrate: Number(row.bitrate) || 0,
+    votes: Number(row.votes) || 0,
+    source: 'radio-browser',
+    updatedAt: Number(row.updated_at) || 0,
+  }
+}
+
+function normalizeStation(input) {
+  if (!input || typeof input !== 'object') return null
+  const stationuuid = String(input.stationuuid || '').trim()
+  const name = String(input.name || '').trim()
+  const url = String(input.url_resolved || input.url || '').trim()
+  if (!stationuuid || !name || !url) return null
+  return {
+    stationuuid,
+    name: name.slice(0, 500),
+    url: url.slice(0, 2000),
+    homepage: String(input.homepage || '').trim().slice(0, 2000),
+    favicon: String(input.favicon || '').trim().slice(0, 2000),
+    tags: String(input.tags || '').trim().slice(0, 1000),
+    country: String(input.country || '').trim().slice(0, 120),
+    countrycode: String(input.countrycode || '').trim().toUpperCase().slice(0, 8),
+    language: String(input.language || '').trim().slice(0, 120),
+    codec: String(input.codec || '').trim().slice(0, 40),
+    bitrate: Math.max(0, Number(input.bitrate) || 0),
+    votes: Math.max(0, Number(input.votes) || 0),
+  }
+}
+
+/** 批量写入 / 更新索引；返回写入条数 */
+export function upsertRadioBrowserStations(list) {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return 0
+  const rows = (Array.isArray(list) ? list : [])
+    .map(normalizeStation)
+    .filter(Boolean)
+  if (!rows.length) return 0
+  const ts = nowSec()
+  const stmt = db.prepare(`
+    INSERT INTO radio_browser_index (
+      stationuuid, name, url, homepage, favicon, tags,
+      country, countrycode, language, codec, bitrate, votes,
+      fetched_at, updated_at
+    ) VALUES (
+      @stationuuid, @name, @url, @homepage, @favicon, @tags,
+      @country, @countrycode, @language, @codec, @bitrate, @votes,
+      @ts, @ts
+    )
+    ON CONFLICT(stationuuid) DO UPDATE SET
+      name = excluded.name,
+      url = excluded.url,
+      homepage = excluded.homepage,
+      favicon = excluded.favicon,
+      tags = excluded.tags,
+      country = excluded.country,
+      countrycode = excluded.countrycode,
+      language = excluded.language,
+      codec = excluded.codec,
+      bitrate = excluded.bitrate,
+      votes = excluded.votes,
+      fetched_at = excluded.fetched_at,
+      updated_at = excluded.updated_at
+  `)
+  const tx = db.transaction((items) => {
+    for (const s of items) {
+      stmt.run({ ...s, ts })
+    }
+  })
+  tx(rows)
+  return rows.length
+}
+
+export function getRadioBrowserIndexCount() {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return 0
+  return Number(db.prepare('SELECT COUNT(*) AS c FROM radio_browser_index').get()?.c || 0)
+}
+
+export function getRadioBrowserStationFromIndex(stationuuid) {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return null
+  const uuid = String(stationuuid || '').trim()
+  if (!uuid) return null
+  const row = db.prepare('SELECT * FROM radio_browser_index WHERE stationuuid = ?').get(uuid)
+  return rowToStation(row)
+}
+
+function escapeLike(s) {
+  return String(s || '').replace(/[\\%_]/g, (ch) => `\\${ch}`)
+}
+
+/**
+ * 本地索引搜索。order=random 时在匹配集中随机取。
+ */
+export function searchRadioBrowserIndex({
+  q = '',
+  tag = '',
+  country = '',
+  countrycode = '',
+  limit = 40,
+  offset = 0,
+  order = 'votes',
+} = {}) {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return []
+
+  const lim = Math.min(100, Math.max(1, Number(limit) || 40))
+  const off = Math.max(0, Math.min(20000, Number(offset) || 0))
+  const name = String(q || '').trim()
+  const tagQ = String(tag || '').trim()
+  const countryQ = String(country || '').trim()
+  let codeQ = String(countrycode || '').trim().toUpperCase()
+  if (!codeQ && /^[A-Z]{2}$/i.test(countryQ)) codeQ = countryQ.toUpperCase()
+
+  const where = ['url != \'\'', 'name != \'\'']
+  const params = {}
+
+  if (name) {
+    where.push('(name LIKE @name ESCAPE \'\\\' OR tags LIKE @name ESCAPE \'\\\')')
+    params.name = `%${escapeLike(name)}%`
+  }
+  if (tagQ) {
+    where.push('tags LIKE @tag ESCAPE \'\\\'')
+    params.tag = `%${escapeLike(tagQ)}%`
+  }
+  if (codeQ) {
+    where.push('countrycode = @cc')
+    params.cc = codeQ
+  } else if (countryQ) {
+    where.push('country LIKE @country ESCAPE \'\\\'')
+    params.country = `%${escapeLike(countryQ)}%`
+  }
+
+  const orderKey = String(order || 'votes').toLowerCase() === 'random' ? 'random' : 'votes'
+  const orderSql = orderKey === 'random' ? 'RANDOM()' : 'votes DESC, updated_at DESC'
+  const sql = `
+    SELECT * FROM radio_browser_index
+    WHERE ${where.join(' AND ')}
+    ORDER BY ${orderSql}
+    LIMIT @lim OFFSET @off
+  `
+  params.lim = lim
+  params.off = off
+  const rows = db.prepare(sql).all(params)
+  return rows.map(rowToStation).filter((s) => s.url && s.name)
+}
+
+export function isRadioIndexFreshEnough(stationOrRow) {
+  const updatedAt = Number(stationOrRow?.updatedAt || stationOrRow?.updated_at || 0)
+  if (!updatedAt) return false
+  return (Date.now() - updatedAt * 1000) < RADIO_INDEX_TTL_MS
+}
+
+/** 是否有足够本地结果可直接返回（避免外网超时） */
+export function localIndexEnough(localList, limit) {
+  const need = Math.min(100, Math.max(1, Number(limit) || 40))
+  const n = Array.isArray(localList) ? localList.length : 0
+  if (n <= 0) return false
+  if (n >= need) return true
+  // 索引已有一定规模时，部分命中也优先本地，后台再补
+  const total = getRadioBrowserIndexCount()
+  if (total >= 200 && n >= Math.ceil(need * LOCAL_ENOUGH_RATIO)) return true
+  return false
+}
+
+export function getRadioBrowserIndexStatus() {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) {
+    return { count: 0, oldestUpdatedAt: 0, newestUpdatedAt: 0, ttlMs: RADIO_INDEX_TTL_MS }
+  }
+  const row = db.prepare(`
+    SELECT COUNT(*) AS c,
+           MIN(updated_at) AS oldest,
+           MAX(updated_at) AS newest
+    FROM radio_browser_index
+  `).get()
+  return {
+    count: Number(row?.c || 0),
+    oldestUpdatedAt: Number(row?.oldest || 0),
+    newestUpdatedAt: Number(row?.newest || 0),
+    ttlMs: RADIO_INDEX_TTL_MS,
+  }
+}
+
+/** 取出一批过期条目的 uuid，供静默刷新 */
+export function listStaleRadioBrowserUuids(limit = 40) {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return []
+  const cutoff = nowSec() - Math.floor(RADIO_INDEX_TTL_MS / 1000)
+  const lim = Math.min(100, Math.max(1, Number(limit) || 40))
+  const rows = db.prepare(`
+    SELECT stationuuid FROM radio_browser_index
+    WHERE updated_at < ?
+    ORDER BY updated_at ASC
+    LIMIT ?
+  `).all(cutoff, lim)
+  return rows.map((r) => String(r.stationuuid || '').trim()).filter(Boolean)
+}

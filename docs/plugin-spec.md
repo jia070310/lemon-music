@@ -1,0 +1,298 @@
+# 柠檬音乐 · 插件规范（pluginApiVersion = 1）
+
+> 契约定稿：能力清单、注册 API、清单格式、权限与沙箱。  
+> 产品边界见 [plugin-handoff.md](./plugin-handoff.md)（商店侧栏、播客/电台预置、音源插件化且去柠檬宣发）。  
+> 落雪 / 澜音 / MusicFree / BakaMusic **单源脚本协议不改**。
+
+相关文档：[插件教程](./plugin-tutorial.md) · [开发者指南](./developer-guide.md) · [交接](./plugin-handoff.md)
+
+---
+
+## 1. 目标与非目标
+
+### 目标
+
+- 核心可在**不装任何在线音源插件**时完整运行：本地库、播放、标签、Subsonic 本地、本地曲在线补全（**不含**播客/电台页：二者为预置插件）。
+- **插件商店在左侧栏**：浏览预置、一键启用、本地导入、卸载；**导入即开、卸载即关**。
+- **官方预置插件**（包内自带、不用外下）：至少 **播客**、**电台**，商店一键启用。
+- **在线音源全部由插件提供**：须还原现有搜 / 发现 / 取链试听 / 网络下载 / 音源导入与管理 / 监测 / Subsonic 网络等**功能与样式**；可一个大包或用户自研小包。
+- **不以柠檬名义对外宣发音源能力**（合规：音源不作为柠檬官方卖点 / 署名推广）；宿主 UI 仍按能力门控显示，文案避免「柠檬官方音源」。
+- 人人可按本规范 + 教程做自定义插件（含小音源包）。
+
+### 非目标（本期不做）
+
+- 不改落雪 / MusicFree 等单源脚本协议（仍由音源类插件内部经现有沙箱加载）。
+- 不把**本地库** / **播放器壳** / **账户与路径**做成插件。
+- 不做强制签名审核流、付费商店（商店壳与预置/导入先做）。
+- 本地曲在线补全**不迁入**音源插件（留在核心）。
+
+---
+
+## 2. 能力清单
+
+| Capability ID | 有对应插件时 | 无插件时 | 归属 |
+| --- | --- | --- | --- |
+| `podcast` | 播客侧栏与页、订阅/进度等 | 隐藏播客入口 | **官方预置**插件 |
+| `radio` | 电台侧栏与页 | 隐藏电台入口 | **官方预置**插件 |
+| `mv` | MV 分类浏览 / 播放（第三方入口） | 隐藏第三方插件列表中的 MV | **第三方**功能包（`community.mv`） |
+| `onlineSearch` | 多平台搜歌 / 专辑 / 歌单 | 入口隐藏 | 音源类插件 |
+| `discover` | 推荐 / 榜 / 新歌新碟等 | 无发现页 | 音源类插件 |
+| `playUrlResolve` | 网络曲取链试听 | 不播网络曲 | 音源类插件 |
+| `onlineDownload` | 网络下载入队与音质策略 | 下载页仅本地相关 | 音源类插件 |
+| `sourceManage` | 设置「音源管理」整页（导入/激活/监测） | Tab 隐藏 | 音源类插件 |
+| `onlineSubsonic` | `search3` 合并网络、`ol-` / `op-` 等 | 仅本地；网络 id 提示 | 音源类插件 |
+
+**核心行为（不单独 register）：**
+
+| 行为 | 说明 |
+| --- | --- |
+| 网络条目隐藏 | 无 `playUrlResolve` 时不播网络曲；无 `onlineSearch`/`discover` 时隐藏对应侧栏 |
+| 本地曲在线补全 | **封面 / 歌词 / 标签匹配始终可用**；不依赖音源包是否启用（沿用已激活脚本） |
+| 侧栏商店 | 始终可见；预置包一键启用 |
+
+**永不作为可搬走的 capability：** 本地库扫描与索引、播放器壳、账户与路径管理。
+
+音源类插件可注册上表 `online*` 的全部或子集；大包应一次注册全部 `online*` 以对齐现网。允许用户自研小包；同一 `capabilityId` 同时仅一个插件持有（见 §6）。
+
+### 无音源类插件时的产品行为
+
+| 面 | 行为 |
+| --- | --- |
+| Web 路由 | 隐藏 `/search`、`/discover*`；保留 `/library/search` |
+| 设置 | 无音源管理、无音源监测 |
+| 下载 | 去掉「仅网络下载」相关入口 |
+| 播放 | 不解析、不播放网络曲 |
+| 服务端启动 | 不做网络曲库 / 发现预热、不预载音源元数据 |
+| Subsonic | 只搜 / 流本地；遇到网络链提示「当前无网络源插件」，引导在插件商店导入或改播本地 |
+| 插件商店 | 仍可启用预置播客/电台；音源依赖用户导入/发现（不以柠檬音源名义宣发） |
+
+### 无播客 / 电台 / MV 插件时
+
+| 面 | 行为 |
+| --- | --- |
+| 侧栏 | 隐藏「播客」「电台」「MV」 |
+| 路由 | `/podcasts*`、`/radio` 提示启用预置插件；`/mv*` 提示安装第三方 `community.mv` |
+
+---
+
+## 3. 版本契约
+
+| 字段 | 含义 |
+| --- | --- |
+| 核心 `pluginApiVersion` | 当前为 **`1`** |
+| 清单 `engines.lemonPlugin` | 插件声明所需的核心 API 主版本（整数） |
+
+加载规则：
+
+1. 读取 `lemon-plugin.json`。
+2. 若 `engines.lemonPlugin !==` 核心 `pluginApiVersion` → **拒绝加载**，提示升级应用或插件。
+3. 仅主版本精确匹配（v1 不做范围表达式）；日后若引入兼容范围，另开 `pluginApiVersion = 2` 说明。
+
+---
+
+## 4. 清单格式 `lemon-plugin.json`
+
+插件包形态：
+
+- **推荐**：zip，根目录含 `lemon-plugin.json` + `main` 指向的入口文件；
+- **亦可**：单目录（开发用），同级放置清单与入口。
+
+```json
+{
+  "id": "community.online-sources",
+  "name": "在线音源",
+  "version": "1.0.0",
+  "description": "搜索、发现、取链试听、网络下载与音源管理（第三方功能包，非柠檬官方宣发）",
+  "engines": { "lemonPlugin": 1 },
+  "main": "index.js",
+  "permissions": [
+    "net",
+    "routes",
+    "ui.routes",
+    "library.read",
+    "settings.read"
+  ],
+  "contributes": {
+    "capabilities": [
+      "onlineSearch",
+      "discover",
+      "playUrlResolve",
+      "onlineDownload",
+      "sourceManage",
+      "onlineSubsonic"
+    ]
+  }
+}
+```
+
+> 上例为音源类功能示意（中性 id，避免「柠檬官方音源」宣发）。预置播客/电台用 `lemon.podcast` / `lemon.radio`；第三方 MV 用 `community.mv`（`["mv"]`），permissions 按需收敛。
+
+### 字段说明
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | 全局唯一，建议 reverse-DNS（如 `community.online-sources`、`com.example.hello-search`）；音源类包勿用 `lemon.` 前缀 |
+| `name` | 是 | 展示名 |
+| `version` | 是 | 插件自身 semver 字符串 |
+| `description` | 否 | 简介 |
+| `engines.lemonPlugin` | 是 | 必须为 `1`（与当前核心一致） |
+| `main` | 是 | 相对包根的入口模块（ESM） |
+| `permissions` | 是 | 权限字符串数组，见 §5；未声明的权限不可用 |
+| `contributes.capabilities` | 是 | 拟注册的能力 ID 列表；实际 `register` 时不得超出此列表 |
+
+---
+
+## 5. 权限列表
+
+| 权限 | 允许的行为 |
+| --- | --- |
+| `net` | 经核心提供的 HTTP 客户端出站请求（禁止插件私自 `require('http')` 绕过） |
+| `routes` | 向 Express 注册 `/api/plugins/<pluginId>/…` 子路由 |
+| `ui.routes` | 声明前端路由/菜单贡献（由核心按能力门控合并） |
+| `library.read` | 只读访问当前用户可见的曲库索引元数据（路径列表、标签字段） |
+| `library.write` | 写曲库相关数据（一期官方大包不需要；自定义插件慎用） |
+| `settings.read` | 读与插件相关的用户设置项 |
+| `settings.write` | 写插件私有设置命名空间 |
+
+规则：
+
+- 清单未声明的权限，运行时 API 调用直接抛错 / 返回拒绝。
+- `contributes.capabilities` 中若含 `playUrlResolve` / `onlineSearch` 等通常需要 `net`；核心可在加载时做软校验并警告，但不替代显式声明。
+
+---
+
+## 6. 注册 API（核心契约）
+
+实现落点（接线阶段）：例如 `server/plugin/capabilityRegistry.js`、`server/plugin/loader.js`。
+
+### 6.1 核心导出（概念）
+
+```js
+/** 当前核心插件 API 版本 */
+export const PLUGIN_API_VERSION = 1
+
+/**
+ * 由插件在 activate 内调用。
+ * @param {string} pluginId 须与清单 id 一致
+ * @param {{ apiVersion: number, capabilities: Record<string, object> }} payload
+ */
+registerCapabilities(pluginId, payload)
+
+/** 卸载：移除该插件注册的全部能力、路由与 UI 贡献 */
+unregisterPlugin(pluginId)
+
+hasCapability(capabilityId)
+getCapability(capabilityId) // 无则 null
+listCapabilities() // string[]
+```
+
+### 6.2 `registerCapabilities` 约定
+
+```js
+registerCapabilities(pluginId, {
+  apiVersion: 1,
+  capabilities: {
+    onlineSearch: {
+      searchSongs: async (query, opts) => { /* ... */ },
+      searchAlbums: async (query, opts) => { /* ... */ },
+      searchPlaylists: async (query, opts) => { /* ... */ },
+    },
+    discover: {
+      // 与现有 discover 入口对齐的方法集（接线时按 discoverSdk 对齐）
+    },
+    playUrlResolve: {
+      resolvePlayUrl: async (track, opts) => { /* { url, ... } */ },
+    },
+    onlineDownload: {
+      // 可由 playUrlResolve + 核心 download 队列消费；大包可提供补充 hooks
+    },
+    sourceManage: {
+      // hooks；或依赖 permissions.routes 自挂管理 API
+    },
+    onlineSubsonic: {
+      searchOnline: async (query, opts) => { /* ... */ },
+      resolveStreamMeta: async (onlineId, opts) => { /* ... */ },
+    },
+  },
+})
+```
+
+约束：
+
+1. `payload.apiVersion` 必须等于 `PLUGIN_API_VERSION`。
+2. `capabilities` 的 key **只能**是清单 `contributes.capabilities` 的子集。
+3. 同一 `capabilityId` 同时只允许一个插件持有；后注册冲突则拒绝并保留先注册者（或卸载后再装）。
+4. `unregisterPlugin` 必须幂等。
+
+### 6.3 插件入口生命周期
+
+入口模块默认导出或命名导出：
+
+```js
+export async function activate(api) {
+  // api: { pluginId, registerCapabilities, permissions, log, http?, ... }
+  api.registerCapabilities({
+    apiVersion: 1,
+    capabilities: { /* ... */ },
+  })
+}
+
+export async function deactivate() {
+  // 可选；核心仍会调用 unregisterPlugin(pluginId)
+}
+```
+
+- **导入** → 校验清单 / 版本 / 权限 → 加载 `main` → `activate` → 成功才标记已启用。
+- **卸载** → `deactivate`（若有）→ `unregisterPlugin` → 删除包文件。
+- 无「包内半开」：不做「已导入但关闭在线」的二级开关；要关就卸载。
+
+### 6.4 前端门控
+
+- 建议接口：`GET /api/plugins/capabilities`（或并入 bootstrap），返回当前已注册能力 ID 列表。
+- 路由与菜单**只问** `has('discover')` 等，禁止硬编码「必有音源」。
+
+---
+
+## 7. 沙箱与失败隔离
+
+| 层级 | 说明 |
+| --- | --- |
+| 外层插件 | 加载 `activate` / 运行期调用包在 try/catch；**不得**因插件抛错导致 HTTP `listen` 崩溃或拖垮整进程 |
+| 内层音源脚本 | 音源大包内部继续使用现有 [`server/sourceManager.js`](../server/sourceManager.js) 的 vm 沙箱加载落雪等脚本 |
+| 出站网络 | 仅通过核心注入的、受 `net` 权限约束的客户端 |
+| 文件系统 | 插件只能读写自己的安装目录与核心明确开放的路径；禁止任意读 NAS 根 |
+
+坏插件：加载失败时标记错误状态并提示用户，不影响其它已加载插件与核心功能。
+
+---
+
+## 8. 预置插件与音源包约定
+
+### 8.1 官方预置（可用柠檬名义）
+
+| 建议 `id` | 能力 | 说明 |
+| --- | --- | --- |
+| `lemon.podcast` | `podcast` | 随安装介质预置；商店一键启用，不用外下 |
+| `lemon.radio` | `radio` | 同上 |
+
+### 8.2 第三方功能包（不以柠檬名义宣发 · 不内置）
+
+| 项 | 约定 |
+| --- | --- |
+| 分发 | 源码在仓库 `plugin-packs/community.*`；**不**进 `plugins/presets/`，需商店安装 zip |
+| MV | `community.mv` 自带 API + 页面；经 `routes` / `ui.routes` 挂载；入口在侧栏「第三方插件」外展列表 |
+| 音源包 | `community.online-sources`：全部 `online*` + `sourceManage`；包内 SDK，`bindOnlineMedia` |
+| 对外 | 勿写成「柠檬官方音源 / 官方 MV」；商店角标用「第三方功能包」 |
+| 小包 | 允许；教程示例继续用 `com.example.*` |
+
+宿主保留现有音源 / MV 页面与样式，仅按对应 capability 显示。
+
+---
+
+## 9. 实现顺序（参考）
+
+1. 更新本契约 + [交接](./plugin-handoff.md)（**当前步骤**）。
+2. registry + 加载器 + **侧栏「插件商店」**（预置一键启用 / 本地导入 / 已安装）。
+3. 播客、电台拆为预置插件 + 侧栏/路由门控（默认启用）。
+4. 在线调用改经 registry；打音源功能包并接满现有 UI；文案去柠檬音源宣发。
+5. 文档化用户小音源包；最后物理瘦核心发行物。

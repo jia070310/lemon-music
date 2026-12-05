@@ -1,0 +1,12 @@
+{
+  "id": "lemon.radio",
+  "name": "网络电台",
+  "version": "1.0.0",
+  "description": "收听网络电台（官方预置，可一键启用）",
+  "engines": { "lemonPlugin": 1 },
+  "main": "index.js",
+  "permissions": ["net", "ui.routes", "settings.read", "settings.write"],
+  "contributes": {
+    "capabilities": ["radio"]
+  }
+}
