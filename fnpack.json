@@ -3,13 +3,13 @@
   "source_info": {
     "name": "柠檬音乐",
     "author": "jia07",
-    "homepage": "https://github.com/jia070310/lemon-music",
-    "description": "柠檬音乐官方外部应用源：飞牛 NAS 原生 FPK，本地音乐库 / 播客 / 电台 / Subsonic。"
+    "homepage": "https://github.com/jia070310/lemon-muisc",
+    "description": "柠檬音乐官方外部应用源：飞牛 NAS 原生 FPK，支持自动检查更新。"
   },
   "apps": {
     "lemon-music": {
       "display_name": "柠檬音乐",
-      "desc": "<b>本地音乐库、标签整理、播放、播客与网络电台</b>。支持 Subsonic / OpenSubsonic 与柠檬开放 API，第三方播放器可连本机曲库与播客。<br><br><b>亮点</b><br>· 音乐库：扫库、每日推荐、推荐歌单、漫游<br>· 播客 / 电台：订阅收听、拟物收音机、Radio Browser<br>· 文件：标签编辑、清理、伪 FLAC 检测、按歌手整理<br>· 播放：全屏逐字歌词、频谱与风格配色<br><br><b>依赖</b>：应用中心 <b>Node.js v22</b>。目录可在安装向导或「访问权限」中指定；卸载可选保留配置。<br><br><b>免责声明</b>：仅供个人合法使用，请遵守当地法律与平台条款。",
+      "desc": "<b>多平台搜歌、本地音乐库、标签整理与高品质下载</b>。兼容落雪、澜音、MusicFree、BakaMusic 音源插件，浏览器内完成找歌 → 试听 → 下载 → 整理。<br><br><b>亮点</b><br>· 搜索：酷我 / 酷狗 / QQ / 网易云 / 咪咕等（依导入脚本）；FLAC · Hi-Res · 母带，支持批量下载<br>· 音乐库：每日推荐（本地+平台混搭）、推荐歌单、漫游播放<br>· 文件管理：标签编辑、清理（重复/小文件）、伪 FLAC 检测、按歌手整理<br>· 播放：全屏逐字歌词、频谱与风格配色<br><br><b>依赖</b>：应用中心 <b>Node.js v22</b>。目录可在安装向导或「访问权限」中指定；卸载可选保留配置。<br><br><b>免责声明</b>：仅供个人合法使用，请遵守当地法律与平台条款。",
       "platform": [
         "x86",
         "arm"
@@ -26,33 +26,16 @@
         "./docs/screenshots/intro-appearance-v1.2.17.png"
       ],
       "readme_url": "./README.md",
-      "bug_report_url": "https://github.com/jia070310/lemon-music/issues",
+      "bug_report_url": "https://github.com/jia070310/lemon-muisc/issues",
       "maintainer": "jia07",
-      "maintainer_url": "https://github.com/jia070310/lemon-music",
+      "maintainer_url": "https://github.com/jia070310/lemon-muisc",
       "distributor": "jia07",
-      "distributor_url": "https://github.com/jia070310/lemon-music",
+      "distributor_url": "https://github.com/jia070310/lemon-muisc",
       "run_as": "package",
       "install_type": "",
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.17.26": {
-          "changelog": "歌词 · 逐词；全屏「改歌词」跟随当前「逐字」显示：优先拉取增强/逐词时间轴；设置「试听/下载歌词样式 = 逐词」时，标签编辑网络获取 / 批量整理同步逐词，并在歌词编辑区提示后台模式；播放；`localhost` 开发页不再误报「局域网直出失败」；本机与局域网直出策略分开文案；WebSocket 增加应用层 / 协议层心跳，降低中间层掐断长连接概率",
-          "updated_at": "2026-11-24T22:55:07+08:00",
-          "os_min_version": "1.1.8",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.17.26/lemon-music-1.2.17.26-x86.fpk",
-              "sha256": "deb6225e1a94fdbc5f9c5947c63dc9ba24e4fc88305fe677fa305c3fface8850",
-              "size": 5745869
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.17.26/lemon-music-1.2.17.26-arm.fpk",
-              "sha256": "fd9eb14cbbf32b4c8fe3f9f4d9aa1ffe0d6461031f68af56b8f87b71e75c2f2a",
-              "size": 5745869
-            }
-          }
-        },
         "1.2.17.27": {
           "changelog": "紧急修复 bug",
           "updated_at": "2026-11-24T23:43:24+08:00",
@@ -224,19 +207,36 @@
           }
         },
         "1.2.22": {
-          "changelog": "本版重点；**关于页**：仓库链接改为公开仓 `jia070310/lemon-music`；关闭版本检测与应用内 / 后台静默更新（`LEMON_ALLOW_INAPP_UPDATE` 默认关闭）；**介绍站**：文案去音源宣发，能力展示对齐本地库 / 播放 / 播客 / 电台；Pages 改由公开仓部署；**插件商店**：在线目录隐藏本机已装条目（有新版本时仍显示可更新）；签名版若曾开启应用内更新，本版默认关闭；请到应用中心手动安装本 FPK。",
-          "updated_at": "2026-12-05T00:16:03+08:00",
+          "changelog": "本版重点；**关于页**：仓库链接改为公开仓 `jia070310/lemon-music`；关闭版本检测与应用内 / 后台静默更新（`LEMON_ALLOW_INAPP_UPDATE` 默认关闭）；**介绍站**：文案去音源宣发，能力展示对齐本地库 / 播放 / 播客 / 电台；Pages 改由公开仓部署；**插件商店**：在线目录隐藏本机已装条目（有新版本时仍显示可更新）；签名版若曾开启应用内更新，本版默认关闭；请到应用中心手动安装本 FPK。本 Release 仅在私有仓发布。",
+          "updated_at": "2026-12-04T23:08:32+08:00",
           "os_min_version": "1.1.8",
           "packages": {
             "x86": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.22/lemon-music-1.2.22-x86.fpk",
-              "sha256": "23323870a2f08e953b20735bb52f958525b6e4389ab75d9a323a1dc06ff83bef",
-              "size": 6864079
+              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.22/lemon-music-1.2.22-x86.fpk",
+              "sha256": "2e67e0a71d1f0971e8da697bfa94909d5892fbf6808725c55b51f88e2fe30304",
+              "size": 7046159
             },
             "arm": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.22/lemon-music-1.2.22-arm.fpk",
-              "sha256": "e70ee92c2cfe402650b500195e2388fa3ca0c85c2441293bf7408947a388080a",
-              "size": 6864085
+              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.22/lemon-music-1.2.22-arm.fpk",
+              "sha256": "97ddb139be14b11cbb52a56dc017920deed4ac45a77cb55b0cb8789cf8644f93",
+              "size": 7046162
+            }
+          }
+        },
+        "1.2.23": {
+          "changelog": "飞牛上架适配；以包用户运行（不再 root）；桌面入口接入统一网关 `/app/lemon-music`；默认只监听本机 `127.0.0.1`；设置中可开启「局域网端口访问」供 Subsonic / Amcfy 等；其它；Subsonic 元数据深链相关能力与设置页说明完善",
+          "updated_at": "2026-12-05T23:08:08+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.23/lemon-music-1.2.23-x86.fpk",
+              "sha256": "6b60b963f8919b73bed951ff7f33819de3df3d289218bb147ec86ab735b3d5ec",
+              "size": 7264925
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.23/lemon-music-1.2.23-arm.fpk",
+              "sha256": "91b102541e666e3c5d628c87840a193acf810923da39c4d9e5857851ae38e8aa",
+              "size": 7264975
             }
           }
         }
