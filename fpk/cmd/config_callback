@@ -8,8 +8,17 @@ log_config "config_callback start music=${wizard_music_path:-} downloads=${wizar
 
 save_accessible_paths
 
+# 飞牛保存「可访问文件 / 运行设置」后会读 TRIM_TEMP_LOGFILE 提示用户
+tip_restart() {
+  echo "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+}
+
 if ! apply_saved_paths; then
-  echo "请在「访问权限」添加音乐库与下载文件夹，或在「运行设置」填写绝对路径。" > "${TRIM_TEMP_LOGFILE}"
+  if [ -n "${TRIM_DATA_ACCESSIBLE_PATHS:-}" ]; then
+    tip_restart "已记录授权目录。请到「运行设置」确认音乐库/下载路径，然后停用柠檬音乐再启用，新路径才会生效。"
+  else
+    tip_restart "请在「可访问文件」添加音乐库与下载文件夹，或在「运行设置」填写绝对路径；保存后请停用再启用。"
+  fi
   log_config "config_callback paths incomplete"
   exit 1
 fi
@@ -36,8 +45,8 @@ DOWNLOADS_HOST_PATH=${downloads}
 EOF
 save_paths "${music}" "${downloads}" "${config}"
 ensure_desktop_entry || true
-log_config "config_callback saved env music=${music} port=${listen_port}"
+log_config "config_callback saved env music=${music} port=${listen_port} accessible=${TRIM_DATA_ACCESSIBLE_PATHS:-}"
 
-# 若正在运行则提示用户停用再启用（避免配置回调里杀进程导致飞牛状态错乱）
-echo "已保存。请停用后再启用，使目录 / 端口生效。" > "${TRIM_TEMP_LOGFILE}"
+# 不在回调里杀进程（会打乱飞牛状态）；明确提示用户手动停用再启用
+tip_restart "已保存。请先停用「柠檬音乐」，再重新启用，新的可访问路径 / 数据目录才会生效。"
 exit 0

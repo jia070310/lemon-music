@@ -409,23 +409,23 @@
             <div v-if="needsPathSetup" class="setup-alert">
               <strong>尚未配置数据目录</strong>
               <p v-if="pathsRuntimeIsContainer">请把宿主机音乐目录挂载到容器 <b>/music</b>，下载目录挂到 <b>/downloads</b>（见 docker-compose），重启后再扫描音乐库。也可在下方手动添加音乐库路径。</p>
-              <p v-else>请到飞牛「应用设置 → <b>访问权限</b>」用文件夹选择器添加音乐库与下载目录（会自动授权）。也可在「运行设置」填写绝对路径。</p>
+              <p v-else>请到飞牛「应用设置 → <b>可访问文件</b>」添加音乐库与下载目录，保存后<strong>停用再启用</strong>。也可在「运行设置」填写绝对路径。</p>
             </div>
             <div v-else class="paths-inner">
               <div class="summary-row">
                 <span class="summary-key">音乐库</span>
-                <code class="summary-val">{{ mountInfo?.music?.host || (pathsRuntimeIsContainer ? '/music' : '未设置') }}</code>
+                <code class="summary-val">{{ formatMountHost(mountInfo?.music) || (pathsRuntimeIsContainer ? '/music' : '未设置') }}</code>
               </div>
               <div class="summary-row">
                 <span class="summary-key">下载</span>
-                <code class="summary-val">{{ mountInfo?.downloads?.host || (pathsRuntimeIsContainer ? '/downloads' : '未设置') }}</code>
+                <code class="summary-val">{{ formatMountHost(mountInfo?.downloads) || (pathsRuntimeIsContainer ? '/downloads' : '未设置') }}</code>
               </div>
               <div class="summary-row" v-if="mountProbeText">
                 <span class="summary-key">探测</span>
                 <span class="summary-val">{{ mountProbeText }}</span>
               </div>
               <p v-if="pathsRuntimeIsContainer" class="summary-tip">Docker：修改宿主机卷映射后重启容器。下方「音乐库路径」用于扫描，默认已包含 /music。</p>
-              <p v-else class="summary-tip">飞牛应用设置 → 运行设置（或访问权限授权两个文件夹）→ 保存后停用再启用。</p>
+              <p v-else class="summary-tip">飞牛应用设置 →「可访问文件」或「运行设置」改路径后，请停用再启用，新路径才会生效。</p>
             </div>
           </section>
 
@@ -3154,6 +3154,21 @@ const needsPathSetup = ref(false)
 const pathsRuntimeIsContainer = ref(false)
 const mountInfo = ref(null)
 const mountProbeText = ref('')
+
+/** 数据目录展示：host 必须是字符串，兼容嵌套对象 / 历史 [object Object] 污染 */
+function formatMountHost(entry) {
+  if (entry == null || entry === '') return ''
+  if (typeof entry === 'string') {
+    const s = entry.trim()
+    if (!s || s === '[object Object]') return ''
+    return s
+  }
+  if (typeof entry === 'object') {
+    return formatMountHost(entry.host ?? entry.path ?? entry.value ?? entry.container ?? '')
+  }
+  return ''
+}
+
 const ffmpegStatus = ref({
   available: false,
   path: '',

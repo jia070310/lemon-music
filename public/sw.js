@@ -2,7 +2,7 @@
  * 多域名各自独立注册 SW；导航与 assets 均网络优先，避免旧壳引用已失效的 hash 资源导致白屏。
  * 飞牛 App：导航若被 trim_http_cgi 直接打回 "invalid token"，先续期 /app/token 再重试一次。
  */
-const CACHE = 'lemon-shell-v1.2.26-gw-token'
+const CACHE = 'lemon-shell-v1.2.27-gw-token'
 
 /** SW 位于 /sw.js 或 /app/lemon-music/sw.js */
 const APP_BASE = self.location.pathname.replace(/\/sw\.js$/i, '') || ''

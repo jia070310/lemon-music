@@ -171,6 +171,20 @@
         </li>
       </ul>
     </section>
+
+    <ConfirmModal
+      :open="Boolean(uninstallTarget)"
+      title="卸载插件"
+      :message="uninstallTarget ? `确定卸载「${uninstallTarget.name}」？` : ''"
+      hint="预置插件不可卸载。卸载后需重新导入或从商店安装。"
+      confirm-text="卸载"
+      cancel-text="取消"
+      danger
+      :busy="Boolean(uninstallTarget && busyId === uninstallTarget.id)"
+      busy-text="卸载中…"
+      @cancel="closeUninstallConfirm"
+      @confirm="confirmUninstall"
+    />
   </div>
 </template>
 
@@ -181,6 +195,7 @@ import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
 import { refreshPluginBootstrap } from '../stores/plugins.js'
+import ConfirmModal from '../components/ConfirmModal.vue'
 
 defineOptions({ name: 'PluginStore' })
 
@@ -301,14 +316,28 @@ async function disableLocal(p) {
   await disable({ id: p.id, name: p.name })
 }
 
-async function uninstall(p) {
-  if (!confirm(`确定卸载「${p.name}」？预置插件不可卸载。`)) return
+const uninstallTarget = ref(null)
+
+function uninstall(p) {
+  if (!p || p.bundled) return
+  uninstallTarget.value = { id: p.id, name: p.name }
+}
+
+function closeUninstallConfirm() {
+  if (uninstallTarget.value && busyId.value === uninstallTarget.value.id) return
+  uninstallTarget.value = null
+}
+
+async function confirmUninstall() {
+  const p = uninstallTarget.value
+  if (!p) return
   busyId.value = p.id
   error.value = ''
   notice.value = ''
   try {
     applyCatalog(await api.plugins.uninstall(p.id))
     notice.value = `已卸载「${p.name}」`
+    uninstallTarget.value = null
     await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, '卸载失败')
