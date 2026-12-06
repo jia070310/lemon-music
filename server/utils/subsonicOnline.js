@@ -269,17 +269,120 @@ function mimeOfAudioSuffix(suffix) {
   return map[ext] || 'audio/mpeg'
 }
 
-function suffixFromOnlineSnap(snap) {
-  const types = Array.isArray(snap?.types) ? snap.types : []
-  for (const t of types) {
-    const fmt = String(t?.format || '').toLowerCase()
-    if (fmt) return fmt
-    const quality = String(t?.type || '').toLowerCase()
-    if (quality.includes('flac')) return 'flac'
-    if (quality === '128k' || quality === '320k') return 'mp3'
-    if (quality.includes('atmos') || quality.includes('hires')) return 'm4a'
+/** 音源 types[].size 可能是字节数或 "3.2MB" 文案 */
+function parseAudioSizeBytes(raw) {
+  if (raw == null || raw === '') return 0
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw)
+  const s = String(raw).trim().replace(/,/g, '')
+  if (!s) return 0
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s)
+    // 纯小数多半是 MB 文案漏了单位；大整数按字节
+    if (n > 0 && n < 1000 && s.includes('.')) return Math.round(n * 1024 * 1024)
+    return n > 0 ? Math.round(n) : 0
   }
+  const m = s.match(/^([\d.]+)\s*(b|byte|bytes|k|kb|kib|m|mb|mib|g|gb|gib)?$/i)
+  if (!m) return 0
+  const n = Number(m[1])
+  if (!Number.isFinite(n) || n <= 0) return 0
+  const unit = String(m[2] || 'b').toLowerCase()
+  const mult = unit.startsWith('g')
+    ? 1024 ** 3
+    : unit.startsWith('m')
+      ? 1024 ** 2
+      : unit.startsWith('k')
+        ? 1024
+        : 1
+  return Math.round(n * mult)
+}
+
+function bitRateKbpsFromQuality(q) {
+  const s = String(q || '').toLowerCase()
+  if (s === '128k' || s === '128') return 128
+  if (s === '192k' || s === '192') return 192
+  if (s === '320k' || s === '320') return 320
+  if (s.includes('flac24') || s.includes('hires') || s.includes('master')) return 1500
+  if (s.includes('flac')) return 900
+  if (s.includes('atmos')) return 768
+  return 0
+}
+
+function suffixFromQuality(quality, format = '') {
+  const fmt = String(format || '').toLowerCase().replace(/^\./, '')
+  if (fmt) return fmt
+  const q = String(quality || '').toLowerCase()
+  if (q.includes('flac') || q.includes('hires') || q.includes('master')) return 'flac'
+  if (q === '128k' || q === '320k' || q === '192k') return 'mp3'
+  if (q.includes('atmos')) return 'm4a'
   return 'mp3'
+}
+
+/** 统一 types：兼容 qualitys/qualities 对象（MusicFree / 部分音源） */
+function normalizeOnlineTypes(snap) {
+  if (Array.isArray(snap?.types) && snap.types.length) {
+    return snap.types.filter((t) => t && String(t.type || '').trim())
+  }
+  const bag = snap?.qualitys || snap?.qualities
+  if (!bag || typeof bag !== 'object') return []
+  const out = []
+  for (const [rawType, info] of Object.entries(bag)) {
+    const type = String(rawType || '').trim()
+    if (!type) continue
+    const size = info != null && typeof info === 'object'
+      ? (info.size ?? info.length ?? info.bytes)
+      : info
+    const format = info != null && typeof info === 'object' ? info.format : undefined
+    out.push(size != null && size !== ''
+      ? { type, size: String(size), ...(format ? { format } : {}) }
+      : { type, ...(format ? { format } : {}) })
+  }
+  return out
+}
+
+/**
+ * 选一条音质给 Subsonic Child（Amcfy 等用 size/bitRate 显示容量）。
+ * 优先与当前 stream 默认 128k 对齐；没有则按常见档位从高到低。
+ */
+function pickOnlineQualityMeta(snap) {
+  const types = normalizeOnlineTypes(snap)
+  const byType = new Map()
+  for (const t of types) {
+    const type = String(t?.type || '').trim()
+    if (type) byType.set(type, t)
+  }
+  const order = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master']
+  let chosen = byType.get('128k') || null
+  if (!chosen) {
+    for (const q of order) {
+      if (byType.has(q)) {
+        chosen = byType.get(q)
+        break
+      }
+    }
+  }
+  if (!chosen && types[0]) chosen = types[0]
+
+  const quality = String(chosen?.type || snap?.quality || '128k').trim() || '128k'
+  const duration = Math.max(0, Math.round(parseTrackDurationSec(snap) || 0))
+  let size = parseAudioSizeBytes(chosen?.size ?? snap?.size)
+  let bitRate = bitRateKbpsFromQuality(quality)
+  if (!size && bitRate > 0 && duration > 0) {
+    size = Math.round((bitRate * 1000 * duration) / 8)
+  }
+  if ((!bitRate || bitRate <= 0) && size > 0 && duration > 0) {
+    bitRate = Math.max(1, Math.round((size * 8) / duration / 1000))
+  }
+  const suffix = suffixFromQuality(quality, chosen?.format)
+  return {
+    quality,
+    suffix,
+    size: size > 0 ? size : undefined,
+    bitRate: bitRate > 0 ? bitRate : undefined,
+  }
+}
+
+function suffixFromOnlineSnap(snap) {
+  return pickOnlineQualityMeta(snap).suffix || 'mp3'
 }
 
 export function toChildOnlineSong(snap, key) {
@@ -294,7 +397,8 @@ export function toChildOnlineSong(snap, key) {
   if (!artist || looksLikeOnlineTrackKey(artist)) artist = '未知艺术家'
   if (!album || looksLikeOnlineTrackKey(album)) album = '未知专辑'
   const duration = Math.max(0, Math.round(parseTrackDurationSec(snap) || 0))
-  const suffix = suffixFromOnlineSnap(snap)
+  const qMeta = pickOnlineQualityMeta(snap)
+  const suffix = qMeta.suffix || suffixFromOnlineSnap(snap)
   const source = String(snap?.source || splitOnlineKey(k)?.source || '').trim()
   const rawAlbumId = String(snap?.albumId || snap?.albumMid || snap?.albummid || '').trim()
   const onlineAlbumId = String(snap?.onlineAlbumId || '').trim()
@@ -308,9 +412,11 @@ export function toChildOnlineSong(snap, key) {
     album,
     artist,
     coverArt: id,
+    size: qMeta.size,
     contentType: mimeOfAudioSuffix(suffix),
     suffix,
     duration: duration || undefined,
+    bitRate: qMeta.bitRate,
     path: `online/${k}`,
     isVideo: false,
     albumId: onlineAlbumId || undefined,
@@ -330,6 +436,7 @@ function searchItemToOnlineSnap(item) {
   if (!name || looksLikeOnlineTrackKey(name) || name === songId || name === key) {
     name = ''
   }
+  const types = normalizeOnlineTypes(item)
   return {
     ...item,
     key,
@@ -343,7 +450,7 @@ function searchItemToOnlineSnap(item) {
     albumName: item.albumName || item.album || '',
     img: item.img || item.picUrl || '',
     picUrl: item.picUrl || item.img || '',
-    types: Array.isArray(item.types) ? item.types : [],
+    types,
   }
 }
 

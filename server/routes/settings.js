@@ -31,8 +31,39 @@ import {
   updateSubsonicCredential,
   deleteSubsonicCredential,
 } from '../utils/subsonicCredentials.js'
+import {
+  getRuntimeListenHost,
+  getServicePort,
+  isNativeRuntime,
+  pickLanIpv4,
+} from '../utils/listenHostConfig.js'
 
 export const settingsRouter = Router()
+
+function buildSubsonicServerUrls(req) {
+  const port = getServicePort()
+  const runtime = getRuntimeListenHost()
+  const lanIp = pickLanIpv4()
+  const tcpHost = lanIp || '127.0.0.1'
+  // 第三方 App 认 host:port；网页入口走统一网关
+  const serverUrl = `http://${tcpHost}:${port}`
+  const restBaseUrl = `${serverUrl}/rest`
+  const hostHdr = String(req.get('host') || '').split(',')[0].trim()
+  const proto = req.protocol || 'http'
+  const webUrl = hostHdr ? `${proto}://${hostHdr}` : ''
+  return {
+    serverUrl,
+    restBaseUrl,
+    webUrl,
+    port,
+    listenHost: runtime,
+    lanIp: lanIp || '',
+    native: isNativeRuntime(),
+    gatewayHint: isNativeRuntime()
+      ? '飞牛桌面/App 经统一网关 /app/lemon-music 在系统浏览器打开；Amcfy 等第三方请用下方「服务根地址」（局域网 IP:端口）。'
+      : '',
+  }
+}
 
 const SENSITIVE_KEYS = new Set(['mail.smtp.pass', 'subsonic.appPassword'])
 
@@ -121,8 +152,7 @@ settingsRouter.get('/subsonic', (req, res) => {
     const apiKey = ensureSubsonicApiKey(req.user.id)
     const appPassword = getSubsonicAppPassword(req.user.id)
     const credentials = listSubsonicCredentials(req.user.id)
-    const proto = req.protocol || 'http'
-    const host = req.get('host') || 'localhost:7983'
+    const urls = buildSubsonicServerUrls(req)
     res.json({
       ok: true,
       username: req.user.username,
@@ -131,13 +161,13 @@ settingsRouter.get('/subsonic', (req, res) => {
       appPassword,
       apiKey,
       credentials,
-      restBaseUrl: `${proto}://${host}/rest`,
-      serverUrl: `${proto}://${host}`,
+      ...urls,
       tips: {
         password: '三种鉴权：① 密码 u+p（登录密码或连接密码）；② Token u+t+s（必须先设连接密码）；③ apiKey（OpenSubsonic，勿与 u/p/t/s 混用）。',
         apiKey: '支持 OpenSubsonic apiKey 的客户端可只填 API Key，无需用户名密码。',
         token: 'Token 鉴权客户端（如 Flacbox 默认）须先设置连接密码；密码框填连接密码，不是登录密码。',
         guests: '可为家人朋友单独创建 API Key 或连接密码，随时停用或删除，不影响主凭证。',
+        network: urls.gatewayHint || '服务根地址供第三方 App 使用；须能访问该主机端口。',
       },
     })
   } catch (e) {

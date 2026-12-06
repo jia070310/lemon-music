@@ -14,7 +14,40 @@
 
 **怎么填：** 多数客户端（Symfonium、Amperfy、Ultrasonic、Flacbox 等）服务器栏只需填**服务根地址**，App 会自动请求 `/rest`，**不必**在路径里手写 `/rest`。仅当客户端明确要求「REST / API Base URL」时，再填带 `/rest` 的完整地址。
 
-Web 端：**设置 → 账号管理 → Subsonic 连接** 可复制地址与 API Key。
+Web 端：**设置 → 账号管理 → Subsonic 连接** 可复制地址与 API Key；也可使用「一键连接箭头音乐」。
+
+### 一键连接箭头音乐（深链）
+
+箭头官方「新增平台」深链（参数值须 **URL 编码**）：
+
+```text
+amcfy://app/api?type=add-platform&platform={platform}&url={url}&auth={password|api-key}&username={username}&password={password}&remark={remark}
+```
+
+- `type`：固定 `add-platform`
+- `platform`：柠檬填 `subsonic`（箭头举例还有 `navidrome` / `jellyfin`）
+- `url`：柠檬**服务根地址**（不要带 `/rest`）
+- `auth`：`api-key`（仅 Subsonic 系）或 `password`
+- `api-key` 时追加 `apiKey=`，不要带 `username` / `password`
+- `password` 时带 `username` + `password`（登录密码或连接密码）
+- `remark`：连接列表备注，默认可用「柠檬音乐」
+
+设置页「连接箭头音乐」按条分开操作（箭头一次只收一条深链）：
+
+- **新增平台**：打开 / 复制 `type=add-platform`（服务根地址 + 主 API Key）
+- **歌词 / 封面 / 头像 / 简介**：分别打开，或「复制四类媒体深链」
+
+默认用主 API Key。深链含密钥，勿转发；给家人请发访客凭证后让对方自行添加。
+
+| 箭头 `type` | 柠檬服务地址 |
+| --- | --- |
+| `add-platform` | 服务根地址 + `auth=api-key` + `apiKey`（或 password） |
+| `lyric` | `HOST/rest/getLyricsByMeta.view?artist={artist}&title={title}&c=amcfy&v=1.16.1` |
+| `album-cover` | `HOST/rest/getCoverByMeta.view?title={title}&artist={artist}&album={album}&size=500&c=amcfy&v=1.16.1` |
+| `artist-avatar` | `HOST/rest/getArtistAvatarByName.view?artist={artist}&size=500&c=amcfy&v=1.16.1` |
+| `artist-info` | `HOST/rest/getArtistInfoByName.view?artist={artist}&c=amcfy&v=1.16.1` |
+
+Headers（有 API Key 时）：`Authorization: Bearer <apiKey>`。详见 [箭头自定义接口](#media-apis)。
 
 ## 鉴权（三种方式）
 
@@ -85,12 +118,13 @@ curl -s "http://127.0.0.1:7983/rest/ping.view?u=USER&p=PASS&v=1.16.1&c=curl&f=js
 
 - 系统：`ping`、`getLicense`、`getOpenSubsonicExtensions`（**无需鉴权**）、`tokenInfo`（扩展 `apiKeyAuthentication`）、`getUser`（`username` 必填；非管理员仅可查自己；扩展字段 `avatarVersion` 毫秒时间戳）、`getAvatar`（[文档](https://opensubsonic.github.io/docs/endpoints/getavatar/)：按 `username` 返回头像二进制；`Cache-Control: no-cache` + `ETag`/`Last-Modified`；失败固定 `text/xml`；未设置头像/预设时回退平台 logo。客户端应在 `avatarVersion` 变化或进账号页时重拉 `getAvatar`，勿永久本地强缓存）
 - 用户管理：`getUsers`、`createUser`、`updateUser`、`deleteUser`、`changePassword`（管理员；`changePassword` 亦可改自己）
-- 浏览：`getMusicFolders`、`getIndexes`、`getArtists`、`getArtist`、`getAlbum`、`getSong`、`getAlbumList` / `getAlbumList2`（`newest`=最近添加按 mtime；`recent`=最近播放按 `recentPlays`/`scrobble`；另含 `frequent` / `starred` / `byGenre` / `byYear` / `random` / 字母序）、`getMusicDirectory`、`getGenres`、`getSongsByGenre`（流派歌曲分页：`genre` + `count`/`offset`）、`getVideos` / `getVideoInfo`（无视频库时为空 / 70）
+- 浏览：`getMusicFolders`、`getIndexes`、`getArtists`、`getArtist`、`getAlbum`、`getSong`、`getAlbumList` / `getAlbumList2`（`newest`=最近添加按 mtime；`recent`=最近播放按 `recentPlays`/`scrobble`；另含 `frequent` / `starred` / `byGenre` / `byYear` / `random` / 字母序）、`getMusicDirectory`、`getGenres`、`getSongsByGenre`（流派歌曲分页：`genre` + `count`/`offset`）、`getVideos` / `getVideoInfo`（网络 MV：`om-…`，依赖 `community.mv`；未启用插件时 `getVideos` 为空列表）
 - 检索：`search`（旧版扁平 match）、`search2` / `search3`（**一个搜索**：有关键词时本地 + 网络的歌曲 / 专辑 / 艺人合并；空 query / `*` 仅返回全库本地，供「全部歌曲」）、`getRandomSongs`、`getSimilarSongs` / `getSimilarSongs2`、`getTopSongs`（扩展 `topSongsByArtistId`：可用 `id`）、`getSonicSimilarTracks` / `findSonicPath`（扩展 `sonicSimilarity`：元数据近似分，非声学指纹）
-- 媒体：`stream`（支持 `timeOffset` 转码起点，扩展 `transcodeOffset`）、`download`、`getCoverArt`（APE/DSD 等难播格式会转 MP3；客户端传 `maxBitRate` / `format=mp3` 时也可转码）；`getTranscodeDecision`（**POST** + JSON `ClientInfo`）/ `getTranscodeStream`（扩展 `transcoding`）；`hls` / `getCaptions` 返回不支持（无视频）
+- 媒体：`stream`（支持 `timeOffset` 转码起点，扩展 `transcodeOffset`；亦支持网络 MV `om-…`）、`download`、`getCoverArt`；柠檬扩展 `getLyricsByMeta` / `getCoverByMeta` / `getArtistAvatarByName` / `getArtistInfoByName`（扩展名 `mediaByMeta`，见 [箭头自定义接口](#media-apis)）（APE/DSD 等难播格式会转 MP3；客户端传 `maxBitRate` / `format=mp3` 时也可转码）；`getTranscodeDecision`（**POST** + JSON `ClientInfo`）/ `getTranscodeStream`（扩展 `transcoding`）；`hls` / `getCaptions` 仍返回不支持
 - 歌词：`getLyrics`、`getLyricsBySongId`（读文件内嵌标签 + 同名 `.lrc`；流媒体不会改原文件）
 - 歌单：`getPlaylists`、`getPlaylist`、`createPlaylist`、`updatePlaylist`、`deletePlaylist`（本地自建；`getPlaylist` 也接受网络 `op-…`）
 - 网络歌单搜索 / 详情（柠檬扩展 `onlinePlaylists`）：`searchOnlinePlaylists`、`getOnlinePlaylist`（见 [网络歌单接口](#online-playlists-api)）
+- 网络 MV（柠檬扩展 `onlineMv` + 标准视频接口）：`searchOnlineMvs`、`getOnlineMv`；标准 `getVideos` / `getVideoInfo` / `stream?id=om-…` / `getCoverArt?id=om-…`（见 [网络 MV 接口](#online-mv-api)；**依赖已启用的 `community.mv` 插件**）
 - 收藏 / 评分：`star`、`unstar`、`getStarred` / `getStarred2`（歌曲 + 专辑 + 艺人）、`setRating`（1–5，列表可带 `userRating`）
 - 元信息：`getAlbumInfo` / `getAlbumInfo2`、`getArtistInfo` / `getArtistInfo2`（含本地相似艺人）
 - 播放记录：`scrobble`（写入最近播放 / 播放统计，并更新 `getNowPlaying`）、`getNowPlaying`、`reportPlayback`（扩展 `playbackReport`）
@@ -106,7 +140,7 @@ curl -s "http://127.0.0.1:7983/rest/ping.view?u=USER&p=PASS&v=1.16.1&c=curl&f=js
 - 情绪地图（柠檬扩展 `moodMap`）：见下方 [情绪地图接口](#mood-map-api)
 - 播放历史 / 排行 / 每日推荐（**有标准走标准，否则柠檬自定义**）：专辑 `getAlbumList2?type=recent|frequent`；歌曲/歌手见扩展 `songLists` / `playHistory` / `playRank`；`dailyMix` → `getDailyMix`（见 [曲目列表 / 播放历史 / 排行](#song-lists-api)）
 
-OpenSubsonic 官方扩展已声明并对接：`formPost`、`transcodeOffset`、`apiKeyAuthentication`、`transcoding`、`sonicSimilarity`、`topSongsByArtistId`、`songLyrics`、`getPodcastEpisode`、`playbackReport`、`indexBasedQueue`（另含柠檬扩展 `moodMap` / `radioBrowser` / `onlinePlaylists` / `songLists` / `playHistory` / `playRank` / `dailyMix`）。  
+OpenSubsonic 官方扩展已声明并对接：`formPost`、`transcodeOffset`、`apiKeyAuthentication`、`transcoding`、`sonicSimilarity`、`topSongsByArtistId`、`songLyrics`、`getPodcastEpisode`、`playbackReport`、`indexBasedQueue`（另含柠檬扩展 `moodMap` / `radioBrowser` / `onlinePlaylists` / `onlineMv` / `songLists` / `playHistory` / `playRank` / `dailyMix`）。  
 
 
 **说明：** 客户端独立「播客」能力请对接本节 OpenSubsonic 播客接口。部分 App 首页「有声书」专区仍只认道理鱼 / ABS，与播客协议无关；ABS 兼容层一般不推荐（见 [audiobookshelf.md](./audiobookshelf.md)）。网络电台请用下方 Internet Radio 接口（与 Web「我的电台」同步）；公共目录另见柠檬扩展 `radioBrowser`。收藏 / 歌单 / 电台与 Web 的同步约定见下方 [收藏 / 歌单 / 电台同步约定](#sync-conventions)。
@@ -442,6 +476,82 @@ curl -s "http://127.0.0.1:7983/rest/searchOnlinePlaylists.view?u=USER&p=PASS&v=1
 
 # 详情（把上一响应里的 id 填进来）
 curl -s "http://127.0.0.1:7983/rest/getOnlinePlaylist.view?u=USER&p=PASS&v=1.16.1&c=curl&f=json&id=op-…"
+```
+
+## 网络 MV 接口（柠檬扩展 `onlineMv` + 标准视频）
+
+<a id="online-mv-api"></a>
+
+网络 MV **取链 / 列表 / 搜索**实现在第三方插件 `community.mv` 内；柠檬核心只做 Subsonic 协议映射。未安装或未启用该插件时：`searchOnlineMvs` / `getOnlineMv` 返回错误码 `50`；标准 `getVideos` 返回空列表。
+
+客户端可先按**柠檬扩展**对接，后续也可直接走**标准** `getVideos` / `getVideoInfo` / `stream`（id 均为 `om-…`），便于兼容准备标准协议 MV 播放的客户端。
+
+`getOpenSubsonicExtensions` 声明扩展名：`onlineMv`。
+
+### 探测
+
+| 项 | 约定 |
+| --- | --- |
+| 扩展列表 | `getOpenSubsonicExtensions` → 含 `onlineMv` |
+| 搜索 | `searchOnlineMvs` |
+| 详情 | `getOnlineMv` 或标准 `getVideoInfo?id=om-…` |
+| 浏览 | 标准 `getVideos`（一页推荐/榜单，可选 `platform`） |
+| 播放 | 标准 `stream?id=om-…` |
+| 封面 | 标准 `getCoverArt?id=om-…` |
+
+推荐顺序：`getOpenSubsonicExtensions` →（确认已启用 `community.mv`）→ `searchOnlineMvs?query=…` → `getVideoInfo?id=om-…` → `stream?id=om-…`。
+
+### id 约定
+
+| 前缀 | 含义 |
+| --- | --- |
+| `om-` | 网络 MV：`om-` + base64url(`platform:mvId`)，如 `tx:…` / `wy:…` / `kg:…` / `kw:…` |
+
+### 接口一览
+
+| 能力 | 链接 | 主要参数 |
+| --- | --- | --- |
+| 搜索 | `searchOnlineMvs` | `query` / `q`（必填）；可选 `platform` / `source`（`all`/`tx`/`wy`/`kg`/`kw`）；`size`/`limit`；`offset` |
+| 详情 | `getOnlineMv` 或 `getVideoInfo` | `id=om-…` |
+| 列表 | `getVideos` | 可选 `platform`、`size`、`offset`、`area`/`type`/`order`（单平台筛选） |
+| 播放 | `stream` | `id=om-…`（支持 Range） |
+| 封面 | `getCoverArt` | `id=om-…` |
+
+### searchOnlineMvs
+
+缺 `query` → 错误码 `10`。插件未启用 → `50`。
+
+**响应**（`subsonic-response.onlineMvs`）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `video` | array | Subsonic Child（`isVideo=true`，`type=video`） |
+| `video[].id` | string | `om-…` |
+| `video[].title` / `artist` / `duration` / `coverArt` | | 元数据 |
+| `video[].source` | string | 平台（柠檬扩展字段） |
+| `query` / `platform` / `offset` / `count` / `total` / `hasMore` | | 回显 |
+
+### getVideos / getVideoInfo / stream
+
+- `getVideos`：从插件拉一页 MV，映射为 `videos.video[]`（id=`om-…`）。
+- `getVideoInfo`：返回 `videoInfo` + `video`；会顺带向平台取播链并缓存封面。
+- `stream?id=om-…`：服务端向平台取链后反向代理（非直给 CDN 地址），便于客户端用标准播放器。
+
+### 自测示例
+
+```bash
+# 应含 onlineMv
+curl -s "http://127.0.0.1:7983/rest/getOpenSubsonicExtensions.view?u=USER&p=PASS&v=1.16.1&c=curl&f=json"
+
+# 搜索
+curl -s "http://127.0.0.1:7983/rest/searchOnlineMvs.view?u=USER&p=PASS&v=1.16.1&c=curl&f=json&query=周杰伦&size=10"
+
+# 标准列表
+curl -s "http://127.0.0.1:7983/rest/getVideos.view?u=USER&p=PASS&v=1.16.1&c=curl&f=json&size=10"
+
+# 详情 / 播放（把上一响应里的 id 填进来）
+curl -s "http://127.0.0.1:7983/rest/getVideoInfo.view?u=USER&p=PASS&v=1.16.1&c=curl&f=json&id=om-…"
+# stream：浏览器或播放器打开 /rest/stream.view?id=om-…&u=…&p=…&v=1.16.1&c=curl
 ```
 
 ## 播客接口说明（OpenSubsonic）
@@ -873,9 +983,15 @@ curl -s "http://127.0.0.1:7983/rest/getDailyMix.view?u=USER&p=PASS&v=1.16.1&c=cu
 | Headers | 每行一个，`key: value` |
 | 歌词路径 | JSON 路径，用于从响应里取出歌词正文；纯文本响应可留空 |
 
-**对接柠檬（Subsonic `getLyrics`）：**
+**对接柠檬：**
 
-- 服务地址：
+1）推荐：柠檬扩展 **`getLyricsByMeta`**（返回**纯文本**歌词；箭头「歌词路径」留空即可）：
+
+```text
+HOST/rest/getLyricsByMeta.view?artist={artist}&title={title}&c=amcfy&v=1.16.1
+```
+
+2）也可继续用标准 `getLyrics`（JSON）：
 
 ```text
 HOST/rest/getLyrics.view?artist={artist}&title={title}&f=json&c=amcfy&v=1.16.1
@@ -887,7 +1003,7 @@ HOST/rest/getLyrics.view?artist={artist}&title={title}&f=json&c=amcfy&v=1.16.1
 Authorization: Bearer <apiKey>
 ```
 
-- 歌词路径：
+- 歌词路径：`getLyricsByMeta` 留空；`getLyrics` 填：
 
 ```text
 ["subsonic-response"].lyrics.value
@@ -905,7 +1021,7 @@ subsonic-response.lyrics.value
 amcfy://app/api?type=lyric&url=<编码后的服务地址>&title=%E6%9F%A0%E6%AA%AC%E6%AD%8C%E8%AF%8D&headers=<编码后的Headers>
 ```
 
-说明：柠檬会按歌手 + 歌名查本地内嵌 / `.lrc`，没有时再走在线取词。OpenSubsonic 曲目内歌词仍可用连接内的 [`getLyricsBySongId`](http://127.0.0.1:7983/rest/getLyricsBySongId.view)（平台歌词来源），与本自定义入口互补。
+说明：本地内嵌 / `.lrc` 优先，没有再在线取词。`getLyricsByMeta` 属扩展 `mediaByMeta`。曲目 id 场景仍可用 [`getLyricsBySongId`](http://127.0.0.1:7983/rest/getLyricsBySongId.view)。
 
 ---
 
@@ -919,12 +1035,18 @@ amcfy://app/api?type=lyric&url=<编码后的服务地址>&title=%E6%9F%A0%E6%AA%
 | 服务地址 | 返回**图片二进制**或 **302 到图片**；占位符 `{title}` / `{artist}` / `{album}` |
 | Headers | 如 `Content-Type: image/*`、`Authorization: Bearer …` |
 
-**对接柠檬（Subsonic `getCoverArt`，按曲库 id）：**
+**对接柠檬：**
 
-柠檬封面接口按 **id** 出图（曲目 / 专辑 `al-…` / 艺人 `ar-…` / 歌单 `pl-…` / 播客 `pc-…` `pe-…` 等），不是按歌名搜图：
+1）有曲库 **id** 时仍用标准 `getCoverArt`（曲目 / 专辑 `al-…` / 艺人 `ar-…` / 歌单 `pl-…` / 播客 `pc-…` `pe-…` 等）：
 
 ```text
 HOST/rest/getCoverArt.view?id={id}&size=500&c=amcfy&v=1.16.1
+```
+
+2）箭头自定义封面只有 `{title}` / `{artist}` / `{album}`、没有曲库 id 时，用柠檬扩展 **`getCoverByMeta`**（先本地内嵌，再按歌名在线搜图；返回图片二进制）：
+
+```text
+HOST/rest/getCoverByMeta.view?title={title}&artist={artist}&album={album}&size=500&c=amcfy&v=1.16.1
 ```
 
 Headers：
@@ -933,13 +1055,13 @@ Headers：
 Authorization: Bearer <apiKey>
 ```
 
-深链：
+深链（自定义封面推荐走 `getCoverByMeta`）：
 
 ```text
 amcfy://app/api?type=album-cover&url=<编码后的服务地址>&title=%E6%9F%A0%E6%AA%AC%E5%B0%81%E9%9D%A2&headers=<编码后的Headers>
 ```
 
-若箭头自定义封面只能填 `{title}/{artist}/{album}`、不能传曲库 `id`，则无法直接套 `getCoverArt`；此时请优先用箭头「平台封面 / 内嵌封面」。按歌名搜封面的柠檬 HTTP 助手接口**尚未提供**。
+说明：`getCoverByMeta` 在 `getOpenSubsonicExtensions` 里挂在柠檬扩展名 `mediaByMeta`。无命中时返回 404。
 
 ---
 
@@ -955,19 +1077,31 @@ amcfy://app/api?type=album-cover&url=<编码后的服务地址>&title=%E6%9F%A0%
 
 **对接柠檬：**
 
-艺人头像同样走 `getCoverArt`，`id` 为艺人 id（本地多为 `ar-…`）：
+1）有艺人 **id** 时：`getCoverArt`（本地多为 `ar-…`，网络为 `oar-…`）：
 
 ```text
 HOST/rest/getCoverArt.view?id={id}&size=500&c=amcfy&v=1.16.1
 ```
 
-按艺人名 `{artist}` 直接出图的助手接口**尚未提供**。当前库内艺人图多为曲目内嵌 / 专辑图顶替。
+2）箭头自定义艺人头像只有 `{artist}` 时，用柠檬扩展 **`getArtistAvatarByName`**（按艺人名补网络头像；返回图片二进制）：
+
+```text
+HOST/rest/getArtistAvatarByName.view?artist={artist}&size=500&c=amcfy&v=1.16.1
+```
+
+Headers：
+
+```text
+Authorization: Bearer <apiKey>
+```
 
 深链模板：
 
 ```text
-amcfy://app/api?type=artist-avatar&url={url}&title={title}&headers={headers}
+amcfy://app/api?type=artist-avatar&url=<编码后的服务地址>&title=%E6%9F%A0%E6%AA%AC%E8%89%BA%E4%BA%BA%E5%A4%B4%E5%83%8F&headers=<编码后的Headers>
 ```
+
+说明：同属扩展 `mediaByMeta`；无命中返回 404。库内无头像时多为在线补全或专辑图顶替。
 
 ---
 
@@ -982,35 +1116,51 @@ amcfy://app/api?type=artist-avatar&url={url}&title={title}&headers={headers}
 | Headers | 如 `Content-Type: application/json`、`Authorization: Bearer …` |
 | 简介 JSON 路径 | 如 `data[0].bio`；纯文本可留空 |
 
-**对接柠檬（Subsonic `getArtistInfo2`）：**
+**对接柠檬：**
+
+1）推荐：柠檬扩展 **`getArtistInfoByName`**（扁平 JSON；简介路径填 `biography`）：
 
 ```text
-HOST/rest/getArtistInfo2.view?id={id}&f=json&c=amcfy&v=1.16.1
+HOST/rest/getArtistInfoByName.view?artist={artist}&c=amcfy&v=1.16.1
 ```
 
-或按名称：
+响应示例：
+
+```json
+{ "name": "周杰伦", "biography": "…", "img": "https://…", "source": "wy" }
+```
+
+简介 JSON 路径：
+
+```text
+biography
+```
+
+2）也可继续用标准 `getArtistInfo2`（按 id 或 `name=`）：
 
 ```text
 HOST/rest/getArtistInfo2.view?name={artist}&f=json&c=amcfy&v=1.16.1
 ```
 
-简介 JSON 路径（按实际调用的接口选一）：
+简介 JSON 路径：
 
 ```text
-# getArtistInfo2（推荐，箭头等常用）
 ["subsonic-response"].artistInfo2.biography
+```
 
-# getArtistInfo
-["subsonic-response"].artistInfo.biography
+Headers：
+
+```text
+Authorization: Bearer <apiKey>
 ```
 
 深链模板：
 
 ```text
-amcfy://app/api?type=artist-info&url={url}&title={title}&headers={headers}
+amcfy://app/api?type=artist-info&url=<编码后的服务地址>&title=%E6%9F%A0%E6%AA%AC%E8%89%BA%E4%BA%BA%E7%AE%80%E4%BB%8B&headers=<编码后的Headers>
 ```
 
-**现状：** `getArtistInfo` 返回 `artistInfo`，`getArtistInfo2` 返回 `artistInfo2`（含 `biography` / `*ImageUrl` / `similarArtist`）；按艺人名（`id=ar-…` / `oar-…` 或 `name=`）向已启用平台检索补全。自定义简介源仍可作备选。
+说明：`getArtistInfoByName` 属扩展 `mediaByMeta`；按艺人名向已启用平台检索补全。`getArtistInfo2` 仍返回完整 `artistInfo2`（含 `*ImageUrl` / `similarArtist`）。
 
 ---
 
@@ -1018,6 +1168,7 @@ amcfy://app/api?type=artist-info&url={url}&title={title}&headers={headers}
 
 1. 深链里的 `url` / `title` / `headers` **整段 URL 编码**后再写入 `amcfy://…`。  
 2. 柠檬建议用 API Key + `Authorization: Bearer …`，避免把密码写进 URL。  
-3. 歌词 / 简介响应为 JSON 时，务必填对「歌词路径 / 简介 JSON 路径」。  
-4. 封面 / 头像须返回图片流（或重定向到图片），不要返回 HTML。  
-5. 同一柠檬实例可同时：Subsonic 连库播放 + 上述自定义来源补歌词 / 图。
+3. 四类自定义源推荐柠檬扩展（均属 `mediaByMeta`）：歌词 `getLyricsByMeta`（路径留空）· 封面 `getCoverByMeta` · 头像 `getArtistAvatarByName` · 简介 `getArtistInfoByName`（路径 `biography`）。  
+4. 若仍用标准 `getLyrics` / `getArtistInfo2`，务必填对 JSON 路径。  
+5. 封面 / 头像须返回图片流（或重定向到图片），不要返回 HTML。  
+6. 同一柠檬实例可同时：Subsonic 连库播放 + 上述自定义来源补歌词 / 图 / 简介。

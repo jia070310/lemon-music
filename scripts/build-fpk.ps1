@@ -5,7 +5,9 @@
 param(
   [switch]$BundleNodeModules,
   [switch]$SkipFrontendBuild,
-  [switch]$SkipClean
+  [switch]$SkipClean,
+  # Windows 本机通常无法打签名包；未显式允许则拒绝，避免误当上架包
+  [switch]$AllowUnsigned
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,6 +25,42 @@ if (Get-Command fnpack -ErrorAction SilentlyContinue) {
 if (-not $fnpackPath) {
   Write-Host "fnpack not found. Put fnpack.exe in tools\ or PATH." -ForegroundColor Red
   exit 1
+}
+
+function Get-FnpackVersionText {
+  param([string]$Exe)
+  try {
+    $help = & $Exe --help 2>&1 | Out-String
+    if ($help -match 'Version\s+(\d+\.\d+\.\d+)') { return $Matches[1] }
+  } catch {}
+  return '0.0.0'
+}
+
+function Test-FnpackCanSign {
+  param([string]$Exe)
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  & $Exe cert status 2>&1 | Out-Null
+  $ok = ($LASTEXITCODE -eq 0)
+  $ErrorActionPreference = $prev
+  return $ok
+}
+
+$fnpackVer = Get-FnpackVersionText -Exe $fnpackPath
+$canSign = Test-FnpackCanSign -Exe $fnpackPath
+Write-Host ">>> fnpack: $fnpackPath (v$fnpackVer, canSign=$canSign)" -ForegroundColor Cyan
+
+if (-not $canSign) {
+  if (-not $AllowUnsigned) {
+    Write-Host @"
+本机 fnpack 无法签名（需要 Linux 上的 1.3.3 + 已 import 开发者证书）。
+上架/发版请用：  npm run fpk:publish
+覆盖已有版请用： npm run fpk:publish -- -Force
+仅本机试打未签名包： npm run fpk:build -- -AllowUnsigned
+"@ -ForegroundColor Red
+    exit 1
+  }
+  Write-Host ">>> AllowUnsigned: building WITHOUT developer signature" -ForegroundColor Yellow
 }
 
 function Clear-AppRuntimeDirs {
@@ -75,8 +113,10 @@ if ($SkipFrontendBuild) {
   }
   Write-Host ">>> skip frontend build (reuse dist/public)" -ForegroundColor Cyan
 } else {
-  Write-Host ">>> npm run build" -ForegroundColor Cyan
+  Write-Host ">>> npm run build (VITE_BASE=/app/lemon-music/)" -ForegroundColor Cyan
   Set-Location $Root
+  # 统一网关前缀；公网经飞牛反代打开，无需单独开应用端口
+  $env:VITE_BASE = "/app/lemon-music/"
   if (-not (Test-Path (Join-Path $Root "node_modules"))) {
     npm.cmd ci
   }
@@ -232,9 +272,7 @@ try {
 
     Set-Location $FpkDir
     Write-Host ">>> fnpack build ($platform)" -ForegroundColor Cyan
-    # 正式签名发布请用 GitHub Actions（scripts/publish-fpk-release.ps1 → Publish FPK Release）。
-    # Windows fnpack 1.3.3 打包有已知 bug；本机 tools/fnpack.exe 多为 1.2.3，无法签名。
-    # Linux CI：import Secrets 里的开发者证书后 fnpack build 会自动签名。
+    # fnpack 1.3.3+：已 import 开发者证书时自动签名。Windows 本机通常只能出未签名包。
     & $fnpackPath build
 
     $fpk = Join-Path $FpkDir "lemon-music.fpk"

@@ -81,6 +81,7 @@ export function isMobileUiContext(maxWidth = 860) {
  *
  * 注意：Chromium 的 Network Information API 在桌面光纤/Wi‑Fi 上经常把
  * effectiveType 误报成 3g，不能单凭它判定；本机/局域网访问直接视为非弱网。
+ * type 为空时也绝不能只靠 effectiveType===3g（千兆 Wi‑Fi 误报极常见）。
  */
 export function isConstrainedNetwork() {
   if (typeof navigator === 'undefined') return false
@@ -100,13 +101,17 @@ export function isConstrainedNetwork() {
     if (type === 'ethernet' || type === 'wifi' || type === 'wimax') return false
     if (type === 'cellular') return true
     const downlink = Number(c.downlink)
-    // downlink 单位 Mbps；桌面宽带估算值通常远高于此
-    if (Number.isFinite(downlink) && downlink >= 5) return false
+    // downlink 单位 Mbps；桌面宽带估算值通常远高于此（阈值放宽，避免千兆误报）
+    if (Number.isFinite(downlink) && downlink >= 1.5) return false
     const rtt = Number(c.rtt)
-    if (Number.isFinite(rtt) && rtt > 0 && rtt <= 80 && Number.isFinite(downlink) && downlink >= 1.5) {
-      return false
+    if (Number.isFinite(rtt) && rtt > 0 && rtt <= 150) {
+      if (!Number.isFinite(downlink) || downlink >= 0.7) return false
     }
     const eff = String(c.effectiveType || '').toLowerCase()
+    // type 未知：桌面/Wi‑Fi 常只报 effectiveType=3g，忽略 3g；仅认明显的 2g
+    if (!type || type === 'unknown' || type === 'other') {
+      return eff === 'slow-2g' || eff === '2g'
+    }
     if (eff === 'slow-2g' || eff === '2g' || eff === '3g') return true
   } catch {}
   return false

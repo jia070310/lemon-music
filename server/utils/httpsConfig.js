@@ -550,10 +550,33 @@ export function syncNativeDesktopProtocol(_protocol) {
       const root = data?.['.url']
       if (!root || typeof root !== 'object') continue
       let changed = false
+      const native = String(process.env.LEMON_NATIVE || '') === '1'
       for (const item of Object.values(root)) {
-        if (item && typeof item === 'object' && Object.prototype.hasOwnProperty.call(item, 'protocol')) {
-          if (item.protocol !== '') {
-            item.protocol = ''
+        if (!item || typeof item !== 'object') continue
+        if (Object.prototype.hasOwnProperty.call(item, 'protocol') && item.protocol !== '') {
+          item.protocol = ''
+          changed = true
+        }
+        // 飞牛原生：统一网关（对齐 1.2.21，公网无需开应用端口）+ type=url 浏览器打开（非 iframe 窗口）
+        if (native) {
+          if (item.type !== 'url') {
+            item.type = 'url'
+            changed = true
+          }
+          if (item.gatewayPrefix !== '/app/lemon-music') {
+            item.gatewayPrefix = '/app/lemon-music'
+            changed = true
+          }
+          if (item.gatewaySocket !== 'app.sock') {
+            item.gatewaySocket = 'app.sock'
+            changed = true
+          }
+          if (item.url !== '/app/lemon-music') {
+            item.url = '/app/lemon-music'
+            changed = true
+          }
+          if (Object.prototype.hasOwnProperty.call(item, 'port')) {
+            delete item.port
             changed = true
           }
         }

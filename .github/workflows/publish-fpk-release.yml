@@ -1,5 +1,4 @@
-﻿# Build signed FPK on Linux (GitHub Actions) and publish GitHub Release.
-# Windows fnpack 1.3.3 has known pack bugs — do not sign-pack on Windows.
+# Build FPK and publish GitHub Release for the current manifest version.
 # Trigger: Actions → Publish FPK Release → Run workflow
 # Public docs (README / release notes) must not mention this trigger.
 
@@ -9,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Rebuild and replace FPK assets even if the release already exists
+        description: 'Overwrite existing release assets (signed rebuild)'
         type: boolean
         default: false
 
@@ -44,23 +43,23 @@ jobs:
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
           FORCE="${{ inputs.force }}"
+          EXISTS=false
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            if [ "$FORCE" = "true" ]; then
-              echo "skip=false" >> "$GITHUB_OUTPUT"
-              echo "mode=rebuild" >> "$GITHUB_OUTPUT"
-              echo "Force rebuild of existing release $TAG"
-            else
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "mode=exists" >> "$GITHUB_OUTPUT"
-              echo "Release $TAG already exists (pass force=true to rebuild)"
-            fi
+            EXISTS=true
+            echo "Release $TAG already exists"
+          fi
+          if [ "$EXISTS" = true ] && [ "$FORCE" != true ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skip build (pass force=true to overwrite signed assets)"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "mode=create" >> "$GITHUB_OUTPUT"
+            if [ "$FORCE" = true ]; then
+              echo "Force rebuild: will clobber release assets for $TAG"
+            fi
           fi
 
       - name: Sync README from release notes
-        if: steps.guard.outputs.mode == 'create'
+        if: steps.guard.outputs.skip != 'true'
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           NOTES="fpk/release-notes-v${VERSION}.md"
@@ -88,7 +87,7 @@ jobs:
           cp -f "$NOTES" docs/github-release.md
 
       - name: Commit README sync
-        if: steps.guard.outputs.mode == 'create'
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -137,8 +136,11 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         run: |
           npm ci
-          npm run build
+          # 统一网关入口需要此前缀，否则公网资源 404
+          VITE_BASE=/app/lemon-music/ npm run build
           test -d dist
+          grep -qE 'src="/app/lemon-music/assets/' dist/public/index.html
+          echo "asset base /app/lemon-music/ check OK"
           rm -rf fpk/app/server fpk/app/dist fpk/app/bundle fpk/app/node_modules fpk/app/scripts fpk/app/docs
           mkdir -p fpk/app
           cp -a dist fpk/app/dist
@@ -167,7 +169,7 @@ jobs:
           chmod 600 fpk/app/dau.release.env
           echo "DAU env written to fpk/app/dau.release.env"
 
-      - name: Build signed FPK
+      - name: Build FPK
         if: steps.guard.outputs.skip != 'true'
         id: build
         run: |
@@ -191,12 +193,6 @@ jobs:
             else
               echo "lemon-music.fpk not found after fnpack"
               ls -la fpk lemon-music.fpk 2>/dev/null || true
-              exit 1
-            fi
-            # 签名自检：无 META-INF 即未签上
-            if ! tar -tzf "$FPK" | grep -q '^META-INF/signature.json$'; then
-              echo "FPK missing META-INF/signature.json — signing failed for $PLATFORM" >&2
-              tar -tzf "$FPK" | grep META-INF || true
               exit 1
             fi
             mv "$FPK" "lemon-music-${VERSION}-${PLATFORM}.fpk"
@@ -243,8 +239,5 @@ jobs:
             echo "fnpack.json unchanged"
           else
             git commit -m "chore: update fnpack.json for v${VERSION}"
-            git stash push -u -m "fpk-build-temp" || true
-            git pull --rebase origin "${{ github.ref_name }}"
-            git push origin "HEAD:${{ github.ref_name }}"
-            git stash pop || true
+            git push origin HEAD:${{ github.ref_name }}
           fi

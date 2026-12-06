@@ -164,7 +164,7 @@
             @click="openPlaylist(card)"
           >
             <PlaylistCover
-              :size="isNarrow ? 'compact' : 'row'"
+              size="compact"
               :cover-style="card.coverStyle"
               :cover-url="card.coverUrl"
               :cover-urls="card.coverUrls"
@@ -172,7 +172,7 @@
               :icon="card.icon"
               :name="card.name"
               :count="card.count"
-              :show-meta="!isNarrow"
+              :show-meta="true"
             />
           </button>
         </div>
@@ -674,7 +674,7 @@ let playlistGridRo = null
 
 function updatePlaylistCols() {
   const w = playlistGridEl.value?.clientWidth || 0
-  playlistCols.value = countAutoFillColumns(w, { minSize: 260, gap: 18 })
+  playlistCols.value = countAutoFillColumns(w, { minSize: 156, gap: 18 })
 }
 
 function updateAlbumCols() {
@@ -1597,24 +1597,38 @@ function showToast(text, type = 'info') {
 }
 .playlist-row {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 18px;
+  /* 与下方专辑行同一套尺寸 */
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 22px 18px;
 }
 .playlist-card {
   position: relative;
+  width: 100%;
   padding: 0;
   border: none;
-  border-radius: 16px;
+  border-radius: 0;
   background: transparent;
   text-align: left;
   cursor: pointer;
-  overflow: hidden;
+  overflow: visible;
   min-width: 0;
-  transition: transform 0.18s ease, box-shadow 0.18s ease;
 }
-.playlist-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+.playlist-card :deep(.size-compact) {
+  width: 100%;
+}
+.playlist-card :deep(.playlist-compact-cover) {
+  border-radius: 12px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+.playlist-card :deep(.playlist-compact-meta) {
+  margin-top: 12px;
+}
+.playlist-card :deep(.playlist-compact-name) {
+  font-size: 16px;
+  font-weight: 500;
+}
+.playlist-card :deep(.playlist-compact-count) {
+  font-size: 13px;
 }
 
 .genre-section { margin-bottom: 28px; }
@@ -2119,16 +2133,12 @@ function showToast(text, type = 'info') {
     gap: 12px;
     width: max-content;
     min-width: 100%;
+    justify-content: start;
   }
   .playlist-card {
     flex: 0 0 112px;
     width: 112px;
     border-radius: 0;
-    box-shadow: none;
-  }
-  .playlist-card:hover {
-    transform: none;
-    box-shadow: none;
   }
 
   .genre-section,

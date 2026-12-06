@@ -76,7 +76,7 @@
                   :aria-selected="currentAuthUser?.avatarPreset === preset.id"
                   @click="selectAvatarPreset(preset.id)"
                 >
-                  <img :src="preset.url" :alt="preset.name" />
+                  <img :src="assetUrl(preset.url)" :alt="preset.name" />
                 </button>
               </div>
               <label class="field-inline account-field">
@@ -181,6 +181,29 @@
             <li><strong>API Key</strong>：只填下方 Key（OpenSubsonic，勿与前两种混用）</li>
           </ul>
 
+          <div class="account-block subsonic-amcfy-block">
+            <div class="account-block-title">连接箭头音乐</div>
+            <p class="account-block-desc">
+              箭头深链一次只收一条。请按需分别打开或复制：新增平台、歌词、封面、头像、简介。
+              需已安装箭头；深链含主 API Key，勿转发。
+            </p>
+            <div class="account-actions">
+              <button class="btn-primary btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyAddPlatform">
+                打开：新增平台
+              </button>
+              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="copyAmcfyAddPlatformLink">
+                复制：新增平台
+              </button>
+            </div>
+            <div class="account-actions subsonic-amcfy-media-actions">
+              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyMediaDeepLink('lyric')">打开：歌词</button>
+              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyMediaDeepLink('cover')">打开：封面</button>
+              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyMediaDeepLink('avatar')">打开：头像</button>
+              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyMediaDeepLink('info')">打开：简介</button>
+              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="copyAmcfyMediaDeepLinks">复制四类媒体深链</button>
+            </div>
+          </div>
+
           <div class="subsonic-layout subsonic-layout-3">
             <div class="account-block">
               <div class="account-block-title">连接信息</div>
@@ -196,7 +219,13 @@
                 <span>用户名</span>
                 <input :value="subsonicInfo.username" readonly @focus="$event.target.select()" />
               </label>
-              <p class="account-block-desc">服务器栏填服务根地址即可；仅当客户端要求填完整 REST 地址时才用下方带 <code>/rest</code> 的地址。</p>
+              <p class="account-block-desc">
+                服务器栏填服务根地址即可；仅当客户端要求填完整 REST 地址时才用带 <code>/rest</code> 的地址。
+                <template v-if="subsonicInfo.native">
+                  飞牛桌面/App 经统一网关在系统浏览器打开本应用；Amcfy 等用上面的 <code>IP:端口</code>。
+                  若第三方连不上，到飞牛「控制面板 → 防火墙」放行 TCP {{ subsonicInfo.port || 7983 }}。
+                </template>
+              </p>
             </div>
 
             <div class="account-block">
@@ -1489,11 +1518,9 @@
           <div class="setting-item-info">
             <div class="setting-item-label">本地转码（弱网 / 车机）</div>
             <div class="setting-item-desc">
-              开启：本地 FLAC 等先在 NAS 转成约 128kbps AAC 再播，并预热下一首；在线试听也会压到 128k，适合无线 CarPlay / 弱网。
-              通过局域网 IP / localhost 访问时，本地歌曲仍直出原文件（不转码），外网或域名远程访问时才转码。
-              关闭：始终直出原文件，不自动转码；播不动时会提示网络不佳并建议开转码，连播时自动跳下一曲。
-              APE / DSF / DFF（DSD）浏览器无法直出，始终转码播放，不受本开关影响。
-              手机端开启时会关闭音频可视化（CarPlay）；电脑端可与可视化同时开启。需要可用的 ffmpeg。iPhone/iPad 默认开启。
+              默认直出原格式（FLAC/WAV 等）。开启后：公网访问本地高码率会优先转约 128k AAC，更稳（适合车机/弱网）。
+              关闭时仍听原格式；若公网经网关加载过慢或中断，会自动临时转码重试，不改本开关。
+              局域网一般直出原文件。在线试听不受影响。APE / DSD 始终转码。需要 ffmpeg。iPhone/iPad 默认开启。
             </div>
           </div>
           <label class="toggle">
@@ -1969,8 +1996,13 @@ import { reloadSearchSources } from '../stores/search.js'
 import { reloadDiscoverSources } from '../stores/discover.js'
 import { applySourceFallbackMode, SOURCE_FALLBACK_MODE_KEY } from '../stores/sourceFallback.js'
 import { isAdmin as isAdminUser, currentUser as currentAuthUser, patchLocalUser } from '../utils/auth.js'
+import { withBase } from '../utils/appBase.js'
 import { pluginFlags, refreshPluginBootstrap } from '../stores/plugins.js'
 import { copyToClipboard } from '../utils/clipboard.js'
+import {
+  buildAmcfyAddPlatformDeepLink,
+  buildLemonAmcfyMediaDeepLinks,
+} from '../utils/amcfyDeepLink.js'
 import { canPickFolder, pickFolder } from '../utils/fnos.js'
 import { appAlert, appConfirm, appPrompt } from '../stores/appDialog.js'
 import { applyTheme, theme as currentTheme, THEME_KEY, COLOR_SCHEME_KEY, CUSTOM_COLOR_KEY, COLOR_SCHEME_OPTIONS, applyColorScheme, setCustomColor, normalizeHex, colorScheme as currentColorScheme, customColor as currentCustomColor } from '../utils/theme.js'
@@ -2212,6 +2244,9 @@ const subsonicInfo = reactive({
   apiKey: '',
   hasAppPassword: false,
   appPassword: '',
+  native: false,
+  port: 7983,
+  lanIp: '',
 })
 const accountForm = reactive({
   username: '',
@@ -3476,7 +3511,12 @@ function syncAccountFormFromUser() {
   accountForm.confirmPassword = ''
 }
 
-const accountAvatarUrl = computed(() => String(currentAuthUser.value?.avatarUrl || '').trim())
+function assetUrl(path) {
+  const raw = String(path || '').trim()
+  return raw ? withBase(raw) : ''
+}
+
+const accountAvatarUrl = computed(() => assetUrl(currentAuthUser.value?.avatarUrl))
 const accountAvatarInitial = computed(() => {
   const name = currentAuthUser.value?.displayName || currentAuthUser.value?.username || ''
   return name ? Array.from(name)[0].toUpperCase() : '?'
@@ -3594,6 +3634,9 @@ async function loadSubsonicInfo() {
     subsonicCredentials.value = Array.isArray(res.credentials) ? res.credentials : []
     if (!subsonicInfo.hasAppPassword) subsonicInfo.appPassword = ''
     subsonicAppPassword.value = subsonicInfo.appPassword
+    subsonicInfo.native = Boolean(res.native)
+    subsonicInfo.port = Number(res.port) || 7983
+    subsonicInfo.lanIp = String(res.lanIp || '')
   } catch (e) {
     showToast(e.message || '读取 Subsonic 信息失败', 'error')
   }
@@ -3754,6 +3797,135 @@ async function copySubsonicApiKey() {
     showToast('已复制主 API Key（给朋友请用访客凭证）', 'success')
   } else {
     showToast('复制失败，请手动选中复制', 'error')
+  }
+}
+
+function buildCurrentAmcfyAddPlatformLink() {
+  const serverUrl = String(subsonicInfo.serverUrl || '').trim()
+  const apiKey = String(subsonicInfo.apiKey || '').trim()
+  if (!serverUrl) return ''
+  if (apiKey) {
+    return buildAmcfyAddPlatformDeepLink({
+      platform: 'subsonic',
+      url: serverUrl,
+      auth: 'api-key',
+      apiKey,
+      remark: '柠檬音乐',
+    })
+  }
+  const username = String(subsonicInfo.username || '').trim()
+  const password = String(subsonicAppPassword.value || subsonicInfo.appPassword || '').trim()
+  if (username && password) {
+    return buildAmcfyAddPlatformDeepLink({
+      platform: 'subsonic',
+      url: serverUrl,
+      auth: 'password',
+      username,
+      password,
+      remark: '柠檬音乐',
+    })
+  }
+  return buildAmcfyAddPlatformDeepLink({
+    platform: 'subsonic',
+    url: serverUrl,
+    auth: 'api-key',
+    remark: '柠檬音乐',
+  })
+}
+
+function buildCurrentAmcfyMediaDeepLinks() {
+  const serverUrl = String(subsonicInfo.serverUrl || '').trim()
+  if (!serverUrl) return null
+  return buildLemonAmcfyMediaDeepLinks({
+    serverUrl,
+    apiKey: String(subsonicInfo.apiKey || '').trim(),
+    username: String(subsonicInfo.username || '').trim(),
+    password: String(subsonicAppPassword.value || subsonicInfo.appPassword || '').trim(),
+  })
+}
+
+function openAmcfyDeepLinkHref(link, okTip) {
+  if (!link) {
+    showToast('请先刷新 Subsonic 连接信息', 'error')
+    return
+  }
+  try {
+    const a = document.createElement('a')
+    a.href = link
+    a.rel = 'noopener'
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    showToast(okTip || '已尝试打开箭头；若无反应请改用复制深链', 'success')
+  } catch {
+    copyToClipboard(link).then((ok) => {
+      showToast(ok ? '无法直接打开，深链已复制' : '打开失败，请复制深链后在手机打开', ok ? 'info' : 'error')
+    })
+  }
+}
+
+async function openAmcfyAddPlatform() {
+  const link = buildCurrentAmcfyAddPlatformLink()
+  if (!link || !subsonicInfo.serverUrl) {
+    showToast('请先刷新 Subsonic 连接信息', 'error')
+    return
+  }
+  if (!subsonicInfo.apiKey && !(subsonicAppPassword.value || subsonicInfo.appPassword)) {
+    showToast('建议先有主 API Key 或已保存的连接密码，否则箭头里还需手动补鉴权', 'info')
+  }
+  openAmcfyDeepLinkHref(link, '已尝试打开「新增平台」；若无反应请复制深链')
+}
+
+async function copyAmcfyAddPlatformLink() {
+  const link = buildCurrentAmcfyAddPlatformLink()
+  if (!link || !subsonicInfo.serverUrl) {
+    showToast('请先刷新 Subsonic 连接信息', 'error')
+    return
+  }
+  const ok = await copyToClipboard(link)
+  if (ok) {
+    showToast(subsonicInfo.apiKey ? '已复制深链（含主 API Key，勿转发）' : '已复制深链', 'success')
+  } else {
+    showToast('复制失败，请手动重试', 'error')
+  }
+}
+
+async function openAmcfyMediaDeepLink(kind) {
+  const pack = buildCurrentAmcfyMediaDeepLinks()
+  const link = pack?.[kind]
+  if (!link) {
+    showToast('请先刷新 Subsonic 连接信息', 'error')
+    return
+  }
+  const label = pack.labels?.[kind] || kind
+  openAmcfyDeepLinkHref(link, `已尝试打开「${label}」；若无反应请复制媒体深链`)
+}
+
+async function copyAmcfyMediaDeepLinks() {
+  const pack = buildCurrentAmcfyMediaDeepLinks()
+  if (!pack?.lyric) {
+    showToast('请先刷新 Subsonic 连接信息', 'error')
+    return
+  }
+  const text = [
+    `# ${pack.labels.lyric}`,
+    pack.lyric,
+    '',
+    `# ${pack.labels.cover}`,
+    pack.cover,
+    '',
+    `# ${pack.labels.avatar}`,
+    pack.avatar,
+    '',
+    `# ${pack.labels.info}`,
+    pack.info,
+  ].join('\n')
+  const ok = await copyToClipboard(text)
+  if (ok) {
+    showToast(subsonicInfo.apiKey ? '已复制四类媒体深链（含主 API Key，勿转发）' : '已复制四类媒体深链', 'success')
+  } else {
+    showToast('复制失败，请手动重试', 'error')
   }
 }
 
@@ -7641,6 +7813,12 @@ function showToast(text, type = 'info') {
 .account-zone-subsonic {
   gap: 14px;
 }
+.subsonic-amcfy-block {
+  gap: 8px;
+}
+.subsonic-amcfy-media-actions {
+  flex-wrap: wrap;
+}
 .subsonic-auth-ways {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -7729,10 +7907,14 @@ function showToast(text, type = 'info') {
   color: #fff;
   background: var(--lemon-gradient, linear-gradient(135deg, #b35a35, #c46742));
 }
+/* 有图时去掉渐变底，透明 PNG（耳机标）才不会衬出圆底色 */
+.account-avatar-preview:has(img) {
+  background: transparent;
+}
 .account-avatar-preview img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 .account-avatar-meta {
@@ -7752,7 +7934,7 @@ function showToast(text, type = 'info') {
   border: 2px solid transparent;
   border-radius: 50%;
   overflow: hidden;
-  background: var(--bg-elevated, var(--bg));
+  background: transparent;
   cursor: pointer;
   transition: border-color .15s ease, transform .15s ease;
 }
@@ -7771,7 +7953,7 @@ function showToast(text, type = 'info') {
 .account-avatar-preset img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 .password-input-wrap {

@@ -47,6 +47,8 @@ function createStreamProxy() {
 }
 
 export default defineConfig({
+  // 飞牛 FPK：VITE_BASE=/app/lemon-music/（统一网关）；开发直连默认为 /
+  base: process.env.VITE_BASE || '/',
   plugins: [vue()],
   resolve: {
     alias: {
@@ -57,6 +59,17 @@ export default defineConfig({
   },
   server: {
     port: 5174,
+    // 插件包/安装目录含大量文件，Windows 上 watch 易 EBUSY 把 Vite 打崩 → 前端黑屏
+    watch: {
+      ignored: [
+        '**/plugin-packs/**',
+        '**/config/plugins/**',
+        '**/config/cache/**',
+        '**/data/**',
+        '**/dist/**',
+        '**/fpk/**',
+      ],
+    },
     proxy: {
       // 更具体的规则须写在通用 /api 之前（各自独立实例，避免共享状态）
       '/api/play/local': createStreamProxy(),

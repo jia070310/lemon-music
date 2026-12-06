@@ -107,6 +107,15 @@ import {
   toChildOnlineSong,
 } from '../utils/subsonicOnline.js'
 import {
+  coverArtForOnlineMv,
+  getOnlineMvDetail,
+  isOnlineMvId,
+  isMvPluginReady,
+  listOnlineMvs,
+  searchOnlineMvs,
+  streamOnlineMv,
+} from '../utils/subsonicMv.js'
+import {
   coverArtForPodcast,
   createBookmark,
   createPodcastChannel,
@@ -137,6 +146,12 @@ import {
 import { findLyricsByArtistTitle, lyricsListForSongId } from '../utils/subsonicLyrics.js'
 import { fetchTrackLyric } from '../utils/trackMeta.js'
 import { lookupArtistBioByName } from '../utils/artistBio.js'
+import {
+  artistAvatarByName,
+  artistInfoByName,
+  coverArtByMeta,
+  lyricsByMeta,
+} from '../utils/subsonicMediaHelpers.js'
 import { normalizeLyricText } from '../utils/lyric.js'
 import { recordSubsonicClient } from '../utils/featureUsage.js'
 import { getAppVersion } from '../utils/version.js'
@@ -1300,6 +1315,11 @@ const handlers = {
       if (result?.ok) return undefined
       return sendSubsonicError(res, req, result?.code || 70, result?.message || 'Song not found')
     }
+    if (isOnlineMvId(id)) {
+      const result = await streamOnlineMv(req, res, id)
+      if (result?.ok) return undefined
+      return sendSubsonicError(res, req, result?.code || 70, result?.message || 'Video not found')
+    }
     const track = getTrackById(id, userMusicDirs(req.user.id)) || getTrackById(id, null)
     if (!track?.filePath) return sendSubsonicError(res, req, 70, 'Song not found')
     if (!isAllowedMediaPath(track.filePath, { userId: req.user.id, allowMissing: true })) {
@@ -1333,6 +1353,14 @@ const handlers = {
     if (isInternetRadioId(id) || isPublicRadioId(id)) {
       try {
         const cover = await coverArtForInternetRadio(req.user.id, id, params.size)
+        return await sendCover(cover)
+      } catch {
+        return res.status(404).end()
+      }
+    }
+    if (isOnlineMvId(id)) {
+      try {
+        const cover = await coverArtForOnlineMv(req.user.id, id, params.size)
         return await sendCover(cover)
       } catch {
         return res.status(404).end()
@@ -1403,6 +1431,90 @@ const handlers = {
         if (cover?.buffer?.length) return await sendCover(cover, artistCoverCache)
       } catch { /* ignore */ }
       return res.status(404).end()
+    }
+  },
+
+  /** 柠檬扩展：按 title/artist/album 出封面（箭头自定义封面无曲库 id 时用） */
+  async getCoverByMeta(req, res) {
+    const params = mergeParams(req)
+    const title = String(params.title || params.song || params.name || '').trim()
+    const artist = String(params.artist || params.singer || '').trim()
+    const album = String(params.album || '').trim()
+    if (!title && !artist && !album) {
+      return sendSubsonicBinaryError(res, req, 10, 'Required parameter is missing: title|artist|album')
+    }
+    try {
+      const cover = await coverArtByMeta(req.user.id, {
+        title,
+        artist,
+        album,
+        size: params.size,
+      })
+      const out = await ensureSubsonicCoverJpeg(cover)
+      if (!out?.buffer?.length) return res.status(404).end()
+      res.set('Cache-Control', 'private, max-age=86400')
+      res.type(out.mime || 'image/jpeg')
+      return res.send(out.buffer)
+    } catch {
+      return res.status(404).end()
+    }
+  },
+
+  /** 柠檬扩展：按艺人名出头像（箭头自定义艺人头像用 {artist}） */
+  async getArtistAvatarByName(req, res) {
+    const params = mergeParams(req)
+    const artist = String(params.artist || params.name || '').trim()
+    if (!artist) {
+      return sendSubsonicBinaryError(res, req, 10, 'Required parameter is missing: artist')
+    }
+    try {
+      const cover = await artistAvatarByName(req.user.id, {
+        artist,
+        size: params.size,
+      })
+      const out = await ensureSubsonicCoverJpeg(cover)
+      if (!out?.buffer?.length) return res.status(404).end()
+      res.set('Cache-Control', 'private, max-age=2592000')
+      res.type(out.mime || 'image/jpeg')
+      return res.send(out.buffer)
+    } catch {
+      return res.status(404).end()
+    }
+  },
+
+  /** 柠檬扩展：按 artist+title 返回纯文本歌词（箭头自定义歌词路径可留空） */
+  async getLyricsByMeta(req, res) {
+    const params = mergeParams(req)
+    const artist = String(params.artist || params.singer || '').trim()
+    const title = String(params.title || params.song || params.name || '').trim()
+    if (!artist && !title) {
+      return sendSubsonicBinaryError(res, req, 10, 'Required parameter is missing: artist|title')
+    }
+    try {
+      const hit = await lyricsByMeta(req.user.id, { artist, title })
+      const text = String(hit?.lyric || '')
+      if (!text) return res.status(404).type('text/plain; charset=utf-8').end()
+      res.set('Cache-Control', 'private, max-age=3600')
+      return res.type('text/plain; charset=utf-8').send(text)
+    } catch {
+      return res.status(404).type('text/plain; charset=utf-8').end()
+    }
+  },
+
+  /** 柠檬扩展：按艺人名返回扁平 JSON 简介（箭头自定义简介路径填 biography） */
+  async getArtistInfoByName(req, res) {
+    const params = mergeParams(req)
+    const artist = String(params.artist || params.name || '').trim()
+    if (!artist) {
+      return sendSubsonicBinaryError(res, req, 10, 'Required parameter is missing: artist')
+    }
+    try {
+      const info = await artistInfoByName(req.user.id, { artist })
+      if (!info) return res.status(404).json({ name: artist, biography: '', img: '', source: '' })
+      res.set('Cache-Control', 'private, max-age=86400')
+      return res.json(info)
+    } catch {
+      return res.status(404).json({ name: artist, biography: '', img: '', source: '' })
     }
   },
 
@@ -2924,12 +3036,99 @@ handlers.savePlayQueueByIndex = (req, res) => {
   return sendSubsonicOk(res, req, {})
 }
 
-handlers.getVideos = (req, res) => {
-  return sendSubsonicOk(res, req, { videos: { video: [] } })
+/**
+ * 标准 getVideos：有 community.mv 时返回一页网络 MV（id=om-…），否则空列表。
+ * 客户端也可改用柠檬扩展 searchOnlineMvs。
+ */
+handlers.getVideos = async (req, res) => {
+  try {
+    const params = mergeParams(req)
+    const size = Math.min(100, Math.max(1, Number(params.size || params.count || params.limit) || 40))
+    const offset = Math.max(0, Number(params.offset) || 0)
+    const platform = String(params.platform || params.source || 'all').trim() || 'all'
+    const page = await listOnlineMvs(req.user.id, {
+      size,
+      offset,
+      platform,
+      area: params.area,
+      type: params.type ?? params.version,
+      order: params.order,
+    })
+    return sendSubsonicOk(res, req, {
+      videos: {
+        video: page.video || [],
+        // 柠檬扩展回显
+        platform: page.platform,
+        offset: page.offset,
+        count: page.count,
+        total: page.total,
+        hasMore: page.hasMore,
+        pluginReady: isMvPluginReady(),
+      },
+    })
+  } catch (e) {
+    return sendSubsonicError(res, req, Number(e?.code) || 0, e?.message || 'getVideos failed')
+  }
 }
 
-handlers.getVideoInfo = (req, res) => {
-  return sendSubsonicError(res, req, 70, 'Video not found')
+handlers.getVideoInfo = async (req, res) => {
+  const id = String(mergeParams(req).id || '').trim()
+  if (!id) return sendSubsonicError(res, req, 10, 'Required parameter is missing: id')
+  if (!isOnlineMvId(id)) return sendSubsonicError(res, req, 70, 'Video not found')
+  try {
+    const detail = await getOnlineMvDetail(req.user.id, id)
+    if (!detail?.videoInfo) return sendSubsonicError(res, req, 70, 'Video not found')
+    return sendSubsonicOk(res, req, { videoInfo: detail.videoInfo, video: detail.video })
+  } catch (e) {
+    return sendSubsonicError(res, req, Number(e?.code) || 70, e?.message || 'Video not found')
+  }
+}
+
+/**
+ * 柠檬扩展 searchOnlineMvs（OpenSubsonic 扩展名 onlineMv）
+ * 依赖已启用的 community.mv 插件。
+ */
+handlers.searchOnlineMvs = async (req, res) => {
+  const params = mergeParams(req)
+  const query = String(params.query || params.q || '').trim()
+  if (!query) return sendSubsonicError(res, req, 10, 'Required parameter is missing: query')
+  const size = Math.min(100, Math.max(1, Number(params.size || params.limit || params.count) || 30))
+  const offset = Math.max(0, Number(params.offset) || 0)
+  const platform = String(params.platform || params.source || 'all').trim() || 'all'
+  try {
+    const page = await searchOnlineMvs(req.user.id, query, { size, offset, platform })
+    return sendSubsonicOk(res, req, {
+      onlineMvs: {
+        video: page.video || [],
+        query: page.query,
+        platform: page.platform,
+        offset: page.offset,
+        count: page.count,
+        total: page.total,
+        hasMore: page.hasMore,
+      },
+    })
+  } catch (e) {
+    return sendSubsonicError(res, req, Number(e?.code) || 0, e?.message || 'searchOnlineMvs failed')
+  }
+}
+
+/** 柠檬扩展 getOnlineMv：网络 MV 详情（同 getVideoInfo?id=om-…） */
+handlers.getOnlineMv = async (req, res) => {
+  const id = String(mergeParams(req).id || '').trim()
+  if (!id) return sendSubsonicError(res, req, 10, 'Required parameter is missing: id')
+  if (!isOnlineMvId(id)) return sendSubsonicError(res, req, 70, 'Video not found')
+  try {
+    const detail = await getOnlineMvDetail(req.user.id, id)
+    if (!detail?.video) return sendSubsonicError(res, req, 70, 'Video not found')
+    return sendSubsonicOk(res, req, {
+      onlineMv: detail.video,
+      video: detail.video,
+      videoInfo: detail.videoInfo,
+    })
+  } catch (e) {
+    return sendSubsonicError(res, req, Number(e?.code) || 70, e?.message || 'Video not found')
+  }
 }
 
 handlers.hls = (req, res) => {

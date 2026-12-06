@@ -208,7 +208,7 @@
             @click="openPlaylist(card)"
           >
             <PlaylistCover
-              size="row"
+              size="compact"
               :cover-style="card.coverStyle"
               :cover-url="card.coverUrl"
               :cover-urls="card.coverUrls"
@@ -922,15 +922,34 @@ function showToast(text, type = 'info') {
 
 .playlist-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 22px 18px;
 }
 .playlist-card {
+  width: 100%;
   border: none;
   background: transparent;
   padding: 0;
   cursor: pointer;
   text-align: left;
+  min-width: 0;
+}
+.playlist-card :deep(.size-compact) {
+  width: 100%;
+}
+.playlist-card :deep(.playlist-compact-cover) {
+  border-radius: 12px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+.playlist-card :deep(.playlist-compact-meta) {
+  margin-top: 12px;
+}
+.playlist-card :deep(.playlist-compact-name) {
+  font-size: 16px;
+  font-weight: 500;
+}
+.playlist-card :deep(.playlist-compact-count) {
+  font-size: 13px;
 }
 
 .pager {
