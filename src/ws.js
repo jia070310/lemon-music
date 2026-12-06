@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { getToken } from './utils/auth.js'
+import { withBase } from './utils/appBase.js'
 
 const listeners = new Map()
 const connected = ref(false)
@@ -123,7 +124,8 @@ export function connectWS() {
   cleanupSocket()
 
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  ws = new WebSocket(`${protocol}//${location.host}/ws?token=${encodeURIComponent(token)}`)
+  const wsPath = withBase('/ws')
+  ws = new WebSocket(`${protocol}//${location.host}${wsPath}?token=${encodeURIComponent(token)}`)
 
   ws.onopen = () => {
     connected.value = true

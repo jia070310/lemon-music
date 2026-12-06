@@ -1,8 +1,9 @@
 import { formatUserError } from './utils/userError.js'
 import { getToken, clearAuthSession } from './utils/auth.js'
 import { logRuntime } from './utils/runtimeLog.js'
+import { withBase } from './utils/appBase.js'
 
-const BASE = '/api'
+const BASE = withBase('/api')
 const DEFAULT_TIMEOUT = 30000
 const MAX_CONCURRENT_REQUESTS = 6
 /** 后端 --watch 重启窗口常见：空响应 / 断连；GET 自动重试几次 */
@@ -13,14 +14,16 @@ const requestWaitQueue = []
 
 async function redirectAfterUnauthorized() {
   clearAuthSession()
-  let target = '/login'
+  let target = withBase('/login')
   try {
     const res = await fetch(`${BASE}/auth/status`)
     const data = await res.json().catch(() => ({}))
-    if (data.setupRequired) target = '/login'
+    if (data.setupRequired) target = withBase('/login')
   } catch {}
   const path = location.pathname
-  if (!path.startsWith('/login') && !path.startsWith('/change-account')) {
+  const loginPath = withBase('/login')
+  const changePath = withBase('/change-account')
+  if (!path.startsWith(loginPath) && !path.startsWith(changePath)) {
     location.href = `${target}?redirect=${encodeURIComponent(path + location.search)}`
   }
 }
@@ -175,6 +178,9 @@ async function request(url, options = {}) {
   }
   throw lastError || new Error('请求失败，请稍后重试')
 }
+
+/** 供插件页等宿主桥接调用（与 api.* 同源鉴权） */
+export const apiRequest = request
 
 export const api = {
   health: () => request('/health'),
@@ -914,7 +920,7 @@ export const api = {
     },
   },
   auth: {
-    status: () => fetch('/api/auth/status').then(r => r.json()),
+    status: () => fetch(withBase('/api/auth/status')).then(r => r.json()),
     me: () => request('/auth/me'),
     updateProfile: (payload) => request('/auth/profile', {
       method: 'PATCH',

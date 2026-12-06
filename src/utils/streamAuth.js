@@ -1,4 +1,5 @@
 import { getToken } from './auth.js'
+import { withBase } from './appBase.js'
 
 const STREAM_PREFIXES = [
   '/api/play/',
@@ -12,6 +13,17 @@ export function needsStreamAuth(url) {
   const s = String(url)
   if (/\/api\/(?:v1\/)?podcasts\/[^/?#]+\/cover(?:\?|#|$)/i.test(s)) return true
   return STREAM_PREFIXES.some((prefix) => s.includes(prefix))
+}
+
+/** 服务端常返回根路径 /api/...；网关部署时补上 base */
+export function resolveStreamUrl(url) {
+  if (!url) return url
+  const s = String(url)
+  if (/^(https?:|data:|blob:)/i.test(s)) return s
+  if (s.startsWith('/api/') || s.startsWith('/share/') || s.startsWith('/rest/')) {
+    return withBase(s)
+  }
+  return s
 }
 
 export function stripStreamAuth(url) {
@@ -35,20 +47,21 @@ export function stripStreamAuth(url) {
 
 /** 为 audio/img 等无法带 Header 的媒体请求附加登录凭证（不重编码 path） */
 export function withStreamAuth(url) {
-  if (!url || !needsStreamAuth(url)) return url
+  const resolved = resolveStreamUrl(url)
+  if (!resolved || !needsStreamAuth(resolved)) return resolved
   // 服务端 play/url 已签发短时效 ticket 时无需再叠 session token
-  if (/[?&]ticket=/.test(String(url))) return url
+  if (/[?&]ticket=/.test(String(resolved))) return resolved
   const token = getToken()
-  if (!token) return url
-  if (/[?&]token=/.test(String(url))) {
+  if (!token) return resolved
+  if (/[?&]token=/.test(String(resolved))) {
     // 已有 token：若与当前一致则原样返回，避免 URLSearchParams 把空格改成 +
     try {
-      const u = new URL(url, window.location.origin)
-      if (u.searchParams.get('token') === token) return String(url)
+      const u = new URL(resolved, window.location.origin)
+      if (u.searchParams.get('token') === token) return String(resolved)
     } catch {
-      return url
+      return resolved
     }
   }
-  const sep = String(url).includes('?') ? '&' : '?'
-  return `${url}${sep}token=${encodeURIComponent(token)}`
+  const sep = String(resolved).includes('?') ? '&' : '?'
+  return `${resolved}${sep}token=${encodeURIComponent(token)}`
 }

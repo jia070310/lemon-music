@@ -583,13 +583,14 @@ import { APP_ICON_URL } from '../utils/appIcon.js'
 import { theme } from '../utils/theme.js'
 import { onWS } from '../ws.js'
 import { formatRuntimeLogText, downloadTextFile, logRuntime } from '../utils/runtimeLog.js'
+import { withBase } from '../utils/appBase.js'
 
 const subsonicDocUrl = `${REPO_URL}/blob/main/docs/subsonic.md`
 const subsonicPodcastDocUrl = `${REPO_URL}/blob/main/docs/subsonic.md#podcast-api`
 const openApiDocUrl = `${REPO_URL}/blob/main/docs/open-api.md`
 const radioDocUrl = `${REPO_URL}/blob/main/docs/radio.md`
-const lemonApiDocsUrl = '/api/docs'
-const openApiSpecUrl = '/api/openapi.json'
+const lemonApiDocsUrl = withBase('/api/docs')
+const openApiSpecUrl = withBase('/api/openapi.json')
 
 /** 群号 / 二维码：服务端每天从 GitHub README 拉取一次，缺省再回落 */
 const FALLBACK_QQ_GROUPS = [

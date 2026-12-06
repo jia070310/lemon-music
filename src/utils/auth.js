@@ -1,4 +1,5 @@
 import { ref, computed } from 'vue'
+import { withBase } from './appBase.js'
 
 const TOKEN_KEY = 'lemon-auth-token'
 const USER_KEY = 'lemon-auth-user'
@@ -79,7 +80,7 @@ export function clearAuthSession() {
 export async function initAuth() {
   sessionValidated.value = false
   try {
-    const res = await fetch('/api/auth/status', { credentials: 'include' })
+    const res = await fetch(withBase('/api/auth/status'), { credentials: 'include' })
     const data = await res.json().catch(() => ({}))
     setupRequired.value = Boolean(data.setupRequired)
 
@@ -90,7 +91,7 @@ export async function initAuth() {
     }
 
     // localStorage 或 Cookie 任一有会话即可（飞牛手机端常清掉 localStorage）
-    const meRes = await fetch('/api/auth/me', {
+    const meRes = await fetch(withBase('/api/auth/me'), {
       credentials: 'include',
       headers: getToken() ? { Authorization: `Bearer ${getToken()}` } : {},
     })
@@ -116,7 +117,7 @@ export async function initAuth() {
 export async function login(username, password, remember = true) {
   let res
   try {
-    res = await fetch('/api/auth/login', {
+    res = await fetch(withBase('/api/auth/login'), {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
@@ -148,7 +149,7 @@ export async function login(username, password, remember = true) {
 export async function setupAdmin(username, password, displayName, email = '', mail = null, recoveryMode = 'mail') {
   let res
   try {
-    res = await fetch('/api/auth/setup', {
+    res = await fetch(withBase('/api/auth/setup'), {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
@@ -168,7 +169,7 @@ export async function setupAdmin(username, password, displayName, email = '', ma
 export async function logout() {
   try {
     const t = getToken()
-    await fetch('/api/auth/logout', {
+    await fetch(withBase('/api/auth/logout'), {
       method: 'POST',
       credentials: 'include',
       headers: t ? { Authorization: `Bearer ${t}` } : {},

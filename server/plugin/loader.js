@@ -7,13 +7,15 @@ import {
   registerCapabilities,
   unregisterPlugin,
 } from './capabilityRegistry.js'
+import { registerPluginHttp, rememberPluginDir } from './httpRegistry.js'
 import { bindOnlineMedia, unbindOnlineMedia } from './onlineMediaRegistry.js'
+import { registerPluginUi } from './uiRegistry.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const hostRequire = createRequire(path.join(__dirname, '../../package.json'))
 
 /** 插件常装在 CONFIG_PATH（仓库外），裸 import 解析不到宿主 node_modules */
-const HOST_LINK_PACKAGES = ['needle']
+const HOST_LINK_PACKAGES = ['needle', 'express']
 
 function resolveHostPackageDir(name) {
   try {
@@ -191,8 +193,22 @@ export async function activatePluginDir(pluginDir, meta = {}) {
     unbindOnlineMedia() {
       unbindOnlineMedia()
     },
+    registerHttpRouter(router) {
+      if (!api.permissions.has('routes')) {
+        throw Object.assign(new Error('缺少 routes 权限'), { code: 'PERMISSION_DENIED' })
+      }
+      registerPluginHttp(manifest.id, router, pluginDir)
+    },
+    registerUi(contribution) {
+      if (!api.permissions.has('ui.routes')) {
+        throw Object.assign(new Error('缺少 ui.routes 权限'), { code: 'PERMISSION_DENIED' })
+      }
+      rememberPluginDir(manifest.id, pluginDir)
+      registerPluginUi(manifest.id, contribution || {})
+    },
   }
 
+  rememberPluginDir(manifest.id, pluginDir)
   await activate(api)
   return { ...manifest, source: meta.source || 'installed', dir: pluginDir }
 }

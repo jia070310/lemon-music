@@ -19,7 +19,7 @@ import { backupRouter } from './backup.js'
 import { podcastRouter } from './podcast.js'
 import { radioRouter } from './radio.js'
 import { dlnaRouter } from './dlna.js'
-import { pluginsRouter } from './plugins.js'
+import { pluginsRouter, sendPluginAsset } from './plugins.js'
 import { openApiPublicRouter } from './openApi.js'
 import { requireAuth } from '../middleware/auth.js'
 import { featureUsageMiddleware } from '../utils/featureUsage.js'
@@ -31,6 +31,9 @@ apiRouter.use(openApiPublicRouter)
 
 apiRouter.use('/auth', authRouter)
 apiRouter.use('/health', healthRouter)
+
+// 插件前端 ES module / CSS：浏览器 dynamic import 不带 Authorization，须在鉴权前放行
+apiRouter.get('/plugins/assets/:pluginId/*relPath', sendPluginAsset)
 
 apiRouter.use(requireAuth)
 apiRouter.use(featureUsageMiddleware)
