@@ -10,10 +10,11 @@ import { WebSocketServer } from 'ws'
 /**
  * @param {import('express').Express} app
  * @param {{ key: Buffer|string, cert: Buffer|string } | null} credentials
- * @param {{ path?: string }} [wsOpts]
+ * @param {{ path?: string, gatewayPrefix?: string }} [wsOpts]
  */
 export function createAppListenServer(app, credentials, wsOpts = {}) {
   const wsPath = wsOpts.path || '/ws'
+  const gatewayPrefix = normalizeGatewayPrefix(wsOpts.gatewayPrefix || '')
   const httpServer = http.createServer(app)
   let httpsServer = null
   let dual = false
@@ -24,10 +25,16 @@ export function createAppListenServer(app, credentials, wsOpts = {}) {
   }
 
   const wss = new WebSocketServer({ noServer: true })
+  const matchWsPath = (rawPath) => {
+    let pathname = String(rawPath || '').split('?')[0] || '/'
+    if (gatewayPrefix && (pathname === gatewayPrefix || pathname.startsWith(`${gatewayPrefix}/`))) {
+      pathname = pathname.slice(gatewayPrefix.length) || '/'
+    }
+    return pathname === wsPath
+  }
   const attachUpgrade = (srv) => {
     srv.on('upgrade', (req, socket, head) => {
-      const pathname = (req.url || '').split('?')[0]
-      if (pathname !== wsPath) {
+      if (!matchWsPath(req.url || '')) {
         socket.destroy()
         return
       }
@@ -100,6 +107,7 @@ export function createAppListenServer(app, credentials, wsOpts = {}) {
     httpServer,
     httpsServer,
     wss,
+    attachUpgrade,
     close(cb) {
       // dual 时仅 net 在 listen；http/https 只处理分流过来的连接
       try {
@@ -108,5 +116,26 @@ export function createAppListenServer(app, credentials, wsOpts = {}) {
         if (cb) cb()
       }
     },
+  }
+}
+
+export function normalizeGatewayPrefix(raw = '') {
+  let p = String(raw || '').trim()
+  if (!p) return ''
+  if (!p.startsWith('/')) p = `/${p}`
+  return p.replace(/\/+$/, '')
+}
+
+/** 飞牛统一网关：去掉 /app/<name> 前缀，使 Express 仍按根路径路由 */
+export function createGatewayPrefixStripper(prefix) {
+  const gatewayPrefix = normalizeGatewayPrefix(prefix)
+  if (!gatewayPrefix) return null
+  return function stripGatewayPrefix(req, _res, next) {
+    const url = String(req.url || '')
+    if (url === gatewayPrefix || url.startsWith(`${gatewayPrefix}/`) || url.startsWith(`${gatewayPrefix}?`)) {
+      const rest = url.slice(gatewayPrefix.length)
+      req.url = rest && rest.startsWith('/') ? rest : (rest ? `/${rest}` : '/')
+    }
+    next()
   }
 }

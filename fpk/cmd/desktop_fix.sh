@@ -321,11 +321,8 @@ fix_desktop_db() {
   # 只修正入口可见性/打开方式，不要改 is_admin：
   # 飞牛「谁可以访问」对应 app_service.is_admin（true=仅管理员）。
   # 以前每次启用都写 is_admin=true，会覆盖用户在设置里选的「设备内所有用户」。
-  if [ -n "${port}" ] && [ "${port}" -eq "${port}" ] 2>/dev/null; then
-    run_sql "UPDATE app_service SET no_display = false, type = 'url', port = ${port}, updated_at = NOW() WHERE app_id IN (SELECT id FROM app WHERE app_name = '${appname}');" || true
-  else
-    run_sql "UPDATE app_service SET no_display = false, type = 'url', updated_at = NOW() WHERE app_id IN (SELECT id FROM app WHERE app_name = '${appname}');" || true
-  fi
+  # 飞牛 App/桌面走统一网关路径（port=NULL）；服务端口仍监听供 Subsonic / 局域网直连
+  run_sql "UPDATE app_service SET no_display = false, type = 'url', port = NULL, updated_at = NOW() WHERE app_id IN (SELECT id FROM app WHERE app_name = '${appname}');" || true
 }
 
 # 桌面入口协议：空字符串 = 交给飞牛按当前桌面访问方式自适应（http/https）
@@ -389,16 +386,19 @@ root = data.get(".url") if isinstance(data, dict) else None
 if isinstance(root, dict):
     for item in root.values():
         if isinstance(item, dict):
-            if "port" in item:
-                item["port"] = port
-            if "protocol" in item:
-                item["protocol"] = protocol
+            # 飞牛 App 必须走统一网关；port 字段不参与网关路由（可去掉以免设置页混淆）
+            item["type"] = "url"
+            item["protocol"] = protocol
+            item["gatewayPrefix"] = "/app/lemon-music"
+            item["gatewaySocket"] = "app.sock"
+            item["url"] = "/app/lemon-music"
+            item.pop("port", None)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
     return 0
   fi
-  sed -i -E "s/\"port\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"port\": \"${port}\"/" "${file}" 2>/dev/null || true
   sed -i -E "s/\"protocol\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"protocol\": \"${protocol}\"/" "${file}" 2>/dev/null || true
+  sed -i -E "s/\"url\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"url\": \"\/app\/lemon-music\"/" "${file}" 2>/dev/null || true
 }
 
 sync_desktop_port() {

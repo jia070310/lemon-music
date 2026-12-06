@@ -17,9 +17,55 @@ import {
   getOnlineCatalogWithLocal,
   installPluginFromOnline,
 } from '../plugin/onlineCatalog.js'
+import { getPluginDir, getPluginHttpRouter } from '../plugin/httpRegistry.js'
 import { formatUserError } from '../utils/userError.js'
 
 export const pluginsRouter = Router()
+
+/** 插件自挂 API：/api/plugins/ext/<pluginId>/... */
+pluginsRouter.use('/ext/:pluginId', (req, res, next) => {
+  const id = String(req.params.pluginId || '').trim()
+  const router = getPluginHttpRouter(id)
+  if (!router) return res.status(404).json({ error: '插件未提供接口或未启用', code: 'PLUGIN_HTTP_MISSING' })
+  return router(req, res, next)
+})
+
+/**
+ * 插件前端静态资源：/api/plugins/assets/<pluginId>/<relpath>
+ * entry 相对插件根目录（如 web/mv-page.js）；也兼容只写 web/ 下文件名（mv-page.js）
+ */
+export function sendPluginAsset(req, res) {
+  const id = String(req.params.pluginId || '').trim()
+  const dir = getPluginDir(id)
+  if (!dir) return res.status(404).json({ error: '插件资源不可用' })
+  const root = path.resolve(dir)
+  const rawRel = req.params.relPath ?? req.params[0] ?? ''
+  const rel = (Array.isArray(rawRel) ? rawRel.join('/') : String(rawRel)).replace(/^\/+/, '')
+  if (!rel || rel.includes('..') || path.isAbsolute(rel)) {
+    return res.status(400).json({ error: '非法路径' })
+  }
+  const candidates = [
+    path.resolve(root, rel),
+    path.resolve(root, 'web', rel),
+  ]
+  let filePath = ''
+  for (const cand of candidates) {
+    if (cand !== root && !cand.startsWith(root + path.sep)) continue
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        filePath = cand
+        break
+      }
+    } catch {}
+  }
+  if (!filePath) return res.status(404).json({ error: '资源不存在' })
+  res.setHeader('Cache-Control', 'no-cache')
+  if (filePath.endsWith('.js')) res.type('application/javascript')
+  else if (filePath.endsWith('.css')) res.type('text/css')
+  return res.sendFile(filePath)
+}
+
+pluginsRouter.get('/assets/:pluginId/*relPath', sendPluginAsset)
 
 const uploadDir = path.join(os.tmpdir(), 'lemon-plugin-upload')
 fs.mkdirSync(uploadDir, { recursive: true })

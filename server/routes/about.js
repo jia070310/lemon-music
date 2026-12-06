@@ -31,8 +31,10 @@ export const aboutRouter = Router()
 
 const REPO = 'jia070310/lemon-music'
 const REPO_URL = `https://github.com/${REPO}`
-/** 关闭关于页版本检测与应用内/后台更新（仓库改为公开瘦核心后不再拉 Release） */
-const UPDATE_CHECK_ENABLED = false
+/** 关于页版本检测：拉公开仓最新 Release；设 LEMON_UPDATE_CHECK=0 可关闭 */
+const UPDATE_CHECK_ENABLED = !['0', 'false', 'off', 'no'].includes(
+  String(process.env.LEMON_UPDATE_CHECK || '1').trim().toLowerCase(),
+)
 /**
  * GitHub Release 加速节点。
  * 每次加速下载前对节点做 Range 短测速，按实测吞吐排序后再拉取（稳定快的优先）。

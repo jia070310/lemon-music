@@ -45,7 +45,7 @@
       <div v-if="onlineLoading && !onlinePlugins.length" class="empty">正在拉取插件目录…</div>
       <p v-else-if="onlineError" class="banner error soft">{{ onlineError }}</p>
       <div v-else-if="!onlinePlugins.length" class="empty">
-        {{ (online.value?.plugins || []).length
+        {{ onlineCatalogTotal
           ? '目录中的插件均已在本机安装（有新版本时会出现在此处）'
           : '在线目录暂无条目（若刚推送 GitHub，点刷新；或确认本机 plugin-packs/catalog.json 已有插件）' }}
       </div>
@@ -171,6 +171,20 @@
         </li>
       </ul>
     </section>
+
+    <ConfirmModal
+      :open="Boolean(uninstallTarget)"
+      title="卸载插件"
+      :message="uninstallTarget ? `确定卸载「${uninstallTarget.name}」？` : ''"
+      hint="预置插件不可卸载。卸载后需重新导入或从商店安装。"
+      confirm-text="卸载"
+      cancel-text="取消"
+      danger
+      :busy="Boolean(uninstallTarget && busyId === uninstallTarget.id)"
+      busy-text="卸载中…"
+      @cancel="closeUninstallConfirm"
+      @confirm="confirmUninstall"
+    />
   </div>
 </template>
 
@@ -181,6 +195,9 @@ import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
 import { refreshPluginBootstrap } from '../stores/plugins.js'
+import ConfirmModal from '../components/ConfirmModal.vue'
+
+defineOptions({ name: 'PluginStore' })
 
 const pluginDocUrl = `${REPO_URL}/blob/main/docs/plugin-tutorial.md`
 const onlineCatalogDocUrl = `${REPO_URL}/blob/main/plugin-packs/catalog.json`
@@ -207,6 +224,8 @@ const onlinePlugins = computed(() => {
     return Boolean(p.updateAvailable)
   })
 })
+/** 模板勿写 online.value：ref 已自动解包，null 时读 .value 会抛错并打挂整站路由 */
+const onlineCatalogTotal = computed(() => (online.value?.plugins || []).length)
 const onlineMeta = computed(() => {
   if (!online.value) return null
   return {
@@ -297,14 +316,28 @@ async function disableLocal(p) {
   await disable({ id: p.id, name: p.name })
 }
 
-async function uninstall(p) {
-  if (!confirm(`确定卸载「${p.name}」？预置插件不可卸载。`)) return
+const uninstallTarget = ref(null)
+
+function uninstall(p) {
+  if (!p || p.bundled) return
+  uninstallTarget.value = { id: p.id, name: p.name }
+}
+
+function closeUninstallConfirm() {
+  if (uninstallTarget.value && busyId.value === uninstallTarget.value.id) return
+  uninstallTarget.value = null
+}
+
+async function confirmUninstall() {
+  const p = uninstallTarget.value
+  if (!p) return
   busyId.value = p.id
   error.value = ''
   notice.value = ''
   try {
     applyCatalog(await api.plugins.uninstall(p.id))
     notice.value = `已卸载「${p.name}」`
+    uninstallTarget.value = null
     await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, '卸载失败')

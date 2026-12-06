@@ -132,10 +132,11 @@ const playableUrls = computed(() => displayUrls.value.map((u) => toPlayableCover
   background: var(--bg-elevated);
   width: 100%;
 }
-.size-card { aspect-ratio: 16 / 9; min-height: 112px; }
+/* 与专辑卡片一致：正方形封面 */
+.size-card { aspect-ratio: 1; min-height: 0; border-radius: 12px; }
 .size-lg { width: 200px; height: 200px; border-radius: 14px; flex-shrink: 0; }
 .size-sm { width: 88px; height: 88px; border-radius: 12px; flex-shrink: 0; }
-.size-row { width: 100%; aspect-ratio: 16 / 9; min-height: 112px; }
+.size-row { width: 100%; aspect-ratio: 1; min-height: 0; border-radius: 12px; }
 .size-compact {
   width: 112px;
   flex-shrink: 0;
@@ -206,15 +207,13 @@ const playableUrls = computed(() => displayUrls.value.map((u) => toPlayableCover
 }
 .size-card .mosaic-solo,
 .size-row .mosaic-solo {
-  width: auto;
+  inset: 0;
+  width: 100%;
   height: 100%;
-  aspect-ratio: 1 / 1;
-  left: 50%;
-  right: auto;
-  transform: translateX(-50%);
-  border-radius: 2px;
+  transform: none;
+  border-radius: 0;
   overflow: hidden;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  box-shadow: none;
 }
 .size-lg .mosaic-solo {
   inset: 0;
@@ -361,17 +360,21 @@ const playableUrls = computed(() => displayUrls.value.map((u) => toPlayableCover
   max-width: calc(100% - 48px);
 }
 .playlist-cover-meta .playlist-cover-name {
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 600;
   line-height: 1.3;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 .playlist-cover-meta .playlist-cover-count {
   display: block;
-  margin-top: 4px;
-  font-size: 13px;
+  margin-top: 3px;
+  font-size: 12px;
   opacity: 0.92;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+}
+.size-card .playlist-cover-meta,
+.size-row .playlist-cover-meta {
+  padding: 12px;
 }
 .is-gradient .playlist-cover-meta .playlist-cover-name {
   text-shadow: none;
@@ -384,15 +387,7 @@ const playableUrls = computed(() => displayUrls.value.map((u) => toPlayableCover
 @media (max-width: 768px) {
   .size-card,
   .size-row {
-    aspect-ratio: 1 / 1;
-    min-height: 0;
     border-radius: 12px;
-  }
-  .size-card .mosaic-solo,
-  .size-row .mosaic-solo {
-    width: min(54%, 100px);
-    height: auto;
-    max-height: 68%;
   }
   .playlist-cover-icon-side {
     right: 10px;

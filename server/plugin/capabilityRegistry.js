@@ -3,6 +3,9 @@
  * @see docs/plugin-spec.md
  */
 
+import { unregisterPluginHttp } from './httpRegistry.js'
+import { unregisterPluginUi } from './uiRegistry.js'
+
 export const PLUGIN_API_VERSION = 1
 
 /** @type {Map<string, { pluginId: string, impl: object }>} */
@@ -58,6 +61,8 @@ export function unregisterPlugin(pluginId) {
     }
     capsByPlugin.delete(id)
   }
+  unregisterPluginHttp(id)
+  unregisterPluginUi(id)
 }
 
 export function hasCapability(capabilityId) {

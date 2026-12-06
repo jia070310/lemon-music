@@ -70,10 +70,23 @@ json_escape() {
   printf '%s' "${1:-}" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# 拒绝被 String(object) 污染的路径，以及非绝对路径
+is_valid_host_path() {
+  local p="${1:-}"
+  case "${p}" in
+    ''|'[object Object]'|'[object object]'|object|Object|undefined|null) return 1 ;;
+  esac
+  case "${p}" in
+    /*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 parse_accessible_paths() {
   local raw="${1:-${TRIM_DATA_ACCESSIBLE_PATHS}}"
   local auth_music=""
   local auth_downloads=""
+  local paths=""
 
   if [ -z "${raw}" ] && [ -f "${ACCESSIBLE_FILE}" ]; then
     raw="$(tr -d '\r' < "${ACCESSIBLE_FILE}" 2>/dev/null)"
@@ -83,15 +96,24 @@ parse_accessible_paths() {
     return 1
   fi
 
-  if echo "${raw}" | grep -q '^\['; then
-    auth_music="$(echo "${raw}" | sed -n 's/.*"\([^"]*\)".*/\1/p' | sed -n '1p')"
-    auth_downloads="$(echo "${raw}" | sed -n 's/.*"\([^"]*\)".*/\1/p' | sed -n '2p')"
+  # 官方格式：冒号分隔绝对路径。兼容偶发 JSON 数组（字符串或 {path/host:...}）
+  if echo "${raw}" | grep -q '^[[:space:]]*\['; then
+    paths="$(printf '%s' "${raw}" | grep -oE '"/[^"]+"' | sed 's/"//g')"
+    auth_music="$(printf '%s\n' "${paths}" | sed -n '1p')"
+    auth_downloads="$(printf '%s\n' "${paths}" | sed -n '2p')"
   else
     auth_music="${raw%%:*}"
     if [ "${raw}" != "${auth_music}" ]; then
       auth_downloads="${raw#*:}"
       auth_downloads="${auth_downloads%%:*}"
     fi
+  fi
+
+  if ! is_valid_host_path "${auth_music}"; then
+    auth_music=""
+  fi
+  if ! is_valid_host_path "${auth_downloads}"; then
+    auth_downloads=""
   fi
 
   if [ -z "${auth_downloads}" ]; then
@@ -114,6 +136,14 @@ resolve_paths() {
 
   default_music="$(default_music_path)"
   default_downloads="$(default_downloads_path)"
+
+  # 历史污染：mounts/music 被 String(object) 写成字面量 [object Object]
+  if ! is_valid_host_path "${music}"; then
+    music=""
+  fi
+  if ! is_valid_host_path "${downloads}"; then
+    downloads=""
+  fi
 
   if parse_accessible_paths; then
     auth_music="${RESOLVED_MUSIC}"
@@ -138,7 +168,7 @@ resolve_paths() {
   RESOLVED_MUSIC="${music}"
   RESOLVED_DOWNLOADS="${downloads}"
 
-  [ -n "${RESOLVED_MUSIC}" ] && [ -n "${RESOLVED_DOWNLOADS}" ]
+  is_valid_host_path "${RESOLVED_MUSIC}" && is_valid_host_path "${RESOLVED_DOWNLOADS}"
 }
 
 resolve_config_path() {

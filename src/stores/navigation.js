@@ -41,12 +41,16 @@ const ROUTE_PAGE_MAP = {
   LibraryMood: 'library',
   Podcasts: 'podcasts',
   PodcastFeed: 'podcasts',
+  PodcastFavorites: 'podcasts',
+  PluginMv: 'mv',
+  PluginMvPlayer: 'mv',
   Radio: 'radio',
   Download: 'download',
   FileManager: 'file-manager',
   TagEditTrack: 'tag',
   Settings: 'settings',
   SourceProbe: 'settings',
+  PluginStore: 'plugins',
   About: 'about',
 }
 
@@ -61,6 +65,7 @@ const PATH_PAGE_MAP = {
   '/tag': 'file-manager',
   '/settings': 'settings',
   '/settings/source-probe': 'settings',
+  '/plugins': 'plugins',
   '/about': 'about',
 }
 
@@ -76,6 +81,7 @@ const prefetchers = {
   '/tag': () => import('../views/FileManager.vue'),
   '/settings': () => import('../views/Settings.vue'),
   '/settings/source-probe': () => import('../views/SourceProbe.vue'),
+  '/plugins': () => import('../views/PluginStore.vue'),
   '/about': () => import('../views/About.vue'),
 }
 
@@ -88,13 +94,22 @@ function resolvePage(to) {
     if (path.startsWith('/discover')) return 'discover'
     if (path.startsWith('/library')) return 'library'
     if (path.startsWith('/podcasts')) return 'podcasts'
+    if (path.startsWith('/mv')) return 'mv'
     if (path.startsWith('/radio')) return 'radio'
     if (path.startsWith('/tag')) return 'tag'
     if (path.startsWith('/file-manager')) return 'file-manager'
     if (path.startsWith('/settings')) return 'settings'
+    if (path.startsWith('/plugins')) return 'plugins'
     return 'default'
   }
   return ROUTE_PAGE_MAP[to.name] || 'default'
+}
+
+/** 强制收起导航骨架/进度（路由已落地或点击被取消时用） */
+export function cancelRouteLoadingIfStillOn(_path) {
+  if (!isRouteLoading.value && !showRouteSkeletonOverlay.value) return false
+  hideRouteLoading()
+  return true
 }
 
 function clearLoadingTimers() {
@@ -199,7 +214,18 @@ export function prefetchRoute(path) {
 
 /** 登录后空闲预拉主 Tab 的 JS+CSS，减少首次点进时样式半截 */
 export function prefetchMainTabs() {
-  const tabs = ['/library', '/search', '/discover', '/podcasts', '/radio', '/download', '/settings', '/file-manager']
+  const tabs = [
+    '/library',
+    '/search',
+    '/discover',
+    '/podcasts',
+    '/radio',
+    '/download',
+    '/settings',
+    '/file-manager',
+    '/plugins',
+    '/about',
+  ]
   const kick = () => {
     for (const path of tabs) prefetchRoute(path)
   }
@@ -210,4 +236,17 @@ export function prefetchMainTabs() {
   setTimeout(kick, 900)
 }
 
-export const MAIN_TAB_NAMES = ['Search', 'Discover', 'Library', 'LibraryMood', 'Podcasts', 'PodcastFeed', 'Radio', 'Download', 'FileManager', 'Settings', 'About']
+export const MAIN_TAB_NAMES = [
+  'Search',
+  'Discover',
+  'Library',
+  'LibraryMood',
+  'Podcasts',
+  'PodcastFeed',
+  'Mv',
+  'Radio',
+  'Download',
+  'FileManager',
+  'Settings',
+  'About',
+]

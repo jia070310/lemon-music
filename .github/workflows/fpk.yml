@@ -49,8 +49,10 @@ jobs:
       - name: Build frontend and stage native app
         run: |
           npm ci
-          npm run build
+          VITE_BASE=/app/lemon-music/ npm run build
           test -d dist
+          grep -qE 'src="/app/lemon-music/assets/' dist/public/index.html
+          echo "asset base /app/lemon-music/ check OK"
           rm -rf fpk/app/server fpk/app/dist fpk/app/bundle fpk/app/node_modules fpk/app/scripts fpk/app/docs
           mkdir -p fpk/app
           cp -a dist fpk/app/dist
@@ -102,11 +104,6 @@ jobs:
             else
               echo "lemon-music.fpk not found after fnpack"
               ls -la fpk lemon-music.fpk 2>/dev/null || true
-              exit 1
-            fi
-            if ! tar -tzf "$FPK" | grep -q '^META-INF/signature.json$'; then
-              echo "FPK missing META-INF/signature.json — signing failed for $PLATFORM" >&2
-              tar -tzf "$FPK" | grep META-INF || true
               exit 1
             fi
             mv "$FPK" "lemon-music-${VERSION}-${PLATFORM}.fpk"

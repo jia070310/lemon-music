@@ -234,8 +234,8 @@ export async function resolvePlayStreamRel(req) {
   const type = quality || body.quality || '128k'
   const musicInfo = buildMusicInfo({ ...body, source, quality: type })
   const cacheKey = buildPlayUrlCacheKey(source, musicInfo.songId, type)
+  // 指定 sourceApiId 只是优选音源，不应绕过取链缓存（否则插件化后每次点播都重新 musicUrl）
   const bypassCache = Boolean(refresh)
-    || Boolean(sourceApiId)
     || (Array.isArray(skipSourceIds) && skipSourceIds.length > 0)
   if (refresh) clearCachedPlayUrl(cacheKey)
   const cached = bypassCache ? null : getCachedPlayUrl(cacheKey)
@@ -390,6 +390,9 @@ function setLocalStreamHeaders(res, req) {
     res.setHeader('Vary', 'Origin')
   }
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges')
+  // 经网关/Nginx 时禁止整段缓冲，边下边推，加快首帧
+  res.setHeader('X-Accel-Buffering', 'no')
+  res.setHeader('Cache-Control', 'private, no-transform, max-age=3600')
 }
 
 function readQueryFilePath(req) {
@@ -455,7 +458,6 @@ function applyRangeOrFull(res, req, filePath, mime) {
   if (wantsDlnaHeaders(req)) applyDlnaStreamHeaders(res, mime)
   res.setHeader('Accept-Ranges', 'bytes')
   res.setHeader('Content-Type', mime)
-  res.setHeader('Cache-Control', 'private, max-age=3600')
   if (req.method === 'HEAD') {
     res.setHeader('Content-Length', total)
     return res.status(200).end()
@@ -480,10 +482,10 @@ function applyRangeOrFull(res, req, filePath, mime) {
 }
 
 function pipeLocalFile(res, filePath, { start = 0, end } = {}) {
-  // 256KB 首包，外网首帧比默认 64KB 更快攒到可解码量
+  // 512KB 高水位：经公网网关时首段更快凑够 FLAC 帧，利于秒开
   const options = end != null
-    ? { start, end, highWaterMark: 256 * 1024 }
-    : { highWaterMark: 256 * 1024 }
+    ? { start, end, highWaterMark: 512 * 1024 }
+    : { highWaterMark: 512 * 1024 }
   const stream = fs.createReadStream(filePath, options)
   stream.on('error', (err) => {
     logPlayError('local-stream', { query: {}, body: {} }, err, { filePath })

@@ -79,7 +79,7 @@
             aria-hidden="true"
           />
           <PlaylistCover
-            :size="isNarrow ? 'compact' : 'row'"
+            size="compact"
             :cover-style="card.coverStyle"
             :cover-url="card.coverUrl"
             :cover-urls="card.coverUrls"
@@ -87,7 +87,7 @@
             :icon="card.icon"
             :name="card.name"
             :count="card.count"
-            :show-meta="!isNarrow"
+            :show-meta="true"
           />
         </button>
       </div>
@@ -2302,23 +2302,49 @@ function artistInitial(name) {
 .playlist-scroll { margin-bottom: 24px; }
 .playlist-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 22px 18px;
 }
 .playlist-card-btn {
   position: relative;
+  width: 100%;
   padding: 0;
   border: none;
   background: transparent;
   cursor: pointer;
-  border-radius: 16px;
-  overflow: hidden;
+  border-radius: 0;
+  overflow: visible;
   text-align: left;
   min-width: 0;
 }
+.playlist-card-btn :deep(.size-compact) {
+  width: 100%;
+}
+.playlist-card-btn :deep(.playlist-compact-cover) {
+  border-radius: 12px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+.playlist-card-btn :deep(.playlist-compact-meta) {
+  margin-top: 12px;
+}
+.playlist-card-btn :deep(.playlist-compact-name) {
+  font-size: 16px;
+  font-weight: 500;
+}
+.playlist-card-btn :deep(.playlist-compact-count) {
+  font-size: 13px;
+}
+.playlist-card-btn.active {
+  outline: none;
+}
+.playlist-card-btn.active :deep(.playlist-compact-cover) {
+  box-shadow: 0 0 0 2px var(--accent), 0 2px 10px rgba(0, 0, 0, 0.12);
+}
 .playlist-card-btn.is-manageable.is-checked {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  outline: none;
+}
+.playlist-card-btn.is-manageable.is-checked :deep(.playlist-compact-cover) {
+  box-shadow: 0 0 0 2px var(--accent), 0 2px 10px rgba(0, 0, 0, 0.12);
 }
 .playlist-card-btn.is-locked {
   opacity: 0.45;
@@ -2352,8 +2378,6 @@ function artistInitial(name) {
   border-width: 0 2px 2px 0;
   transform: rotate(45deg);
 }
-/* 桌面大卡：选中描边在整卡上；小卡横滑时只描封面方块 */
-.playlist-card-btn.active { outline: 2px solid var(--accent); outline-offset: 2px; }
 .detail { padding: 18px; }
 .detail-hero {
   display: flex;
@@ -2927,10 +2951,11 @@ function artistInitial(name) {
   }
   .playlist-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
-    gap: 14px 10px;
+    grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+    gap: 12px 10px;
     width: 100%;
     min-width: 0;
+    justify-content: stretch;
   }
   .playlist-card-btn {
     width: 100%;
@@ -2939,12 +2964,6 @@ function artistInitial(name) {
   }
   .playlist-card-btn :deep(.size-compact) {
     width: 100%;
-  }
-  .playlist-card-btn.active {
-    outline: none;
-  }
-  .playlist-card-btn.active :deep(.playlist-compact-cover) {
-    box-shadow: 0 0 0 2px var(--accent);
   }
 }
 

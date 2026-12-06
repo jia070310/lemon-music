@@ -235,6 +235,34 @@ export function isOnlineArtistId(id) {
   return String(id || '').startsWith('oar-')
 }
 
+/** 网络 MV：om- + base64url(platform:mvId)，供标准 getVideos / stream 与柠檬扩展 onlineMv */
+export function onlineMvIdOf(platform, mvId) {
+  const p = String(platform || '').trim().toLowerCase()
+  const id = String(mvId || '').trim()
+  if (!p || p === 'all' || !id) return ''
+  return `om-${Buffer.from(`${p}:${id}`, 'utf8').toString('base64url')}`
+}
+
+export function parseOnlineMvId(id) {
+  const raw = String(id || '')
+  if (!raw.startsWith('om-')) return null
+  try {
+    const body = Buffer.from(raw.slice(3), 'base64url').toString('utf8')
+    const idx = body.indexOf(':')
+    if (idx <= 0) return null
+    const platform = body.slice(0, idx).trim().toLowerCase()
+    const mvId = body.slice(idx + 1).trim()
+    if (!platform || platform === 'all' || !mvId) return null
+    return { platform, mvId, key: `${platform}:${mvId}` }
+  } catch {
+    return null
+  }
+}
+
+export function isOnlineMvId(id) {
+  return String(id || '').startsWith('om-')
+}
+
 /** 从任意艺人 id / 名称解析可读艺人名（ar- / oar- / 裸 encodeURIComponent） */
 export function parseAnyArtistName(idOrName) {
   const raw = String(idOrName || '').trim()

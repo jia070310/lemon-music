@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "卸载时可以保留或删除应用配置、已装插件、下载任务记录等数据。"
+        "helpText": "卸载时可以保留或删除应用配置、音源脚本、下载任务记录等数据。"
       },
       {
         "type": "radio",
@@ -12,20 +12,11 @@
         "label": "应用数据",
         "initValue": "keep",
         "options": [
-          {
-            "label": "保留应用数据",
-            "value": "keep"
-          },
-          {
-            "label": "删除应用数据",
-            "value": "delete"
-          }
+          { "label": "保留应用数据", "value": "keep" },
+          { "label": "删除应用数据", "value": "delete" }
         ],
         "rules": [
-          {
-            "required": true,
-            "message": "请选择是否保留应用数据"
-          }
+          { "required": true, "message": "请选择是否保留应用数据" }
         ],
         "helpText": "不会主动删除应用数据目录和应用共享目录以外的文件（例如你指定的音乐库、下载目录中的音频）。"
       }

@@ -59,7 +59,12 @@ import { installServerRuntimeLog, logRuntime } from './utils/runtimeLog.js'
 import { startMemoryGuard } from './utils/memoryGuard.js'
 import { startLibraryAutoWatch, stopLibraryAutoWatch } from './utils/libraryAutoWatch.js'
 import { ensureDefaultAdmin } from './utils/auth.js'
-import { createAppListenServer } from './utils/dualListen.js'
+import http from 'http'
+import {
+  createAppListenServer,
+  createGatewayPrefixStripper,
+  normalizeGatewayPrefix,
+} from './utils/dualListen.js'
 import {
   listFeiniuCertificates,
   resolveTlsListen,
@@ -74,6 +79,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PORT = process.env.PORT || 7983
 const DATA_PATH = process.env.DOWNLOAD_PATH || path.join(__dirname, '..', 'data')
 const CONFIG_PATH = process.env.CONFIG_PATH || path.join(__dirname, '..', 'config')
+const SOCKET_PATH = String(
+  process.env.SOCKET_PATH || process.env.FNNAS_GATEWAY_SOCKET || '',
+).trim()
+const GATEWAY_PREFIX = normalizeGatewayPrefix(
+  process.env.GATEWAY_PREFIX || process.env.FNNAS_GATEWAY_PREFIX || '',
+)
+
+/** 默认双栈 `::`；飞牛网页入口走统一网关，端口供第三方直连 */
+function resolveListenHost() {
+  const raw = String(process.env.LISTEN_HOST || '').trim()
+  if (raw) return raw
+  return '::'
+}
+const LISTEN_HOST = resolveListenHost()
 
 const app = express()
 const tls = resolveTlsListen()
@@ -96,13 +115,19 @@ const useHttps = Boolean(tls.enabled && tls.credentials && !tls.error)
 const listenBundle = createAppListenServer(
   app,
   useHttps ? tls.credentials : null,
-  { path: '/ws' },
+  { path: '/ws', gatewayPrefix: GATEWAY_PREFIX },
 )
 const server = listenBundle.listenServer
 const wss = listenBundle.wss
+let gatewaySocketServer = null
 app.locals.httpsEnabled = useHttps
 app.locals.httpsDual = Boolean(listenBundle.dual)
 app.locals.httpsMeta = tls.meta || null
+app.locals.gatewayPrefix = GATEWAY_PREFIX
+app.locals.socketPath = SOCKET_PATH
+
+const stripGateway = createGatewayPrefixStripper(GATEWAY_PREFIX)
+if (stripGateway) app.use(stripGateway)
 
 app.use(cors({ origin: true, credentials: true }))
 app.use(express.json({ limit: '25mb' }))
@@ -233,46 +258,28 @@ function shutdown(signal) {
   import('./utils/discoverFeedWarm.js')
     .then(({ stopDiscoverFeedWarm }) => stopDiscoverFeedWarm())
     .catch(() => {})
-  wss.close(() => {
-    listenBundle.close(() => process.exit(0))
-  })
+  const finish = () => {
+    listenBundle.close(() => {
+      if (SOCKET_PATH) {
+        try { fs.rmSync(SOCKET_PATH, { force: true }) } catch {}
+      }
+      process.exit(0)
+    })
+  }
+  const afterWs = () => {
+    if (gatewaySocketServer) {
+      try {
+        gatewaySocketServer.close(() => finish())
+        return
+      } catch {}
+    }
+    finish()
+  }
+  wss.close(() => afterWs())
   setTimeout(() => process.exit(1), 3000).unref()
 }
 
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.once(signal, () => shutdown(signal))
-}
-
-server.on('error', (err) => {
-  if (err?.code === 'EADDRINUSE') {
-    console.error(`端口 ${PORT} 已被占用，请关闭其他柠檬音乐/Node 进程后重试`)
-    process.exit(1)
-  }
-  console.error('服务器启动失败:', err)
-  process.exit(1)
-})
-
-// 桌面入口 protocol 留空，由飞牛按当前桌面 http/https 自适应（勿写死）
-try {
-  writeDesktopProtocolHint('auto')
-  syncNativeDesktopProtocol('auto')
-} catch {}
-
-server.listen(PORT, '::', () => {
-  if (listenBundle.dual) {
-    console.log(`Lemon Music running at http://[::]:${PORT} and https://[::]:${PORT} (IPv4+IPv6, dual)`)
-    const name = tls.meta?.certName || ''
-    const certPath = tls.meta?.certPath || ''
-    console.log(`HTTPS enabled (HTTP also accepted)${name ? ` (${name})` : ''}${certPath ? `: ${certPath}` : ''}`)
-  } else {
-    console.log(`Lemon Music running at http://[::]:${PORT} (IPv4+IPv6)`)
-  }
-  console.log(`Download path: ${DATA_PATH}`)
-  console.log(`Config path: ${CONFIG_PATH}`)
-  try {
-    syncNativeDesktopProtocol('auto')
-  } catch {}
-
+function startBootJobs() {
   // 启动重活错峰：避免同一分钟内音源元数据 + 库指纹 walk + discover-warm 叠满单核
   // 0) 插件商店：预置播客/电台/音源功能包按 state 启用（默认全开）
   setImmediate(() => {
@@ -357,4 +364,82 @@ server.listen(PORT, '::', () => {
       .then(({ startDauReporter }) => startDauReporter({ configPath: CONFIG_PATH }))
       .catch(() => {})
   }, 20 * 1000).unref?.()
+}
+
+function onPrimaryListenReady() {
+  console.log(`Download path: ${DATA_PATH}`)
+  console.log(`Config path: ${CONFIG_PATH}`)
+  try {
+    syncNativeDesktopProtocol('auto')
+  } catch {}
+  startBootJobs()
+}
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => shutdown(signal))
+}
+
+server.on('error', (err) => {
+  if (err?.code === 'EADDRINUSE') {
+    console.error(`端口 ${PORT} 已被占用，请关闭其他柠檬音乐/Node 进程后重试`)
+    process.exit(1)
+  }
+  console.error('服务器启动失败:', err)
+  process.exit(1)
 })
+
+// 桌面入口 protocol 留空，由飞牛按当前桌面 http/https 自适应（勿写死）
+try {
+  writeDesktopProtocolHint('auto')
+  syncNativeDesktopProtocol('auto')
+} catch {}
+
+let bootStarted = false
+const markReadyOnce = () => {
+  if (bootStarted) return
+  bootStarted = true
+  onPrimaryListenReady()
+}
+
+function listenTcp() {
+  server.listen(PORT, LISTEN_HOST, () => {
+    const hostLabel = LISTEN_HOST === '::' ? '[::]' : LISTEN_HOST
+    if (listenBundle.dual) {
+      console.log(`Lemon Music TCP at http://${hostLabel}:${PORT} and https://${hostLabel}:${PORT} (dual)`)
+      const name = tls.meta?.certName || ''
+      const certPath = tls.meta?.certPath || ''
+      console.log(`HTTPS enabled (HTTP also accepted)${name ? ` (${name})` : ''}${certPath ? `: ${certPath}` : ''}`)
+    } else {
+      console.log(`Lemon Music TCP at http://${hostLabel}:${PORT}`)
+    }
+    markReadyOnce()
+  })
+}
+
+function listenGatewaySocket() {
+  if (!SOCKET_PATH) return
+  try {
+    fs.mkdirSync(path.dirname(SOCKET_PATH), { recursive: true })
+  } catch {}
+  try {
+    fs.rmSync(SOCKET_PATH, { force: true })
+  } catch {}
+
+  // 统一网关终止 TLS，Socket 侧仅 HTTP；与 TCP 服务共用同一 Express app
+  gatewaySocketServer = http.createServer(app)
+  listenBundle.attachUpgrade(gatewaySocketServer)
+  gatewaySocketServer.on('error', (err) => {
+    console.error('统一网关 Socket 监听失败:', err?.message || err)
+  })
+  gatewaySocketServer.listen(SOCKET_PATH, () => {
+    try {
+      // 飞牛网关进程需能连上；过严权限会导致桌面入口 502
+      fs.chmodSync(SOCKET_PATH, 0o666)
+    } catch {}
+    console.log(`Lemon Music gateway socket: ${SOCKET_PATH}${GATEWAY_PREFIX ? ` (prefix ${GATEWAY_PREFIX})` : ''}`)
+    markReadyOnce()
+  })
+}
+
+listenGatewaySocket()
+listenTcp()

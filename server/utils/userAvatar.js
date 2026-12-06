@@ -117,18 +117,22 @@ export function resolvePresetAvatarPath(presetId, { preferRaster = false } = {})
   return null
 }
 
+/** 预设图换资源后 bump，避免浏览器仍显示旧 SVG/PNG */
+const PRESET_ASSET_VER = 'headphones-clear-1'
+
 function presetPublicUrl(presetId) {
   const id = String(presetId || '').trim().toLowerCase()
-  // 列表/预览固定走 SVG，避免简化 PNG 只剩底色
+  // 同一根目录内优先 SVG；不要跨目录「public 无 svg → dist 有 svg」，
+  // 否则 Vite 只挂 public 时会 404 裂图。
   for (const root of getPresetRoots()) {
     const svg = path.join(root, `${id}.svg`)
+    const png = path.join(root, `${id}.png`)
     try {
-      if (fs.existsSync(svg)) return `/avatars/presets/${id}.svg`
+      if (fs.existsSync(svg)) return `/avatars/presets/${id}.svg?v=${PRESET_ASSET_VER}`
+      if (fs.existsSync(png)) return `/avatars/presets/${id}.png?v=${PRESET_ASSET_VER}`
     } catch {}
   }
-  const abs = resolvePresetAvatarPath(id, { preferRaster: true })
-  if (!abs) return ''
-  return `/avatars/presets/${id}${path.extname(abs).toLowerCase() || '.png'}`
+  return ''
 }
 
 export function listAvatarPresets() {

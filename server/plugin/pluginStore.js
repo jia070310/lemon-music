@@ -20,10 +20,13 @@ import {
   snapshotRegistry,
   unregisterPlugin,
 } from './capabilityRegistry.js'
+import { getPluginUiSnapshot } from './uiRegistry.js'
 
-/** 首次启动默认启用：仅官方预置播客 / 电台（在线音源包不内置） */
+/** 首次启动默认启用：官方预置播客 / 电台（MV / 在线音源等为第三方，不内置） */
 const DEFAULT_ENABLED = ['lemon.podcast', 'lemon.radio']
 const BUNDLED_ONLINE_SOURCES_ID = 'community.online-sources'
+const LEGACY_MV_PRESET_ID = 'lemon.mv'
+const STATE_VERSION = 3
 
 let bootPromise = null
 
@@ -49,7 +52,7 @@ function ensureState() {
   let state = readState()
   if (!state || typeof state !== 'object') {
     state = {
-      version: 1,
+      version: STATE_VERSION,
       enabled: [...DEFAULT_ENABLED],
       imported: [],
     }
@@ -70,6 +73,19 @@ function ensureState() {
   ))
   if (filteredEnabled.length !== nextEnabled.length) {
     nextEnabled = filteredEnabled
+    dirty = true
+  }
+  // v3：MV 改为第三方 community.mv，不再预置；清掉旧 lemon.mv 启用项
+  const prevVersion = Number(state.version) || 1
+  if (prevVersion < 3) {
+    const filteredMv = nextEnabled.filter((id) => id !== LEGACY_MV_PRESET_ID)
+    if (filteredMv.length !== nextEnabled.length) {
+      nextEnabled = filteredMv
+      dirty = true
+    }
+  }
+  if (prevVersion !== STATE_VERSION) {
+    state.version = STATE_VERSION
     dirty = true
   }
   if (nextEnabled.join('\0') !== state.enabled.join('\0') || nextImported.join('\0') !== state.imported.join('\0')) {
@@ -110,21 +126,27 @@ function resolvePluginDir(pluginId, state = ensureState()) {
 }
 
 function catalogEntry(manifest, { kind, enabled, dir }) {
-  const isSources = (manifest.contributes?.capabilities || []).some((c) => String(c).startsWith('online'))
+  const caps = manifest.contributes?.capabilities || []
+  const isSources = caps.some((c) => String(c).startsWith('online'))
+  const isCommunity = String(manifest.id || '').startsWith('community.')
+  const thirdParty = isSources || isCommunity || kind === 'installed'
   return {
     id: manifest.id,
     name: manifest.name,
     version: manifest.version,
     description: manifest.description,
     permissions: manifest.permissions,
-    capabilities: manifest.contributes.capabilities,
+    capabilities: caps,
     kind, // preset | installed
     enabled: Boolean(enabled),
     bundled: kind === 'preset',
-    // 音源包：功能保留，但不以柠檬官方名义宣发
-    lemonBranded: kind === 'preset' && !isSources && String(manifest.id).startsWith('lemon.'),
+    // 音源包 / community.*：功能保留，但不以柠檬官方名义宣发
+    lemonBranded: kind === 'preset' && !thirdParty && String(manifest.id).startsWith('lemon.'),
     sourcesPack: isSources,
-    storeBadge: isSources ? '第三方功能包' : (kind === 'preset' ? '官方预置' : '已导入'),
+    thirdParty,
+    storeBadge: thirdParty
+      ? (kind === 'installed' && !isCommunity && !isSources ? '已导入' : '第三方功能包')
+      : (kind === 'preset' ? '官方预置' : '已导入'),
     dir,
   }
 }
@@ -163,6 +185,16 @@ export function listPluginCatalog() {
   }
 }
 
+async function invalidateMvBridgeIfNeeded(pluginId) {
+  if (String(pluginId || '') !== 'community.mv') return
+  try {
+    const mod = await import('../utils/subsonicMv.js')
+    mod.invalidateCommunityMvApi?.()
+  } catch {
+    /* 桥接未加载时忽略 */
+  }
+}
+
 export async function enablePlugin(pluginId) {
   const state = ensureState()
   const id = String(pluginId || '').trim()
@@ -170,6 +202,7 @@ export async function enablePlugin(pluginId) {
   if (!hit) {
     throw Object.assign(new Error('未找到该插件（预置或已安装）'), { code: 'PLUGIN_NOT_FOUND' })
   }
+  await invalidateMvBridgeIfNeeded(id)
   await activatePluginDir(hit.dir, { source: hit.kind })
   if (!state.enabled.includes(id)) {
     state.enabled.push(id)
@@ -187,6 +220,7 @@ export async function disablePlugin(pluginId) {
   } else {
     unregisterPlugin(id)
   }
+  await invalidateMvBridgeIfNeeded(id)
   state.enabled = state.enabled.filter((x) => x !== id)
   writeState(state)
   return listPluginCatalog()
@@ -368,7 +402,27 @@ export async function importPluginZip(zipPath) {
     if (!state.imported.includes(manifest.id)) state.imported.push(manifest.id)
     writeState(state)
     // 导入即启用
-    await enablePlugin(manifest.id)
+    try {
+      await enablePlugin(manifest.id)
+    } catch (e) {
+      const raw = String(e?.message || e || '')
+      if (/registerHttpRouter is not a function/i.test(raw) || /registerUi is not a function/i.test(raw)) {
+        throw Object.assign(
+          new Error('当前应用缺少插件路由/页面挂载能力，无法启用此 MV 包。请安装含第三方插件宿主的版本后再导入（不要用未带宿主的旧 1.2.23）。'),
+          { code: 'HOST_API_MISSING', cause: e },
+        )
+      }
+      if (/Cannot find package|Cannot find module|PLUGIN_DEP_MISSING/i.test(raw) || e?.code === 'PLUGIN_DEP_MISSING') {
+        throw Object.assign(
+          new Error(e?.message || '插件依赖加载失败，请确认应用已更新到支持第三方插件的版本'),
+          { code: e?.code || 'PLUGIN_DEP_MISSING', cause: e },
+        )
+      }
+      throw Object.assign(
+        new Error(raw && /[\u4e00-\u9fff]/.test(raw) ? raw : `插件已解压但启用失败：${raw.slice(0, 160) || '未知错误'}`),
+        { code: e?.code || 'ENABLE_AFTER_IMPORT_FAILED', cause: e },
+      )
+    }
     return listPluginCatalog()
   } finally {
     rmDirSafe(staging)
@@ -415,9 +469,11 @@ export function getPluginBootstrap() {
   return {
     ...listPluginCatalog(),
     registry: snapshotRegistry(),
+    ui: getPluginUiSnapshot(),
     flags: {
       hasPodcast: hasCapability('podcast'),
       hasRadio: hasCapability('radio'),
+      hasMv: hasCapability('mv'),
       hasOnlineSearch: hasCapability('onlineSearch'),
       hasDiscover: hasCapability('discover'),
       hasPlayUrl: hasCapability('playUrlResolve'),

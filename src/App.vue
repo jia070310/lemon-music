@@ -128,6 +128,61 @@
             <span class="nav-item-text">文件管理</span>
             <span class="nav-tooltip">文件管理</span>
           </router-link>
+          <div class="third-party-wrap" ref="desktopThirdPartyRef">
+            <button
+              type="button"
+              class="nav-item third-party-trigger"
+              :class="{ active: showDesktopThirdParty || isThirdPartyNav }"
+              :aria-expanded="showDesktopThirdParty"
+              aria-haspopup="true"
+              @click="toggleDesktopThirdParty"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 4h3v7H8zM13 13h3v7h-3zM16 4h3v5h-3zM5 15h3v5H5z"/>
+                <path d="M11 7h5M8 17h5"/>
+              </svg>
+              <span class="nav-item-text">第三方插件</span>
+              <span v-if="thirdPartyNavItems.length" class="nav-badge">{{ thirdPartyNavItems.length }}</span>
+              <span class="nav-tooltip">第三方插件</span>
+            </button>
+            <Teleport to="body">
+              <div
+                v-if="showDesktopThirdParty"
+                class="third-party-flyout card"
+                role="menu"
+                :style="desktopThirdPartyStyle"
+              >
+                <p class="third-party-flyout-title">第三方插件</p>
+                <template v-if="thirdPartyNavItems.length">
+                  <router-link
+                    v-for="item in thirdPartyNavItems"
+                    :key="item.id"
+                    :to="item.path"
+                    class="third-party-flyout-item"
+                    :class="{ active: isThirdPartyItemActive(item) }"
+                    role="menuitem"
+                    @click="onThirdPartyNav(item.path)"
+                  >
+                    <span class="third-party-flyout-icon" aria-hidden="true">
+                      <svg v-if="item.kind === 'mv'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="m10 9.2 5.2 2.8L10 14.8V9.2z" fill="currentColor" stroke="none"/></svg>
+                      <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1"/></svg>
+                    </span>
+                    <span class="third-party-flyout-text">
+                      <span class="third-party-flyout-name">{{ item.name }}</span>
+                      <span v-if="item.desc" class="third-party-flyout-desc">{{ item.desc }}</span>
+                    </span>
+                  </router-link>
+                </template>
+                <p v-else class="third-party-flyout-empty">暂无已启用的第三方插件</p>
+                <router-link
+                  to="/plugins"
+                  class="third-party-flyout-store"
+                  role="menuitem"
+                  @click="onThirdPartyNav('/plugins')"
+                >去插件商店安装</router-link>
+              </div>
+            </Teleport>
+          </div>
           <router-link
             to="/plugins"
             class="nav-item"
@@ -275,9 +330,8 @@
     <main
       class="content"
       :class="{
-        'content-fixed': isTagPage || isMoodPage || isSettingsPage || isRadioPage,
+        'content-fixed': isTagPage || isMoodPage || isSettingsPage || isRadioPage || pluginContentFixed,
         'content-navigating': isRouteLoading,
-        'has-route-skeleton': showRouteSkeleton,
       }"
     >
       <div v-if="isRouteLoading" class="route-loading-bar" aria-hidden="true" />
@@ -287,12 +341,12 @@
             <component :is="Component" />
           </keep-alive>
         </router-view>
-        <!-- 遮罩骨架，勿再 v-show 隐藏真实页面：触控预加载若未完成跳转会永久卡住 -->
+        <!-- 仅覆盖层骨架；不要再把真实页面 opacity 藏掉，否则骨架异常时右侧会永久空白 -->
         <PageSkeleton v-if="showRouteSkeleton" class="route-skeleton" :page="pendingRoutePage" />
       </div>
     </main>
 
-    <PlayerBar v-if="!isRadioPage" />
+    <PlayerBar v-if="!isRadioPage && !pluginHidePlayerBar" />
     <FullscreenPlayer />
     <TagEditModal />
     <PickCastDeviceModal v-if="castDevicePickRequest" />
@@ -573,6 +627,61 @@
         </svg>
         <span>电台</span>
       </router-link>
+      <div class="tab-more-wrap third-party-mobile-wrap" ref="mobileThirdPartyRef">
+        <button
+          type="button"
+          class="tab-item tab-more-btn"
+          :class="{ active: showMobileThirdParty || isThirdPartyNav }"
+          aria-label="第三方插件"
+          :aria-expanded="showMobileThirdParty"
+          @click="toggleMobileThirdParty"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="8" height="8" rx="1.5"/>
+            <rect x="13" y="3" width="8" height="8" rx="1.5"/>
+            <rect x="3" y="13" width="8" height="8" rx="1.5"/>
+            <rect x="13" y="13" width="8" height="8" rx="1.5"/>
+          </svg>
+          <span>插件</span>
+        </button>
+        <div v-if="showMobileThirdParty" class="third-party-mobile-sheet card" role="menu">
+          <p class="third-party-sheet-title">第三方插件</p>
+          <template v-if="thirdPartyNavItems.length">
+            <router-link
+              v-for="item in thirdPartyNavItems"
+              :key="item.id"
+              :to="item.path"
+              class="mobile-more-item"
+              :class="{ active: isThirdPartyItemActive(item) }"
+              role="menuitem"
+              @click="onThirdPartyNav(item.path); closeMobileThirdParty()"
+            >
+              <svg v-if="item.kind === 'mv'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2.5" y="5" width="19" height="14" rx="2.2"/>
+                <path d="m10 9.2 5.2 2.8L10 14.8V9.2z" fill="currentColor" stroke="none"/>
+              </svg>
+              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3.5"/>
+                <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1"/>
+              </svg>
+              <span>{{ item.name }}</span>
+            </router-link>
+          </template>
+          <p v-else class="third-party-sheet-empty">暂无已启用的第三方插件</p>
+          <router-link
+            to="/plugins"
+            class="mobile-more-item third-party-sheet-store"
+            role="menuitem"
+            @click="onThirdPartyNav('/plugins'); closeMobileThirdParty()"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>
+              <circle cx="12" cy="12" r="3.5"/>
+            </svg>
+            <span>插件商店</span>
+          </router-link>
+        </div>
+      </div>
       <div class="tab-more-wrap" ref="mobileMoreRef">
         <button
           type="button"
@@ -739,7 +848,8 @@ import {
   currentUser, canUseDownload, logout as authLogout, isAuthReady, isSessionValid, getToken,
   isAuthenticated, needsSetup,
 } from './utils/auth.js'
-import { pluginFlags, refreshPluginBootstrap } from './stores/plugins.js'
+import { pluginFlags, refreshPluginBootstrap, thirdPartyNavItems } from './stores/plugins.js'
+import { ensurePluginUiSync, pluginContentFixed, pluginHidePlayerBar } from './stores/pluginUi.js'
 import { useRouter } from 'vue-router'
 import { applyTheme, theme, THEME_KEY, COLOR_SCHEME_KEY, CUSTOM_COLOR_KEY, colorScheme } from './utils/theme.js'
 import {
@@ -791,7 +901,7 @@ import {
 } from './stores/downloadGuard.js'
 import {
   isRouteLoading, showRouteSkeletonOverlay, pendingRoutePage, MAIN_TAB_NAMES,
-  prefetchRoute, prefetchMainTabs, startRouteLoading,
+  prefetchRoute, prefetchMainTabs, cancelRouteLoadingIfStillOn,
 } from './stores/navigation.js'
 import {
   activeDownloadCount,
@@ -800,12 +910,16 @@ import {
   disposeDownloadBadge,
 } from './stores/downloadBadge.js'
 import { APP_ICON_URL } from './utils/appIcon.js'
+import { withBase } from './utils/appBase.js'
 
 const route = useRoute()
 const router = useRouter()
 const SIDEBAR_COLLAPSED_KEY = 'lemon-sidebar-collapsed'
 const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1')
-const userAvatarUrl = computed(() => String(currentUser.value?.avatarUrl || '').trim())
+const userAvatarUrl = computed(() => {
+  const raw = String(currentUser.value?.avatarUrl || '').trim()
+  return raw ? withBase(raw) : ''
+})
 const userInitial = computed(() => {
   const name = currentUser.value?.displayName || currentUser.value?.username || ''
   return (name.trim().slice(0, 1) || '?').toUpperCase()
@@ -844,6 +958,10 @@ const isDiscoverNav = computed(() => route.path === '/discover' || route.path.st
 const isLibraryNav = computed(() => route.path === '/library' || (route.path.startsWith('/library/') && route.path !== '/library/mood'))
 const isPodcastNav = computed(() => route.path === '/podcasts' || route.path.startsWith('/podcasts/'))
 const isRadioNav = computed(() => route.path === '/radio' || route.path.startsWith('/radio/'))
+const isThirdPartyNav = computed(() => thirdPartyNavItems.value.some((item) => {
+  const path = String(item?.path || '').split('?')[0]
+  return path && (route.path === path || route.path.startsWith(`${path}/`))
+}))
 const isMobileMoreNav = computed(() => (
   isFileManagerNav.value
   || isMoodPage.value
@@ -859,6 +977,11 @@ const downloadNavTitle = computed(() => (
 const showRouteSkeleton = computed(() => showRouteSkeletonOverlay.value)
 const showMobileMore = ref(false)
 const mobileMoreRef = ref(null)
+const showDesktopThirdParty = ref(false)
+const desktopThirdPartyRef = ref(null)
+const desktopThirdPartyStyle = ref({})
+const showMobileThirdParty = ref(false)
+const mobileThirdPartyRef = ref(null)
 const pendingNavPath = ref('')
 
 function closeMobileMore() {
@@ -866,13 +989,78 @@ function closeMobileMore() {
 }
 
 function toggleMobileMore() {
+  showMobileThirdParty.value = false
   showMobileMore.value = !showMobileMore.value
 }
 
+function closeDesktopThirdParty() {
+  showDesktopThirdParty.value = false
+}
+
+function placeDesktopThirdPartyFlyout() {
+  const btn = desktopThirdPartyRef.value?.querySelector?.('.third-party-trigger')
+  const rect = btn?.getBoundingClientRect?.()
+  if (!rect) {
+    desktopThirdPartyStyle.value = {}
+    return
+  }
+  const width = Math.min(240, Math.max(200, window.innerWidth - rect.right - 16))
+  let top = rect.top
+  const estimatedHeight = 56 + Math.max(1, thirdPartyNavItems.value.length) * 52 + 48
+  if (top + estimatedHeight > window.innerHeight - 12) {
+    top = Math.max(12, window.innerHeight - estimatedHeight - 12)
+  }
+  desktopThirdPartyStyle.value = {
+    position: 'fixed',
+    top: `${Math.round(top)}px`,
+    left: `${Math.round(rect.right + 10)}px`,
+    width: `${Math.round(width)}px`,
+    zIndex: 320,
+  }
+}
+
+function toggleDesktopThirdParty() {
+  showDesktopThirdParty.value = !showDesktopThirdParty.value
+  if (showDesktopThirdParty.value) {
+    nextTick(() => placeDesktopThirdPartyFlyout())
+  }
+}
+
+function closeMobileThirdParty() {
+  showMobileThirdParty.value = false
+}
+
+function toggleMobileThirdParty() {
+  showMobileMore.value = false
+  showMobileThirdParty.value = !showMobileThirdParty.value
+}
+
+function isThirdPartyItemActive(item) {
+  const path = String(item?.path || '').split('?')[0]
+  if (!path) return false
+  return route.path === path || route.path.startsWith(`${path}/`)
+}
+
+function onThirdPartyNav(path) {
+  closeDesktopThirdParty()
+  onNavIntent(String(path || '').split('?')[0])
+}
+
 function onMobileMorePointerDown(e) {
-  if (!showMobileMore.value) return
-  const root = mobileMoreRef.value
-  if (root && !root.contains(e.target)) closeMobileMore()
+  const t = e.target
+  if (showMobileMore.value) {
+    const root = mobileMoreRef.value
+    if (root && !root.contains(t)) closeMobileMore()
+  }
+  if (showMobileThirdParty.value) {
+    const root = mobileThirdPartyRef.value
+    if (root && !root.contains(t)) closeMobileThirdParty()
+  }
+  if (showDesktopThirdParty.value) {
+    const root = desktopThirdPartyRef.value
+    const flyout = t?.closest?.('.third-party-flyout')
+    if ((!root || !root.contains(t)) && !flyout) closeDesktopThirdParty()
+  }
 }
 
 function isLibraryBrowsePath(path) {
@@ -882,8 +1070,17 @@ function isLibraryBrowsePath(path) {
 
 watch(() => route.fullPath, (to) => {
   closeMobileMore()
+  closeMobileThirdParty()
+  closeDesktopThirdParty()
   const toPath = String(to || '').split('?')[0]
   if (pendingNavPath.value && pendingNavPath.value === toPath) pendingNavPath.value = ''
+  // 路由已落地仍残留骨架时强制收起（避免点插件商店后整站空白）
+  if (showRouteSkeletonOverlay.value || isRouteLoading.value) {
+    window.setTimeout(() => {
+      if (String(route.path || '').split('?')[0] !== toPath) return
+      cancelRouteLoadingIfStillOn(toPath)
+    }, 800)
+  }
   // 返回音乐库首页时恢复全库实时总数（歌手/专辑页内角标为栏目歌曲数）
   if (isLibraryBrowsePath(toPath)) {
     refreshLibraryTrackTotal(api).catch(() => {})
@@ -907,9 +1104,14 @@ function onNavIntent(path) {
   prefetchRoute(path)
   const dest = String(path || '').split('?')[0]
   const cur = String(route.path || '').split('?')[0]
-  if (dest === cur) return
+  if (dest === cur) {
+    // 已在目标页仍点侧栏：清掉可能残留的导航遮罩
+    pendingNavPath.value = ''
+    cancelRouteLoadingIfStillOn(dest)
+    return
+  }
   pendingNavPath.value = dest
-  startRouteLoading(path)
+  // 骨架只由 router beforeEach 打开，避免「点了但路由未变」时先把内容藏掉
 }
 
 function onTabPrefetch(path) {
@@ -1455,6 +1657,7 @@ watch(
 onMounted(() => {
   initPlayer()
   prefetchMainTabs()
+  ensurePluginUiSync()
   refreshPluginBootstrap()
   offLibraryHotReload = initLibraryHotReload(api, { onWS })
   initDownloadBadge()
@@ -1752,6 +1955,106 @@ onUnmounted(() => {
 }
 .nav-divider-gap { margin-top: 24px; }
 
+.third-party-wrap {
+  position: relative;
+  width: 100%;
+}
+.third-party-trigger {
+  width: 100%;
+  border: none;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.third-party-flyout {
+  position: fixed;
+  z-index: 320;
+  width: 240px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-shadow: 0 14px 36px -18px rgba(0, 0, 0, 0.55), var(--panel-inset);
+}
+.third-party-flyout-title {
+  margin: 0 0 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+.third-party-flyout-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px;
+  border-radius: 12px;
+  color: var(--text);
+  text-decoration: none;
+}
+.third-party-flyout-item:hover,
+.third-party-flyout-item.active {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+.third-party-flyout-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--bg-input) 80%, transparent);
+  color: inherit;
+  flex-shrink: 0;
+}
+.third-party-flyout-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.third-party-flyout-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.third-party-flyout-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.third-party-flyout-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.third-party-flyout-empty {
+  margin: 0;
+  padding: 10px 8px 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+.third-party-flyout-store {
+  margin-top: 4px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+  background: var(--accent-muted);
+}
+.third-party-flyout-store:hover {
+  filter: brightness(1.05);
+}
 .nav-item {
   display: flex;
   align-items: center;
@@ -1927,10 +2230,13 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
   flex-shrink: 0;
   overflow: hidden;
 }
+.user-avatar:has(.user-avatar-img) {
+  background: transparent;
+}
 .user-avatar-img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 .theme-toggle {
@@ -1999,15 +2305,6 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
 }
 .route-view-host {
   position: relative;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.route-view-host > :first-child {
-  flex: 1;
-  min-height: 0;
   min-width: 0;
 }
 .route-loading-bar {
@@ -2026,12 +2323,8 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
   inset: 0;
   z-index: 40;
   overflow: auto;
-  background: var(--bg, var(--bg-page, #1f1a14));
-  pointer-events: auto;
-}
-/* 仅冷启动有骨架时压住未就绪内容，避免半截样式闪一下；暖页回访不藏内容 */
-.content-navigating.has-route-skeleton .route-view-host > :first-child {
-  opacity: 0.01;
+  /* 半透明：即便骨架没收掉，下层真实页面仍可见，避免「整站空白」 */
+  background: color-mix(in srgb, var(--bg, var(--bg-page, #1f1a14)) 78%, transparent);
   pointer-events: none;
 }
 @keyframes route-bar-slide {
@@ -2049,6 +2342,13 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
 .content-fixed > .route-view-host {
   flex: 1;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.content-fixed > .route-view-host > :first-child {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
 }
 /* 情绪地图：桌面收紧边距；网络电台自带底栏样式，不预留全局播放栏高度 */
 @media (min-width: 769px) {
@@ -2065,6 +2365,18 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     min-height: 0;
     height: 100%;
   }
+  .content-fixed:has(.plugin-page-host.is-fixed),
+  .content-fixed:has(.mv-player-page) {
+    padding: 0;
+    overflow: hidden;
+  }
+  .content-fixed:has(.plugin-page-host.is-fixed) > .route-view-host,
+  .content-fixed:has(.plugin-page-host.is-fixed) > .route-view-host > .plugin-page-host,
+  .content-fixed:has(.mv-player-page) > .route-view-host,
+  .content-fixed:has(.mv-player-page) > .route-view-host > .mv-player-page {
+    min-height: 0;
+    height: 100%;
+  }
 }
 @media (max-width: 768px) {
   .content-fixed:has(.radio-page) {
@@ -2077,6 +2389,18 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
   .content-fixed:has(.radio-page) > .route-view-host > .radio-page {
     height: auto;
     min-height: 0;
+  }
+  .content-fixed:has(.plugin-page-host.is-fixed),
+  .content-fixed:has(.mv-player-page) {
+    padding: calc(52px + env(safe-area-inset-top, 0px)) 0 var(--mobile-nav-height, 56px);
+    overflow: hidden;
+  }
+  .content-fixed:has(.plugin-page-host.is-fixed) > .route-view-host,
+  .content-fixed:has(.plugin-page-host.is-fixed) > .route-view-host > .plugin-page-host,
+  .content-fixed:has(.mv-player-page) > .route-view-host,
+  .content-fixed:has(.mv-player-page) > .route-view-host > .mv-player-page {
+    min-height: 0;
+    height: 100%;
   }
 }
 
@@ -2271,6 +2595,29 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     flex: none;
     min-height: auto;
   }
+  /* MV / 插件固定页：必须盖过上面的 height:auto，否则舞台撑不满、视频下方大片空白 */
+  .content-fixed:has(.plugin-page-host.is-fixed),
+  .content-fixed:has(.mv-player-page) {
+    height: 100dvh;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: calc(52px + env(safe-area-inset-top, 0px)) 0 var(--mobile-nav-height, 56px);
+  }
+  .content-fixed:has(.plugin-page-host.is-fixed) > .route-view-host,
+  .content-fixed:has(.mv-player-page) > .route-view-host {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .content-fixed:has(.plugin-page-host.is-fixed) > .route-view-host > .plugin-page-host,
+  .content-fixed:has(.mv-player-page) > .route-view-host > .mv-player-page {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+  }
 
   .app-notice-stack {
     top: calc(52px + env(safe-area-inset-top, 0px) + 6px);
@@ -2384,12 +2731,24 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     display: flex;
   }
 
-  .tab-more-btn {
+  /* 覆盖 global.css 的 button{font-size:14px;padding:…}，与 router-link.tab-item 对齐 */
+  .tab-more-btn.tab-item {
     width: 100%;
     border: 0;
+    border-radius: 0;
     background: transparent;
-    font: inherit;
+    padding: 6px 2px;
+    font-family: inherit;
+    font-size: 10px;
+    font-weight: 400;
+    line-height: 1.2;
+    letter-spacing: normal;
+    color: var(--text-muted);
     cursor: pointer;
+    transition: transform 0.12s ease, opacity 0.12s ease, color 0.15s ease;
+  }
+  .tab-more-btn.tab-item.active {
+    color: var(--accent);
   }
   .tab-item-icon-only {
     gap: 0;
@@ -2397,6 +2756,46 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
   .tab-item-icon-only svg {
     width: 22px;
     height: 22px;
+  }
+
+  .third-party-mobile-wrap {
+    position: relative;
+  }
+  .third-party-mobile-sheet {
+    position: absolute;
+    right: 0;
+    left: auto;
+    bottom: calc(100% + 8px);
+    transform: none;
+    min-width: 168px;
+    width: max-content;
+    max-width: min(240px, calc(100vw - 24px));
+    padding: 6px;
+    z-index: 130;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  }
+  .third-party-sheet-title {
+    margin: 0;
+    padding: 6px 12px 4px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }
+  .third-party-sheet-empty {
+    margin: 0;
+    padding: 8px 12px;
+    font-size: 13px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+  .third-party-sheet-store {
+    margin-top: 2px;
+    border-top: 1px solid var(--border-light, rgba(255, 255, 255, 0.08));
+    border-radius: 0 0 8px 8px;
   }
 
   .mobile-more-sheet {
@@ -2468,6 +2867,12 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     font-size: 12px;
     font-weight: 650;
     overflow: hidden;
+  }
+  .mobile-more-avatar:has(.user-avatar-img) {
+    background: transparent;
+  }
+  .mobile-more-avatar .user-avatar-img {
+    object-fit: contain;
   }
 
   .mobile-more-account-meta {

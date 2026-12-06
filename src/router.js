@@ -47,7 +47,7 @@ const routes = [
 ]
 
 export const router = createRouter({
-  history: createWebHistory(),
+  history: createWebHistory(import.meta.env.BASE_URL),
   routes,
 })
 
@@ -59,7 +59,8 @@ function ensureAuthInit() {
 }
 
 router.beforeEach(async (to, from) => {
-  if (to.path !== from.path) startRouteLoading(to)
+  const pathChanged = to.path !== from.path
+  if (pathChanged) startRouteLoading(to)
   await ensureAuthInit()
 
   if (to.meta.public) {
@@ -88,7 +89,7 @@ router.beforeEach(async (to, from) => {
     return '/library'
   }
 
-  if (to.path !== from.path) startRouteLoading(to)
+  // 勿在 await 后再 start 一次：会重置安全定时器，慢鉴权时骨架更容易卡住
   return true
 })
 

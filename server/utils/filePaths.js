@@ -40,6 +40,43 @@ function getMountsFile() {
   return path.join(getConfigRoot(), 'mounts.json')
 }
 
+/** 把 mounts host 收敛成绝对路径字符串（兼容被 String(object) 污染 / 嵌套对象） */
+function normalizeMountHost(value, depth = 0) {
+  if (value == null || depth > 4) return ''
+  if (typeof value === 'string') {
+    const s = value.trim()
+    if (!s || s === '[object Object]' || s === '[object object]') return ''
+    if (s.startsWith('{') || s.startsWith('[')) {
+      try {
+        return normalizeMountHost(JSON.parse(s), depth + 1)
+      } catch {
+        return ''
+      }
+    }
+    return s
+  }
+  if (typeof value === 'object') {
+    return normalizeMountHost(
+      value.host ?? value.path ?? value.value ?? value.container ?? '',
+      depth + 1,
+    )
+  }
+  return ''
+}
+
+function normalizeMountEntry(entry) {
+  if (!entry) return null
+  if (typeof entry === 'string') {
+    const host = normalizeMountHost(entry)
+    return host ? { host, container: host } : null
+  }
+  if (typeof entry !== 'object') return null
+  const host = normalizeMountHost(entry.host ?? entry.path ?? entry)
+  if (!host) return null
+  const container = normalizeMountHost(entry.container) || host
+  return { host, container }
+}
+
 /** 原生 FPK：DOWNLOAD_PATH 指向本机目录，不再使用容器内 /music 挂载 */
 export function isNativeHostMode() {
   if (process.env.LEMON_NATIVE === '1') return true
@@ -121,18 +158,28 @@ function loadMountMap() {
   try {
     mounts = JSON.parse(fs.readFileSync(getMountsFile(), 'utf8'))
   } catch {}
+  if (mounts && typeof mounts === 'object') {
+    mounts = {
+      ...mounts,
+      music: normalizeMountEntry(mounts.music),
+      downloads: normalizeMountEntry(mounts.downloads),
+    }
+  }
 
-  const musicHost = process.env.MUSIC_HOST_PATH || ''
-  const downloadsHost = process.env.DOWNLOADS_HOST_PATH || ''
-  const downloadPath = process.env.DOWNLOAD_PATH || ''
+  const musicHost = normalizeMountHost(process.env.MUSIC_HOST_PATH || '')
+  const downloadsHost = normalizeMountHost(process.env.DOWNLOADS_HOST_PATH || '')
+  const downloadPath = normalizeMountHost(process.env.DOWNLOAD_PATH || '')
 
   if (isNativeHostMode()) {
     // 原生：展示用「本机路径」，不再伪造 /music 容器映射
     mounts = mounts || {}
     const music = musicHost || (downloadPath && downloadPath !== DEFAULT_DOWNLOAD_DIR ? downloadPath : '')
-    const downloads = downloadsHost || ''
+      || normalizeMountHost(mounts.music?.host)
+    const downloads = downloadsHost || normalizeMountHost(mounts.downloads?.host)
     if (music) mounts.music = { host: music, container: music }
+    else mounts.music = null
     if (downloads) mounts.downloads = { host: downloads, container: downloads }
+    else if (!mounts.downloads) mounts.downloads = null
     return mounts.music || mounts.downloads ? mounts : null
   }
 
@@ -145,8 +192,8 @@ function loadMountMap() {
   const inferred = inferMountsFromProc()
   if (inferred) {
     mounts = mounts || {}
-    if (!mounts.music && inferred.music) mounts.music = inferred.music
-    if (!mounts.downloads && inferred.downloads) mounts.downloads = inferred.downloads
+    if (!mounts.music && inferred.music) mounts.music = normalizeMountEntry(inferred.music)
+    if (!mounts.downloads && inferred.downloads) mounts.downloads = normalizeMountEntry(inferred.downloads)
   }
 
   if (!isNativeHostMode()) {
@@ -163,6 +210,11 @@ function loadMountMap() {
         container: DEFAULT_DOWNLOAD_DIR,
       }
     }
+  }
+
+  if (mounts) {
+    mounts.music = normalizeMountEntry(mounts.music)
+    mounts.downloads = normalizeMountEntry(mounts.downloads)
   }
 
   return mounts && (mounts.music || mounts.downloads) ? mounts : null
@@ -223,8 +275,8 @@ export function getMountInfo() {
   const mounts = loadMountMap()
   if (!mounts) return null
   return {
-    music: mounts.music || null,
-    downloads: mounts.downloads || null,
+    music: normalizeMountEntry(mounts.music),
+    downloads: normalizeMountEntry(mounts.downloads),
     native: isNativeHostMode(),
   }
 }
@@ -1005,14 +1057,20 @@ export function isPathUnderMusicDirs(filePath, dirs) {
   return roots.some((root) => pathIsUnderRoot(resolved, root))
 }
 
+function pathFromAccessibleItem(item) {
+  return normalizeMountHost(item)
+}
+
 function getAuthorizedPathsFromEnv() {
   const raw = process.env.TRIM_DATA_ACCESSIBLE_PATHS || ''
   if (!raw) return []
   try {
     const parsed = JSON.parse(raw)
-    if (Array.isArray(parsed)) return parsed.filter(Boolean)
+    if (Array.isArray(parsed)) {
+      return parsed.map(pathFromAccessibleItem).filter(Boolean)
+    }
   } catch {}
-  return raw.split(':').map(s => s.trim()).filter(Boolean)
+  return raw.split(':').map((s) => s.trim()).filter(Boolean)
 }
 
 function isAuthorizedPath(dirPath) {

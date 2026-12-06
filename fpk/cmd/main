@@ -8,6 +8,9 @@
 PID_FILE="${TRIM_PKGVAR}/lemon-music.pid"
 APP_LOG="${TRIM_PKGVAR}/log/app.log"
 ENV_FILE="${TRIM_PKGETC}/app.env"
+GATEWAY_SOCKET="${TRIM_APPDEST}/app.sock"
+# 飞牛 App/桌面经统一网关；TCP 端口另供 Subsonic / 局域网
+GATEWAY_PREFIX="/app/lemon-music"
 
 write_app_env() {
   local music downloads config
@@ -29,9 +32,13 @@ write_app_env() {
   mkdir -p "${music}" "${downloads}" "${config}" "${TRIM_PKGETC}" 2>/dev/null || true
   local listen_port
   listen_port="$(resolve_service_port)"
+  # 双栈 ::；网页入口走网关，端口供第三方直连
   cat > "${ENV_FILE}" <<EOF
 PORT=${listen_port}
+LISTEN_HOST=::
 LEMON_NATIVE=1
+SOCKET_PATH=${GATEWAY_SOCKET}
+GATEWAY_PREFIX=${GATEWAY_PREFIX}
 DOWNLOAD_PATH=${music}
 CONFIG_PATH=${config}
 MUSIC_HOST_PATH=${music}
@@ -72,8 +79,11 @@ is_port_up() {
 }
 
 is_service_running() {
-  is_pid_running && return 0
-  is_port_up "$(read_saved_service_port)"
+  # 以进程为准；残留 socket / 端口占用不视为「已在运行」，避免 start 被跳过
+  if is_pid_running; then
+    return 0
+  fi
+  return 1
 }
 
 stop_service() {
@@ -93,6 +103,11 @@ stop_service() {
   if command -v fuser >/dev/null 2>&1; then
     fuser -k "${port}/tcp" >/dev/null 2>&1 || true
   fi
+  rm -f "${GATEWAY_SOCKET}" 2>/dev/null || true
+}
+
+is_gateway_socket_up() {
+  [ -S "${GATEWAY_SOCKET}" ]
 }
 
 start_service() {
@@ -150,23 +165,27 @@ start_service() {
     return 1
   fi
 
-  open_service_port "${PORT:-$(read_saved_service_port)}" || true
-
-  if is_service_running; then
-    ensure_desktop_entry || true
-    return 0
-  fi
-
   mkdir -p "${TRIM_PKGVAR}/log" 2>/dev/null || true
+  # 始终先停再启，确保 app.env 中的 LISTEN_HOST 生效
   stop_service
+  write_app_env
   load_app_env
   local listen_port="${PORT:-$(read_saved_service_port)}"
+  local listen_host="${LISTEN_HOST:-::}"
   if port_blocked_by_others "${listen_port}"; then
-    echo "端口 ${listen_port} 已被占用。请到「应用设置」改为 1024–65535 内的空闲端口后再启用。" > "${TRIM_TEMP_LOGFILE}"
+    echo "端口 ${listen_port} 已被占用。请到「应用设置 → 常规 → 访问端口」改为 1024–65535 内的空闲端口后再启用。" > "${TRIM_TEMP_LOGFILE}"
     return 1
   fi
 
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] start root=${root} node=${node_bin}" >> "${APP_LOG}" 2>/dev/null || true
+  # 局域网第三方（Subsonic）需要时放行；飞牛 App 网页走统一网关
+  case "${listen_host}" in
+    0.0.0.0|::)
+      open_service_port "${listen_port}" || true
+      ;;
+  esac
+
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] start root=${root} node=${node_bin} listen=${listen_host}:${listen_port} socket=${GATEWAY_SOCKET}" >> "${APP_LOG}" 2>/dev/null || true
+  rm -f "${GATEWAY_SOCKET}" 2>/dev/null || true
 
   (
     cd "${root}" || exit 1
@@ -175,19 +194,23 @@ start_service() {
     [ -f "${ENV_FILE}" ] && . "${ENV_FILE}"
     set +a
     export PORT="${PORT:-$(read_saved_service_port)}"
+    export LISTEN_HOST="${LISTEN_HOST:-::}"
     export LEMON_NATIVE=1
+    export SOCKET_PATH="${SOCKET_PATH:-$GATEWAY_SOCKET}"
+    export GATEWAY_PREFIX="${GATEWAY_PREFIX:-/app/lemon-music}"
     export DOWNLOAD_PATH="${DOWNLOAD_PATH}"
     export CONFIG_PATH="${CONFIG_PATH}"
     export MUSIC_HOST_PATH="${MUSIC_HOST_PATH:-$DOWNLOAD_PATH}"
     export DOWNLOADS_HOST_PATH="${DOWNLOADS_HOST_PATH:-$DOWNLOAD_PATH}"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] node spawn LISTEN_HOST=${LISTEN_HOST} PORT=${PORT} GATEWAY_PREFIX=${GATEWAY_PREFIX}" >> "${APP_LOG}" 2>/dev/null || true
     nohup "${node_bin}" server/index.js >> "${APP_LOG}" 2>&1 &
     echo $! > "${PID_FILE}"
   )
 
-  # 短暂等待端口；桌面入口 protocol 留空（飞牛按当前桌面自适应）
+  # 短暂等待：统一网关 Socket 或端口就绪
   local i=0
   while [ "${i}" -lt 20 ]; do
-    if is_port_up "${listen_port}"; then
+    if is_gateway_socket_up || is_port_up "${listen_port}"; then
       ensure_desktop_entry || true
       (
         sleep 2
@@ -212,7 +235,7 @@ start_service() {
     i=$((i + 1))
   done
 
-  tip="端口 ${listen_port} 未就绪。请 SSH 查看：tail -n 50 ${APP_LOG}"
+  tip="服务未就绪（网关 ${GATEWAY_SOCKET} 或端口 ${listen_port}）。请 SSH 查看：tail -n 50 ${APP_LOG}"
   if [ -f "${APP_LOG}" ]; then
     tip="${tip} | $(tail -n 5 "${APP_LOG}" 2>/dev/null | tr '\n' ' ')"
   fi

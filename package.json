@@ -1,6 +1,6 @@
 {
   "name": "lx-music-nas",
-  "version": "1.2.22",
+  "version": "1.2.27",
   "description": "Lemon Music - 柠檬音乐",
   "private": true,
   "license": "MIT",
@@ -17,6 +17,7 @@
     "fpk:build": "powershell -ExecutionPolicy Bypass -File scripts/build-fpk.ps1",
     "fpk:build:bundle": "powershell -ExecutionPolicy Bypass -File scripts/build-fpk.ps1 -BundleNodeModules",
     "fpk:publish": "powershell -ExecutionPolicy Bypass -File scripts/publish-fpk-release.ps1",
+    "fpk:publish:force": "powershell -ExecutionPolicy Bypass -File scripts/publish-fpk-release.ps1 -Force -Watch",
     "docker:build": "docker compose -f docker-compose.yml -f docker-compose.build.yml build",
     "docker:up": "docker compose up -d",
     "docker:up:https": "docker compose -f docker-compose.yml -f docker-compose.https.yml up -d"

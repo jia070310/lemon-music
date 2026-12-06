@@ -66,6 +66,18 @@ function libraryPath(filePath = '') {
   return String(filePath || '').replace(/\\/g, '/')
 }
 
+function bitRateKbpsFromLocalTrack(track, sizeBytes, durationSec) {
+  const raw = Number(track?.bitrate || track?.bitRate || 0)
+  if (Number.isFinite(raw) && raw > 0) {
+    // 库内可能是 bps 或 kbps
+    return raw >= 1000 ? Math.round(raw / 1000) : Math.round(raw)
+  }
+  if (sizeBytes > 0 && durationSec > 0) {
+    return Math.max(1, Math.round((sizeBytes * 8) / durationSec / 1000))
+  }
+  return undefined
+}
+
 export function toChildSong(track, { isDir = false } = {}) {
   const id = trackIdOf(track)
   const artist = track.artist || track.albumArtist || '未知艺术家'
@@ -74,6 +86,8 @@ export function toChildSong(track, { isDir = false } = {}) {
   const duration = Math.max(0, Math.round(Number(track.duration) || 0))
   const year = Number.parseInt(String(track.year || ''), 10)
   const trackNum = Number.parseInt(String(track.track || track.track_no || ''), 10)
+  const size = Number(track.size) || undefined
+  const bitRate = bitRateKbpsFromLocalTrack(track, size || 0, duration)
   return {
     id,
     parent: albumIdOf(track.albumArtist || artist, album),
@@ -86,11 +100,11 @@ export function toChildSong(track, { isDir = false } = {}) {
     year: Number.isFinite(year) ? year : undefined,
     genre: track.genre || undefined,
     coverArt: id,
-    size: Number(track.size) || undefined,
+    size,
     contentType: mimeOfFormat(track.format, track.filePath),
     suffix: suffixOf(track),
     duration: duration || undefined,
-    bitRate: undefined,
+    bitRate,
     path: libraryPath(track.filePath),
     isVideo: false,
     created: track.mtime ? new Date(track.mtime).toISOString() : undefined,

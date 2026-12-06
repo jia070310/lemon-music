@@ -23,6 +23,10 @@ export const SUBSONIC_OPEN_EXTENSIONS = [
   { name: 'radioBrowser', versions: [1] },
   // 柠檬网络歌单：searchOnlinePlaylists / getOnlinePlaylist（本地歌单仍用标准 getPlaylists）
   { name: 'onlinePlaylists', versions: [1] },
+  // 柠檬网络 MV：searchOnlineMvs / getOnlineMv；标准 getVideos / getVideoInfo / stream?id=om-… 同步可用（依赖 community.mv）
+  { name: 'onlineMv', versions: [1] },
+  // 柠檬媒体助手：getLyricsByMeta / getCoverByMeta / getArtistAvatarByName / getArtistInfoByName
+  { name: 'mediaByMeta', versions: [1] },
   // 柠檬曲目列表：getNewestSongs / getRecentSongs（专辑级仍用 getAlbumList2）
   { name: 'songLists', versions: [1] },
   // 柠檬播放历史：getRecentArtists（歌曲见 songLists；专辑见标准 getAlbumList2?type=recent）
