@@ -78,6 +78,8 @@ async function loadPage() {
       ListPager,
       pauseLocalPlayback,
       compile,
+      withBase,
+      getToken,
     })
     PageComp.value = page
   } catch (e) {

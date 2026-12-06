@@ -594,12 +594,19 @@ const openApiSpecUrl = withBase('/api/openapi.json')
 
 /** 群号 / 二维码：服务端每天从 GitHub README 拉取一次，缺省再回落 */
 const FALLBACK_QQ_GROUPS = [
-  { label: '1群', id: '1126326017', qrUrl: '/qq-group-qr.png', hasQr: true },
-  { label: '2群', id: '1104393408', qrUrl: '/qq-group-qr.png', hasQr: true },
+  { label: '1群', id: '1126326017', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
+  { label: '2群', id: '1104393408', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
 ]
 const FALLBACK_QQ_GROUP_NAME = '飞牛柠檬🍋muisc'
-const TIP_QR_LIGHT = '/tip-qr-light.png'
-const TIP_QR_DARK = '/tip-qr-dark.png'
+const TIP_QR_LIGHT = withBase('/tip-qr-light.png')
+const TIP_QR_DARK = withBase('/tip-qr-dark.png')
+
+function resolveAssetUrl(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  // 外链 / data / blob 原样；站内绝对路径挂上网关 base
+  return withBase(s)
+}
 
 const communityName = computed(() => String(info.value?.community?.groupName || FALLBACK_QQ_GROUP_NAME))
 const qqGroups = computed(() => {
@@ -610,7 +617,7 @@ const qqGroups = computed(() => {
       .map((g, i) => ({
         label: String(g.label || `${i + 1}群`),
         id: String(g.id),
-        qrUrl: String(g.qrUrl || `/api/about/community-qr?v=${encodeURIComponent(g.id)}`),
+        qrUrl: resolveAssetUrl(g.qrUrl || `/api/about/community-qr?v=${encodeURIComponent(g.id)}`),
         hasQr: Boolean(g.hasQr ?? true),
       }))
   }
@@ -620,7 +627,7 @@ const qqGroups = computed(() => {
     return [{
       label: 'QQ群',
       id: legacyId,
-      qrUrl: legacyQr || `/api/about/community-qr?v=${encodeURIComponent(legacyId)}`,
+      qrUrl: resolveAssetUrl(legacyQr || `/api/about/community-qr?v=${encodeURIComponent(legacyId)}`),
       hasQr: true,
     }]
   }

@@ -86,7 +86,7 @@ const GATEWAY_PREFIX = normalizeGatewayPrefix(
   process.env.GATEWAY_PREFIX || process.env.FNNAS_GATEWAY_PREFIX || '',
 )
 
-/** 默认双栈 `::`（对齐 1.2.21）；飞牛网页入口走统一网关，不强制公网直连端口 */
+/** 默认双栈 `::`；飞牛网页入口走统一网关，端口供第三方直连 */
 function resolveListenHost() {
   const raw = String(process.env.LISTEN_HOST || '').trim()
   if (raw) return raw

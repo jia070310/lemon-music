@@ -25,6 +25,14 @@ const mvSnapCache = new Map()
 
 let mvApiPromise = null
 let mvApiFailedAt = 0
+let mvApiLoadedFrom = ''
+
+/** 插件重装/启停后清掉动态 import 缓存句柄 */
+export function invalidateCommunityMvApi() {
+  mvApiPromise = null
+  mvApiFailedAt = 0
+  mvApiLoadedFrom = ''
+}
 
 function isAllowedRemoteUrl(raw) {
   try {
@@ -96,19 +104,26 @@ export function findMvSnapshot(userId, onlineMvIdOrKey) {
 /** @returns {Promise<null | typeof import('../../plugin-packs/community.mv/lib/subsonicApi.js')>} */
 export async function loadCommunityMvApi() {
   if (!getPluginHttpRouter('community.mv')) {
-    mvApiPromise = null
+    invalidateCommunityMvApi()
     return null
   }
-  if (mvApiPromise) return mvApiPromise
-  if (mvApiFailedAt && Date.now() - mvApiFailedAt < 15_000) return null
   const dir = getPluginDir('community.mv')
-  if (!dir) return null
+  if (!dir) {
+    invalidateCommunityMvApi()
+    return null
+  }
   const file = path.join(dir, 'lib', 'subsonicApi.js')
-  mvApiPromise = import(pathToFileURL(file).href)
+  // 同一路径且未 invalidate 时复用；带 ?v= 打穿 Node ESM 子模块缓存
+  if (mvApiPromise && mvApiLoadedFrom === file) return mvApiPromise
+  if (mvApiFailedAt && Date.now() - mvApiFailedAt < 15_000 && mvApiLoadedFrom === file) return null
+  mvApiLoadedFrom = file
+  const bust = Date.now()
+  mvApiPromise = import(`${pathToFileURL(file).href}?v=${bust}`)
     .catch((e) => {
       console.warn('[subsonic-mv] load community.mv failed', e?.message || e)
       mvApiFailedAt = Date.now()
       mvApiPromise = null
+      mvApiLoadedFrom = ''
       return null
     })
   return mvApiPromise
@@ -324,6 +339,8 @@ export async function streamOnlineMv(req, res, onlineMvId) {
     open_timeout: 15000,
     response_timeout: 30000,
     read_timeout: 0,
+    // 酷狗等 CDN 偶发证书与域名不符
+    rejectUnauthorized: false,
   })
 
   let aborted = false

@@ -2,6 +2,10 @@ import { formatUserError } from './utils/userError.js'
 import { getToken, clearAuthSession } from './utils/auth.js'
 import { logRuntime } from './utils/runtimeLog.js'
 import { withBase } from './utils/appBase.js'
+import {
+  isInvalidGatewayTokenBody,
+  recoverFromInvalidGatewayToken,
+} from './utils/gatewayAuth.js'
 
 const BASE = withBase('/api')
 const DEFAULT_TIMEOUT = 30000
@@ -93,9 +97,17 @@ async function requestOnce(url, options = {}) {
       body: body ? JSON.stringify(body) : undefined,
     })
 
+    const rawText = await res.text()
+    if (isInvalidGatewayTokenBody(rawText)) {
+      await recoverFromInvalidGatewayToken()
+      const err = new Error('网关鉴权失效，正在自动重试…')
+      err.transient = true
+      throw err
+    }
+
     let data
     try {
-      data = await res.json()
+      data = rawText ? JSON.parse(rawText) : {}
     } catch {
       // Vite 代理在后端重启时常见：空 body / HTML 502；旧后端无路由时常见纯文本 404
       const err = new Error(

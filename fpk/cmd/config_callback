@@ -17,15 +17,18 @@ fi
 music="${RESOLVED_MUSIC}"
 downloads="${RESOLVED_DOWNLOADS}"
 config="$(resolve_config_path)"
-listen_port="$(read_saved_service_port)"
-if [ -n "${wizard_port:-}" ]; then
-  listen_port="$(echo "${wizard_port}" | tr -d ' \r')"
+# 端口优先级：向导 wizard_port > 应用设置 ui/config > 已保存 app.env
+listen_port="$(resolve_service_port)"
+prev_port="$(read_saved_service_port)"
+if [ -n "${wizard_port:-}" ] || [ "${listen_port}" != "${prev_port}" ]; then
   require_service_port_available "${listen_port}" || exit 1
 fi
 mkdir -p "${music}" "${downloads}" "${config}" "${TRIM_PKGETC}" 2>/dev/null || true
 cat > "${TRIM_PKGETC}/app.env" <<EOF
 PORT=${listen_port}
+LISTEN_HOST=::
 LEMON_NATIVE=1
+GATEWAY_PREFIX=/app/lemon-music
 DOWNLOAD_PATH=${music}
 CONFIG_PATH=${config}
 MUSIC_HOST_PATH=${music}

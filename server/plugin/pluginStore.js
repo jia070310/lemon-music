@@ -185,6 +185,16 @@ export function listPluginCatalog() {
   }
 }
 
+async function invalidateMvBridgeIfNeeded(pluginId) {
+  if (String(pluginId || '') !== 'community.mv') return
+  try {
+    const mod = await import('../utils/subsonicMv.js')
+    mod.invalidateCommunityMvApi?.()
+  } catch {
+    /* 桥接未加载时忽略 */
+  }
+}
+
 export async function enablePlugin(pluginId) {
   const state = ensureState()
   const id = String(pluginId || '').trim()
@@ -192,6 +202,7 @@ export async function enablePlugin(pluginId) {
   if (!hit) {
     throw Object.assign(new Error('未找到该插件（预置或已安装）'), { code: 'PLUGIN_NOT_FOUND' })
   }
+  await invalidateMvBridgeIfNeeded(id)
   await activatePluginDir(hit.dir, { source: hit.kind })
   if (!state.enabled.includes(id)) {
     state.enabled.push(id)
@@ -209,6 +220,7 @@ export async function disablePlugin(pluginId) {
   } else {
     unregisterPlugin(id)
   }
+  await invalidateMvBridgeIfNeeded(id)
   state.enabled = state.enabled.filter((x) => x !== id)
   writeState(state)
   return listPluginCatalog()

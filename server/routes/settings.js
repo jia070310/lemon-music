@@ -45,7 +45,7 @@ function buildSubsonicServerUrls(req) {
   const runtime = getRuntimeListenHost()
   const lanIp = pickLanIpv4()
   const tcpHost = lanIp || '127.0.0.1'
-  // 第三方 App 认 host:port；网页入口走统一网关
+  // 第三方 App 与飞牛桌面均认 host:port
   const serverUrl = `http://${tcpHost}:${port}`
   const restBaseUrl = `${serverUrl}/rest`
   const hostHdr = String(req.get('host') || '').split(',')[0].trim()
@@ -60,7 +60,7 @@ function buildSubsonicServerUrls(req) {
     lanIp: lanIp || '',
     native: isNativeRuntime(),
     gatewayHint: isNativeRuntime()
-      ? '飞牛桌面/App 经统一网关 /app/lemon-music 在系统浏览器打开；Amcfy 等第三方请用下方「服务根地址」（局域网 IP:端口）。'
+      ? '飞牛桌面/App 经统一网关 /app/lemon-music 打开；Amcfy 等第三方请用下方「服务根地址」（局域网 IP:端口）。'
       : '',
   }
 }
