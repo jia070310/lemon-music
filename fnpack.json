@@ -36,23 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.17.29": {
-          "changelog": "相对 **v1.2.17.28** 以来的更新与修复。；网络电台；新增拟物收音机、我的电台、公共目录（热门 / 国内 / 换一批）；公共目录热门与国内后台预载 + 本地缓存秒开；LCD 调谐状态、信号徽章与暗黑对比度优化；Subsonic / OpenSubsonic：`radioBrowser` 公共目录与搜索；收藏 / 歌单 / 电台与 Web 同步；公共台支持 `offset` 换页",
-          "updated_at": "2026-11-30T00:42:59+08:00",
-          "os_min_version": "1.1.8",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.17.29/lemon-music-1.2.17.29-x86.fpk",
-              "sha256": "9dc6c576e960dae0dfdfa831bb60279c6ea70316c8029e864d06f1baa9332c4b",
-              "size": 6803001
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.17.29/lemon-music-1.2.17.29-arm.fpk",
-              "sha256": "b002be6761d1a062664b6145888628f4ab73137081c84cb5ee05a083e7aef376",
-              "size": 6803002
-            }
-          }
-        },
         "1.2.17.29.1": {
           "changelog": "相对 **v1.2.17.29** 的小版本更新。；Subsonic / OpenSubsonic；修复 `getAlbumList2?type=recent`：按 `recentPlays` / `scrobble` 最近播放，不再误用文件 mtime；柠檬自定义扩展 `songLists`：`getNewestSongs`（最近添加歌曲）、`getRecentSongs`（最近播放歌曲）；柠檬自定义扩展 `dailyMix`：`getDailyMix`（本地每日推荐，同日同用户稳定）；`getRecentSongs` / 最近播放专辑支持 Web 侧 `local:路径` 解析；`scrobble` 写入路径 key 与 Web 对齐",
           "updated_at": "2026-11-30T01:45:55+08:00",
@@ -237,6 +220,23 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.26/lemon-music-1.2.26-arm.fpk",
               "sha256": "0a89a940b7ece747e1c2244ae8c64b4a50471c8bd62e4f86075a6b833a5aa007",
               "size": 6928128
+            }
+          }
+        },
+        "1.2.27": {
+          "changelog": "本版重点；**数据目录路径修复**：飞牛「可访问文件」授权后，设置页不再显示 `[object Object]`；非法/污染路径会自动回退到授权目录；**保存后提示重启**：应用设置保存后明确提示先停用再启用，新路径才会生效；**设置页空白**：补回路径展示函数，修复设置页打开白屏；**插件卸载**：商店卸载改用应用内确认弹窗；升级兜底参数改为读取 mounts 的真实 `host` 路径，避免再次污染向导路径",
+          "updated_at": "2026-12-06T18:04:11+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.27/lemon-music-1.2.27-x86.fpk",
+              "sha256": "ce8fa938bd8f107dd35c3b4041fa0b0bae5d9a524bb09e857096f57aaa69adc4",
+              "size": 6932161
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.27/lemon-music-1.2.27-arm.fpk",
+              "sha256": "64ece7c391f0e9173f371af4acb300aef6b9313b91768830024f50f2431de5e3",
+              "size": 6932161
             }
           }
         }
