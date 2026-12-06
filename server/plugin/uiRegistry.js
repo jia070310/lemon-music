@@ -27,6 +27,8 @@ function normalizeRoutes(rows, pluginId) {
     path: String(row?.path || '').trim(),
     pluginId,
     entry: String(row?.entry || '').replace(/^\/+/, ''),
+    // 相对插件根或 web/；未声明时宿主默认 mv.css（兼容旧 MV 包）
+    styleEntry: String(row?.styleEntry || row?.style || '').replace(/^\/+/, ''),
     skeleton: String(row?.skeleton || 'default'),
     hidePlayerBar: Boolean(row?.hidePlayerBar),
     contentFixed: Boolean(row?.contentFixed),
