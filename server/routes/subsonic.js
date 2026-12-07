@@ -705,7 +705,7 @@ function pushChildSong(songs, seen, child) {
   songs.push(child)
 }
 
-function pushLocalOrOnline(songs, seen, dirs, ref, keyHint = '') {
+function pushLocalOrOnline(songs, seen, dirs, ref, keyHint = '', userId = '') {
   const local = resolveLocalTrack(dirs, ref)
   if (local) {
     pushChildSong(songs, seen, toChildSong(local))
@@ -714,7 +714,7 @@ function pushLocalOrOnline(songs, seen, dirs, ref, keyHint = '') {
   const key = String(keyHint || ref?.key || (typeof ref === 'string' ? ref : '') || '').trim()
   if (!key || key.startsWith('local:')) return
   const snap = (ref && typeof ref === 'object') ? ref : { key }
-  pushChildSong(songs, seen, toChildOnlineSong({ ...snap, key }, key))
+  pushChildSong(songs, seen, toChildOnlineSong({ ...snap, key }, key, { userId }))
 }
 
 function playlistSongs(userId, playlist) {
@@ -726,10 +726,10 @@ function playlistSongs(userId, playlist) {
     : {}
   for (const key of playlist?.trackKeys || []) {
     const snap = snaps[key]
-    pushLocalOrOnline(songs, seen, dirs, snap ? { ...snap, key } : key, key)
+    pushLocalOrOnline(songs, seen, dirs, snap ? { ...snap, key } : key, key, userId)
   }
   for (const item of playlist?.tracks || playlist?.songs || []) {
-    pushLocalOrOnline(songs, seen, dirs, item, item?.key || '')
+    pushLocalOrOnline(songs, seen, dirs, item, item?.key || '', userId)
   }
   return songs
 }
@@ -739,7 +739,7 @@ function favoriteSongs(userId, favorites = []) {
   const songs = []
   const seen = new Set()
   for (const fav of favorites) {
-    pushLocalOrOnline(songs, seen, dirs, fav, fav?.key || '')
+    pushLocalOrOnline(songs, seen, dirs, fav, fav?.key || '', userId)
   }
   return songs
 }
@@ -978,7 +978,7 @@ const handlers = {
       } catch (e) {
         console.warn('[subsonic] enrich getSong', e?.message || e)
       }
-      const song = toChildOnlineSong(snap || { key }, key)
+      const song = toChildOnlineSong(snap || { key }, key, { userId: req.user.id })
       if (!song) return sendSubsonicError(res, req, 70, 'Song not found')
       return sendSubsonicOk(res, req, { song: withUserRatings(req.user.id, [song])[0] })
     }
@@ -1298,8 +1298,9 @@ const handlers = {
     })
   },
 
-  async stream(req, res) {
-    const id = String(mergeParams(req).id || '')
+  async stream(req, res, opts = {}) {
+    const params = mergeParams(req)
+    const id = String(params.id || '')
     if (isPodcastEpisodeId(id)) {
       const result = await streamPodcastEpisode(req, res, id)
       if (result?.ok) return undefined
@@ -1311,7 +1312,10 @@ const handlers = {
       return sendSubsonicError(res, req, result?.code || 70, result?.message || 'Station not found')
     }
     if (isOnlineTrackId(id)) {
-      const result = await streamOnlineTrack(req, res, id)
+      const result = await streamOnlineTrack(req, res, id, {
+        params,
+        isDownload: Boolean(opts?.isDownload),
+      })
       if (result?.ok) return undefined
       return sendSubsonicError(res, req, result?.code || 70, result?.message || 'Song not found')
     }
@@ -1329,7 +1333,7 @@ const handlers = {
   },
 
   async download(req, res) {
-    return handlers.stream(req, res)
+    return handlers.stream(req, res, { isDownload: true })
   },
 
   async getCoverArt(req, res) {
