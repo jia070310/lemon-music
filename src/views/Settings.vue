@@ -6972,24 +6972,24 @@ function showToast(text, type = 'info') {
   border: 1px solid transparent;
 }
 .source-status-pill.on {
-  color: #166534;
-  background: color-mix(in srgb, #22c55e 16%, transparent);
-  border-color: color-mix(in srgb, #22c55e 30%, transparent);
+  color: #bbf7d0;
+  background: color-mix(in srgb, #4ade80 22%, transparent);
+  border-color: color-mix(in srgb, #4ade80 42%, transparent);
 }
 .source-status-pill.off {
-  color: var(--text-muted);
-  background: color-mix(in srgb, var(--text-muted) 12%, transparent);
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
   border-color: var(--border-light);
 }
 .source-probe-ratio {
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-weight: 600;
   cursor: help;
 }
-.source-probe-ratio.level-ok { color: #16a34a; }
-.source-probe-ratio.level-mixed { color: var(--warning, #e6a23c); }
-.source-probe-ratio.level-down { color: var(--error, #ef4444); }
+.source-probe-ratio.level-ok { color: #86efac; }
+.source-probe-ratio.level-mixed { color: var(--warning, #d3b17a); }
+.source-probe-ratio.level-down { color: var(--error, #d76a5a); }
 .source-probe-zone {
   flex: 0 1 auto;
   min-height: 0;
@@ -7019,27 +7019,27 @@ function showToast(text, type = 'info') {
   cursor: help;
 }
 .source-probe-pill.level-ok {
-  color: #166534;
-  background: color-mix(in srgb, #22c55e 16%, transparent);
-  border-color: color-mix(in srgb, #22c55e 30%, transparent);
+  color: #bbf7d0;
+  background: color-mix(in srgb, #4ade80 22%, transparent);
+  border-color: color-mix(in srgb, #4ade80 42%, transparent);
 }
 .source-probe-pill.level-fail,
 .source-probe-pill.level-down {
-  color: #991b1b;
-  background: color-mix(in srgb, #ef4444 14%, transparent);
-  border-color: color-mix(in srgb, #ef4444 28%, transparent);
+  color: #fecaca;
+  background: color-mix(in srgb, #f87171 20%, transparent);
+  border-color: color-mix(in srgb, #f87171 40%, transparent);
 }
 .source-probe-pill.level-watch,
 .source-probe-pill.level-mixed,
 .source-probe-pill.level-unknown {
-  color: #92400e;
-  background: color-mix(in srgb, #f59e0b 14%, transparent);
-  border-color: color-mix(in srgb, #f59e0b 28%, transparent);
+  color: #fde68a;
+  background: color-mix(in srgb, #fbbf24 18%, transparent);
+  border-color: color-mix(in srgb, #fbbf24 38%, transparent);
 }
 .source-probe-empty {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 .source-card-notices {
   display: flex;
@@ -7284,13 +7284,35 @@ function showToast(text, type = 'info') {
 }
 .source-meta {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.4;
   min-height: 1.4em;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+
+/* 浅色主题下状态胶囊改用深色字，避免过亮 */
+html[data-theme="light"] .source-status-pill.on,
+html[data-theme="light"] .source-probe-pill.level-ok {
+  color: #166534;
+  background: color-mix(in srgb, #22c55e 16%, transparent);
+  border-color: color-mix(in srgb, #22c55e 30%, transparent);
+}
+html[data-theme="light"] .source-probe-pill.level-fail,
+html[data-theme="light"] .source-probe-pill.level-down {
+  color: #991b1b;
+  background: color-mix(in srgb, #ef4444 14%, transparent);
+  border-color: color-mix(in srgb, #ef4444 28%, transparent);
+}
+html[data-theme="light"] .source-probe-pill.level-watch,
+html[data-theme="light"] .source-probe-pill.level-mixed,
+html[data-theme="light"] .source-probe-pill.level-unknown {
+  color: #92400e;
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  border-color: color-mix(in srgb, #f59e0b 28%, transparent);
+}
+html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
 
 .import-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
 .pill-tab {
