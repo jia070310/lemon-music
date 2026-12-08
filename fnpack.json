@@ -36,23 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.17.27": {
-          "changelog": "紧急修复 bug",
-          "updated_at": "2026-11-24T23:43:24+08:00",
-          "os_min_version": "1.1.8",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.17.27/lemon-music-1.2.17.27-x86.fpk",
-              "sha256": "63cf875c272b1c630cc1405a9f08e77cee3b414853bda577d946fe0cb3ab0744",
-              "size": 5746141
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.17.27/lemon-music-1.2.17.27-arm.fpk",
-              "sha256": "7d2ecf9d4ae36bdb2bdb94c93637fd202b0cb320a55c29e452c0e8a5e956dae3",
-              "size": 5746147
-            }
-          }
-        },
         "1.2.17.28": {
           "changelog": "紧急修复 bug",
           "updated_at": "2026-11-25T16:10:51+08:00",
@@ -237,6 +220,23 @@
               "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.23/lemon-music-1.2.23-arm.fpk",
               "sha256": "91b102541e666e3c5d628c87840a193acf810923da39c4d9e5857851ae38e8aa",
               "size": 7264975
+            }
+          }
+        },
+        "1.2.28": {
+          "changelog": "本版重点；安全加固：流媒体 ticket、插件门控、多用户隔离与 CORS 等；初始化管理员账户创建流程（取消默认弱口令体验）；播放：ended 后点播归零、双声叠加、局域网缓冲不出声、公网弱网误提示；默认试听音质改为「原音质」；安装包",
+          "updated_at": "2026-12-08T19:38:38+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.28/lemon-music-1.2.28-x86.fpk",
+              "sha256": "005afb409f899f8550a90dc0ab84b3e3ea678c6a3d7916ce304ce9a5f8eb1a3a",
+              "size": 6940764
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.28/lemon-music-1.2.28-arm.fpk",
+              "sha256": "1202acdb5cd4c28a6db5ac8d5d16258f9290f0b0be331305b05e37ce5d28943e",
+              "size": 6940769
             }
           }
         }
