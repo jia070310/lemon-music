@@ -42,7 +42,7 @@
     {
       "id": "community.online-sources",
       "name": "在线音源",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "description": "复刻了老版本音源功能，包括音源导入，搜索、试听、下载。",
       "capabilities": [
         "onlineSearch",
@@ -53,7 +53,7 @@
         "onlineSubsonic"
       ],
       "badge": "第三方功能包",
-      "zipUrl": "https://38.76.209.74:17360/down/21AwYPTrIF9w.zip"
+      "zipUrl": "https://38.76.209.74:17360/down/2mIu3HVF13LV.zip"
     }
   ]
 }
