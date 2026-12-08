@@ -23,7 +23,7 @@ import { getDB } from '../db.js'
 import { buildSourceFallbackOffer, buildSourceInfoPayload, getSourceFallbackMode } from '../utils/sourceFallback.js'
 import { extractMusicUrl } from '../utils/sourceResult.js'
 import { appendStreamToken } from '../utils/streamAuth.js'
-import { createStreamTicket, ticketClaimsFromStreamUrl } from '../utils/streamTicket.js'
+import { clampTicketTtl, createStreamTicket, ticketClaimsFromStreamUrl } from '../utils/streamTicket.js'
 import { resolvePathByTrackId } from '../utils/libraryCache.js'
 import { ensureApePlayWav } from '../utils/apePlay.js'
 import { buildMusicCdnHeaders } from '../utils/musicCdnHeaders.js'
@@ -330,11 +330,19 @@ playRouter.post('/ticket', (req, res) => {
     if (!streamUrl) {
       return res.status(400).json({ error: '请提供 url 或 trackId/localPath' })
     }
-    if (!streamUrl.startsWith('/api/play/') && !streamUrl.startsWith('/api/v1/play/') && !streamUrl.startsWith('/api/tag/cover')) {
+    if (
+      !streamUrl.startsWith('/api/play/')
+      && !streamUrl.startsWith('/api/v1/play/')
+      && !streamUrl.startsWith('/api/tag/cover')
+      && !streamUrl.startsWith('/api/v1/tag/cover')
+    ) {
       return res.status(400).json({ error: '仅支持本站流式路径' })
     }
     const claims = ticketClaimsFromStreamUrl(streamUrl)
-    const ttlSec = Number(req.body?.ttlSec) || undefined
+    if (!claims) {
+      return res.status(400).json({ error: '仅支持本站有效的流式或封面路径' })
+    }
+    const ttlSec = clampTicketTtl(req.body?.ttlSec)
     const ticket = createStreamTicket({
       userId: req.user.id,
       role: req.user.role,
@@ -342,16 +350,26 @@ playRouter.post('/ticket', (req, res) => {
       scope: claims.scope,
       ttlSec,
     })
-    const url = appendStreamToken(streamUrl, {
-      userId: req.user.id,
-      role: req.user.role,
-      ttlSec,
-    })
+    if (!ticket) {
+      return res.status(400).json({ error: '无法为该路径签发媒体票' })
+    }
+    const cleanUrl = (() => {
+      try {
+        const u = new URL(streamUrl, 'http://local.invalid')
+        u.searchParams.delete('ticket')
+        u.searchParams.delete('token')
+        const qs = u.searchParams.toString()
+        return qs ? `${u.pathname}?${qs}` : u.pathname
+      } catch {
+        return streamUrl
+      }
+    })()
+    const url = appendStreamToken(cleanUrl, { ticket })
     res.json({
       ok: true,
       ticket,
       url,
-      expiresIn: Math.max(60, Number(ttlSec) || 2 * 60 * 60),
+      expiresIn: ttlSec,
     })
   } catch (e) {
     res.status(500).json({ error: e.message || '签发失败' })

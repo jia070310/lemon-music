@@ -1,8 +1,11 @@
 import { Router } from 'express'
 import {
+  INTERNAL_SETTING_KEYS,
   getMergedSettings,
   getGlobalSettings,
+  isAdminOnlyUserSettingKey,
   isGlobalSettingKey,
+  isInternalSettingKey,
   isUserSettingKey,
   setGlobalSettings,
   setUserSettings,
@@ -67,8 +70,11 @@ function buildSubsonicServerUrls(req) {
 
 const SENSITIVE_KEYS = new Set(['mail.smtp.pass', 'subsonic.appPassword'])
 
-function sanitizeSettings(settings) {
+export function sanitizeSettings(settings) {
   const out = { ...settings }
+  for (const key of INTERNAL_SETTING_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(out, key)) delete out[key]
+  }
   if (out['mail.smtp.pass']) out['mail.smtp.pass'] = '********'
   if (out['subsonic.appPassword']) out['subsonic.appPassword'] = '********'
   // 访客凭证仅通过 /settings/subsonic 返回，避免混入通用设置接口
@@ -105,12 +111,23 @@ settingsRouter.put('/', (req, res) => {
       continue
     }
 
+    if (isInternalSettingKey(key)) {
+      denied.push(key)
+      continue
+    }
+
     if (isGlobalSettingKey(key)) {
       if (req.user.role !== 'admin') {
         denied.push(key)
         continue
       }
       globalEntries[key] = value
+    } else if (isAdminOnlyUserSettingKey(key)) {
+      if (req.user.role !== 'admin') {
+        denied.push(key)
+        continue
+      }
+      userEntries[key] = value
     } else if (isUserSettingKey(key)) {
       userEntries[key] = value
     } else {
@@ -255,9 +272,9 @@ settingsRouter.delete('/subsonic/credentials/:id', (req, res) => {
   }
 })
 
-/** 管理员读取纯全局设置 */
+/** 管理员读取纯全局设置（已脱敏，不含内部密钥与明文密码） */
 settingsRouter.get('/global', requireAdmin, (_req, res) => {
-  res.json(getGlobalSettings())
+  res.json(sanitizeSettings(getGlobalSettings()))
 })
 
 /** ffmpeg 状态：是否已安装、是否已启用、安装进度 */
