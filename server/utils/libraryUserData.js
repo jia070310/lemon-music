@@ -1,5 +1,57 @@
 import { getDB } from '../db.js'
-import { dedupeSameSongs } from './sameSong.js'
+import { dedupeSameSongs, songDupKey } from './sameSong.js'
+import { emitPluginEvent, hasPluginEventListeners } from '../plugin/eventBus.js'
+
+const FAVORITES_EVENT_ORIGINS = new Set(['user', 'subsonic', 'backup'])
+const FAVORITES_STRIP_FIELDS = new Set([
+  'token',
+  'ticket',
+  'cookie',
+  'authToken',
+  'authorization',
+  'url',
+  'streamUrl',
+])
+
+function favoriteItemKey(item) {
+  if (!item || typeof item !== 'object') return ''
+  const dup = songDupKey(item.name || item.title || '', item.singer || item.artist || '')
+  if (dup) return `song:${dup}`
+  const fallback = String(item.key || item.id || item.trackId || item.songId || item.filePath || '').trim()
+  return fallback ? `raw:${fallback}` : ''
+}
+
+function sanitizeFavoriteItemForEvent(item) {
+  if (!item || typeof item !== 'object') return item
+  const out = {}
+  for (const [k, v] of Object.entries(item)) {
+    if (FAVORITES_STRIP_FIELDS.has(k)) continue
+    out[k] = v
+  }
+  return out
+}
+
+function computeFavoritesDiff(prevList = [], nextList = []) {
+  const prevMap = new Map()
+  for (const item of prevList) {
+    const k = favoriteItemKey(item)
+    if (k && !prevMap.has(k)) prevMap.set(k, item)
+  }
+  const nextMap = new Map()
+  for (const item of nextList) {
+    const k = favoriteItemKey(item)
+    if (k && !nextMap.has(k)) nextMap.set(k, item)
+  }
+  const added = []
+  for (const [k, item] of nextMap.entries()) {
+    if (!prevMap.has(k)) added.push(sanitizeFavoriteItemForEvent(item))
+  }
+  const removed = []
+  for (const [k, item] of prevMap.entries()) {
+    if (!nextMap.has(k)) removed.push(sanitizeFavoriteItemForEvent(item))
+  }
+  return { added, removed }
+}
 
 const KEYS = {
   playlists: 'library.customPlaylists',
@@ -95,10 +147,16 @@ export function setLibraryUserData(userId, {
   playStats,
   ratings,
   revision,
-} = {}) {
+} = {}, { origin = 'user' } = {}) {
+  const shouldEmitFavorites = favorites !== undefined
+    && Boolean(userId)
+    && hasPluginEventListeners('library.favorites.changed')
+  const prevFavorites = shouldEmitFavorites ? readArray(userId, KEYS.favorites) : null
+
   if (playlists !== undefined) writeArray(userId, KEYS.playlists, playlists)
   // 跨平台同曲归并，保证 Web / App 写入口径一致
-  if (favorites !== undefined) writeArray(userId, KEYS.favorites, dedupeSameSongs(favorites))
+  const nextFavorites = favorites !== undefined ? dedupeSameSongs(favorites) : null
+  if (nextFavorites !== null) writeArray(userId, KEYS.favorites, nextFavorites)
   if (favoriteAlbums !== undefined) writeArray(userId, KEYS.favoriteAlbums, favoriteAlbums)
   if (favoriteArtists !== undefined) {
     writeArray(userId, KEYS.favoriteArtists, favoriteArtists)
@@ -111,6 +169,20 @@ export function setLibraryUserData(userId, {
   if (playStats !== undefined) writeArray(userId, KEYS.playStats, dedupeSameSongs(playStats))
   if (ratings !== undefined) writeArray(userId, KEYS.ratings, normalizeRatings(ratings))
   if (revision !== undefined) writeNumber(userId, KEYS.revision, revision)
+
+  if (shouldEmitFavorites && nextFavorites !== null) {
+    const { added, removed } = computeFavoritesDiff(prevFavorites || [], nextFavorites)
+    if (added.length > 0 || removed.length > 0) {
+      const normalizedOrigin = FAVORITES_EVENT_ORIGINS.has(origin) ? origin : 'user'
+      void emitPluginEvent('library.favorites.changed', {
+        userId: String(userId),
+        origin: normalizedOrigin,
+        added,
+        removed,
+        timestamp: Date.now(),
+      })
+    }
+  }
 }
 
 /** id → 1–5，未评分不在 map 中 */
