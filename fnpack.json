@@ -225,18 +225,18 @@
         },
         "1.2.29": {
           "changelog": "本版重点；飞牛路径选择：网关 `/app-auth` 与直连 `:7983` 兜底；设置支持手动输入目录；挂载路径对象不会再显示成 `[object Object]`；默认头像改为透明耳机图标；未设置头像时使用该默认图；在线插件安装：仅 GitHub 链接才套加速器，其它直链接直连；插件商店目录更新（保留官方播客/电台，新增社区插件条目）；音源监测：多关键词 / 多候选曲 / 音质回退，降低误判；搜索空结果不再自动关闭平台",
-          "updated_at": "2026-12-08T23:47:51+08:00",
+          "updated_at": "2026-12-08T23:49:42+08:00",
           "os_min_version": "1.1.3100",
           "packages": {
             "x86": {
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.29/lemon-music-1.2.29-x86.fpk",
-              "sha256": "9683a9dabc12e5bcc3399c11f0cffd2979f3fefb35490b857207157d4dce652d",
-              "size": 7012216
+              "sha256": "b8a81d409d684d9d6aa8aa9e8ed35026b2777eaa627e2bbd49cd0d6ad5d2d84e",
+              "size": 7012154
             },
             "arm": {
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.29/lemon-music-1.2.29-arm.fpk",
-              "sha256": "c7153af38f67192883b559f55d1fb72644d85bbce75c9770ca0d253016491ef8",
-              "size": 7012319
+              "sha256": "790383ff56269c9faaa5c53d81d9c143f4bd0ea7b6e4839ff4080b26fbd6a506",
+              "size": 7012160
             }
           }
         }
