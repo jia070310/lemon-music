@@ -635,7 +635,7 @@ test('library.favorites.changed: 按需计算 diff、透传 origin (user/subsoni
   })
 
   try {
-    // 1. 用户新增收藏 -> origin: 'user'（同时验证 picUrl/img 敏感查询参数与内嵌凭据剥离）
+    // 1. 用户新增收藏 -> origin: 'user'（同时验证 picUrl/img 敏感查询参数、扩展字段与嵌套对象剥离）
     setLibraryUserData(userA.id, {
       favorites: [
         {
@@ -645,8 +645,17 @@ test('library.favorites.changed: 按需计算 diff、透传 origin (user/subsoni
           source: 'wy',
           token: 'SHOULD_STRIP',
           ticket: 'NO_LEAK',
-          picUrl: 'https://favuser:FAV_PASS_999@img.example.com/c.jpg?token=FAV_IMG_TOKEN&w=200',
-          img: '/api/tag/cover?path=a.flac&ticket=FAV_REL_TICKET&cookie=SID123',
+          accessToken: 'ACCESS_SHOULD_STRIP',
+          password: 'PWD_SHOULD_STRIP',
+          apiKey: 'APIKEY_SHOULD_STRIP',
+          secret: 'SECRET_SHOULD_STRIP',
+          meta: {
+            accessToken: 'NESTED_ACCESS',
+            refreshToken: 'NESTED_REFRESH',
+            note: 'ok',
+          },
+          picUrl: 'https://favuser:FAV_PASS_999@img.example.com/c.jpg?token=FAV_IMG_TOKEN&access_token=AT123&jwt=JWT999&w=200',
+          img: '/api/tag/cover?path=a.flac&ticket=FAV_REL_TICKET&cookie=SID123&sid=S1',
         },
       ],
     }, { origin: 'user' })
@@ -659,11 +668,18 @@ test('library.favorites.changed: 按需计算 diff、透传 origin (user/subsoni
     assert.equal(events[0].added[0].name, '稻香')
     assert.equal('token' in events[0].added[0], false)
     assert.equal('ticket' in events[0].added[0], false)
+    assert.equal('accessToken' in events[0].added[0], false)
+    assert.equal('password' in events[0].added[0], false)
+    assert.equal('apiKey' in events[0].added[0], false)
+    assert.equal('secret' in events[0].added[0], false)
+    assert.equal(events[0].added[0].meta?.note, 'ok')
+    assert.equal('accessToken' in (events[0].added[0].meta || {}), false)
+    assert.equal('refreshToken' in (events[0].added[0].meta || {}), false)
     assert.equal(events[0].added[0].picUrl, 'https://img.example.com/c.jpg?w=200')
     assert.equal(events[0].added[0].img, '/api/tag/cover?path=a.flac')
     assert.doesNotMatch(
       JSON.stringify(events[0]),
-      /favuser|FAV_PASS_999|FAV_IMG_TOKEN|FAV_REL_TICKET|SID123|SHOULD_STRIP|NO_LEAK/i,
+      /favuser|FAV_PASS_999|FAV_IMG_TOKEN|FAV_REL_TICKET|SID123|SHOULD_STRIP|NO_LEAK|ACCESS_SHOULD_STRIP|PWD_SHOULD_STRIP|APIKEY_SHOULD_STRIP|SECRET_SHOULD_STRIP|NESTED_ACCESS|NESTED_REFRESH|AT123|JWT999/i,
     )
 
     // 2. 相同列表再次写入 -> 无 diff，不应触发事件
@@ -927,6 +943,40 @@ test('activate(api) 端到端集成: api.on 与 api.services 按 manifest.permis
   } finally {
     await deactivatePluginModule(dir, 'test.e2e.hooks')
     delete globalThis.__lemonE2eCaptured
+  }
+})
+
+test('uiRegistry: 服务端拒绝插件登记宿主保留路径与路由名', async () => {
+  const {
+    registerPluginUi,
+    unregisterPluginUi,
+    getPluginUiSnapshot,
+  } = await import('./uiRegistry.js')
+
+  registerPluginUi('test.ui.guard', {
+    nav: [
+      { id: 'bad-lib', name: '抢曲库', path: '/library' },
+      { id: 'ok-mv', name: 'MV', path: '/mv' },
+    ],
+    routes: [
+      { name: 'Settings', path: '/settings', entry: 'web/bad.js' },
+      { name: 'Library', path: '/plugin-ok', entry: 'web/bad2.js' },
+      { name: 'MvHome', path: '/mv', entry: 'web/mv.js' },
+      { name: 'PodcastClash', path: '/podcasts/demo', entry: 'web/p.js' },
+    ],
+  })
+
+  try {
+    const snap = getPluginUiSnapshot()
+    const mine = {
+      nav: snap.nav.filter((n) => n.pluginId === 'test.ui.guard'),
+      routes: snap.routes.filter((r) => r.pluginId === 'test.ui.guard'),
+    }
+    assert.deepEqual(mine.nav.map((n) => n.path), ['/mv'])
+    assert.deepEqual(mine.routes.map((r) => r.path), ['/mv'])
+    assert.deepEqual(mine.routes.map((r) => r.name), ['MvHome'])
+  } finally {
+    unregisterPluginUi('test.ui.guard')
   }
 })
 

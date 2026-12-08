@@ -39,6 +39,7 @@ export const HOST_RESERVED_ROUTE_NAMES = new Set([
   'PluginStore',
   'About',
   'AuthCallback',
+  'AppAuthPassthrough',
 ])
 
 export function normalizeRoutePath(rawPath) {
