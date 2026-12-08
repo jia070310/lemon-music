@@ -8,7 +8,7 @@
   //   zipUrl                            — 必填，插件 zip 直链
   //   homepage                          — 可选
   "version": 1,
-  "updatedAt": "2026-12-08",
+  "updatedAt": "2026-12-09",
   "plugins": [
     {
       // 官方预置：播客（应用内也可一键启用）
@@ -42,8 +42,8 @@
     {
       "id": "community.online-sources",
       "name": "在线音源",
-      "version": "0.1.1",
-      "description": "复刻了老版本音源功能，包括音源导入，搜索、试听、下载。",
+      "version": "0.1.2",
+      "description": "复刻了老版本音源功能，包括音源导入，搜索、试听、下载。0.1.2 对齐落雪搜歌接口（QQ/网易/咪咕/酷狗）。",
       "capabilities": [
         "onlineSearch",
         "discover",
@@ -53,7 +53,7 @@
         "onlineSubsonic"
       ],
       "badge": "第三方功能包",
-      "zipUrl": ""
+      "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/community.online-sources.zip"
     }
   ]
 }
