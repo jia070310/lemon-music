@@ -38,6 +38,23 @@ export const GLOBAL_SETTING_KEYS = new Set([
   'backup.autoQuietMinutes',
 ])
 
+/** 服务端内部保留键（严禁通过对外设置接口读取或修改） */
+export const INTERNAL_SETTING_KEYS = new Set([
+  'stream_ticket_secret',
+])
+
+/** 仅限管理员或受控专用接口修改的用户级策略/路径管控键（禁止普通用户通过 PUT /api/settings 篡改） */
+export const ADMIN_ONLY_USER_SETTING_KEYS = new Set([
+  'paths.accessPolicy',
+  'download.pathPolicy',
+  'paths.mode',
+  'download.usePersonalSavePath',
+  'music.pathsPersonal',
+  'download.savePathPersonal',
+  'download.allowed',
+  'subsonic.roles',
+])
+
 /** 用户个人设置 */
 export const USER_SETTING_KEYS = new Set([
   'library.customPlaylists',
@@ -61,13 +78,6 @@ export const USER_SETTING_KEYS = new Set([
   'player.audioCacheEnabled',
   'player.audioCacheMaxMB',
   'playlist.remoteSyncDays',
-  'download.usePersonalSavePath',
-  'download.savePathPersonal',
-  'download.pathPolicy',
-  'download.allowed',
-  'paths.accessPolicy',
-  'paths.mode',
-  'music.pathsPersonal',
   'download.isUseOtherSource',
   'download.playlistBatchSize',
   'download.playlistIntervalHours',
@@ -86,8 +96,15 @@ export const USER_SETTING_KEYS = new Set([
   'subsonic.apiKey',
   'subsonic.credentials',
   'subsonic.playQueue',
-  'subsonic.roles',
 ])
+
+export function isInternalSettingKey(key) {
+  return INTERNAL_SETTING_KEYS.has(key)
+}
+
+export function isAdminOnlyUserSettingKey(key) {
+  return ADMIN_ONLY_USER_SETTING_KEYS.has(key)
+}
 
 export function isGlobalSettingKey(key) {
   return GLOBAL_SETTING_KEYS.has(key)
@@ -108,7 +125,10 @@ export function getGlobalSettings() {
   const db = getDB()
   const rows = db.prepare('SELECT key, value FROM settings').all()
   const settings = {}
-  for (const row of rows) settings[row.key] = row.value
+  for (const row of rows) {
+    if (INTERNAL_SETTING_KEYS.has(row.key)) continue
+    settings[row.key] = row.value
+  }
   return settings
 }
 
