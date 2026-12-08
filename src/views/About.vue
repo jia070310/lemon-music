@@ -595,14 +595,19 @@ const radioDocUrl = `${REPO_URL}/blob/main/docs/radio.md`
 const lemonApiDocsUrl = withBase('/api/docs')
 const openApiSpecUrl = withBase('/api/openapi.json')
 
-/** 群号 / 二维码：服务端每天从 GitHub README 拉取一次，缺省再回落 */
+/** 群号 / 二维码：服务端每天从 GitHub README 拉取一次，缺省再回落（站内图走 withBase，适配网关前缀） */
 const FALLBACK_QQ_GROUPS = [
-  { label: '1群', id: '1126326017', qrUrl: '/qq-group-qr.png', hasQr: true },
-  { label: '2群', id: '1104393408', qrUrl: '/qq-group-qr.png', hasQr: true },
+  { label: '1群', id: '1126326017', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
+  { label: '2群', id: '1104393408', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
 ]
 const FALLBACK_QQ_GROUP_NAME = '飞牛柠檬🍋muisc'
-const TIP_QR_LIGHT = '/tip-qr-light.png'
-const TIP_QR_DARK = '/tip-qr-dark.png'
+const TIP_QR_LIGHT = withBase('/tip-qr-light.png')
+const TIP_QR_DARK = withBase('/tip-qr-dark.png')
+
+function resolveCommunityQrUrl(raw, groupId) {
+  const fallback = `/api/about/community-qr?v=${encodeURIComponent(groupId || '')}`
+  return withBase(String(raw || fallback).trim() || fallback)
+}
 
 const communityName = computed(() => String(info.value?.community?.groupName || FALLBACK_QQ_GROUP_NAME))
 const qqGroups = computed(() => {
@@ -613,7 +618,7 @@ const qqGroups = computed(() => {
       .map((g, i) => ({
         label: String(g.label || `${i + 1}群`),
         id: String(g.id),
-        qrUrl: String(g.qrUrl || `/api/about/community-qr?v=${encodeURIComponent(g.id)}`),
+        qrUrl: resolveCommunityQrUrl(g.qrUrl, g.id),
         hasQr: Boolean(g.hasQr ?? true),
       }))
   }
@@ -623,7 +628,7 @@ const qqGroups = computed(() => {
     return [{
       label: 'QQ群',
       id: legacyId,
-      qrUrl: legacyQr || `/api/about/community-qr?v=${encodeURIComponent(legacyId)}`,
+      qrUrl: resolveCommunityQrUrl(legacyQr, legacyId),
       hasQr: true,
     }]
   }
