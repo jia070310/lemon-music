@@ -1,17 +1,22 @@
 import { getDB } from '../db.js'
 import { dedupeSameSongs, songDupKey } from './sameSong.js'
-import { emitPluginEvent, hasPluginEventListeners } from '../plugin/eventBus.js'
+import {
+  emitPluginEvent,
+  hasPluginEventListeners,
+  stripSensitiveUrlParams,
+} from '../plugin/eventBus.js'
 
 const FAVORITES_EVENT_ORIGINS = new Set(['user', 'subsonic', 'backup'])
 const FAVORITES_STRIP_FIELDS = new Set([
   'token',
   'ticket',
   'cookie',
-  'authToken',
+  'authtoken',
   'authorization',
   'url',
-  'streamUrl',
+  'streamurl',
 ])
+const FAVORITES_URL_FIELDS = new Set(['picUrl', 'img', 'cover', 'coverUrl', 'pic'])
 
 function favoriteItemKey(item) {
   if (!item || typeof item !== 'object') return ''
@@ -25,7 +30,11 @@ function sanitizeFavoriteItemForEvent(item) {
   if (!item || typeof item !== 'object') return item
   const out = {}
   for (const [k, v] of Object.entries(item)) {
-    if (FAVORITES_STRIP_FIELDS.has(k)) continue
+    if (FAVORITES_STRIP_FIELDS.has(k.toLowerCase())) continue
+    if (FAVORITES_URL_FIELDS.has(k) && typeof v === 'string') {
+      out[k] = stripSensitiveUrlParams(v)
+      continue
+    }
     out[k] = v
   }
   return out
