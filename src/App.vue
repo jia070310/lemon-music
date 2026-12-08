@@ -929,7 +929,9 @@ function toggleSidebar() {
   sidebarCollapsed.value = !sidebarCollapsed.value
   try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed.value ? '1' : '0') } catch {}
 }
-const isPublicPage = computed(() => ['Login', 'ChangeDefaultAccount', 'AuthCallback'].includes(route.name))
+const isPublicPage = computed(() => (
+  ['Login', 'ChangeDefaultAccount', 'AuthCallback', 'AppAuthPassthrough'].includes(route.name)
+))
 /** 本地已有 token 时先出壳+骨架，不等 /api/auth 回来再闪一下空白 */
 const showAppShell = computed(() => (
   !isPublicPage.value

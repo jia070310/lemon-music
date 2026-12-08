@@ -101,11 +101,11 @@
               <a
                 v-if="p.zipUrl"
                 class="btn-ghost btn-sm linkish"
-                :href="p.zipUrl"
+                :href="p.zipUrlGithub ? p.zipUrl : (p.zipUrlOrigin || p.zipUrl)"
                 target="_blank"
                 rel="noopener"
                 :title="p.zipUrlOrigin || p.zipUrl"
-              >加速下载</a>
+              >{{ p.zipUrlGithub ? '加速下载' : '下载' }}</a>
             </template>
             <p v-else class="text-muted tip">仅管理员可安装</p>
           </div>

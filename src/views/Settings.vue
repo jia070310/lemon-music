@@ -39,19 +39,19 @@
                   <span v-else>{{ accountAvatarInitial }}</span>
                 </div>
                 <div class="account-avatar-meta">
-                  <p class="account-block-desc">可点选预设，或上传 JPG / PNG / GIF / WebP（最大 2MB）。未设置时侧栏显示首字母。</p>
+                  <p class="account-block-desc">可点选预设，或上传 JPG / PNG / GIF / WebP（最大 2MB）。未设置时使用默认耳机图标。</p>
                   <div class="account-actions">
                     <button class="btn-sm" type="button" :disabled="avatarUploading" @click="triggerAvatarPick">
-                      {{ avatarUploading ? '处理中…' : (accountAvatarUrl ? '上传图片' : '上传头像') }}
+                      {{ avatarUploading ? '处理中…' : (currentAuthUser?.hasCustomAvatar ? '上传图片' : '上传头像') }}
                     </button>
                     <button
-                      v-if="accountAvatarUrl"
+                      v-if="currentAuthUser?.hasCustomAvatar"
                       class="btn-sm btn-danger"
                       type="button"
                       :disabled="avatarUploading"
                       @click="removeAccountAvatar"
                     >
-                      移除
+                      恢复默认
                     </button>
                   </div>
                   <input
@@ -546,14 +546,22 @@
               <div class="setting-item-info">
                 <div class="setting-item-label">共用音乐库路径</div>
                 <div class="setting-item-desc">
-                  {{ fnosAvailable ? '点击「选择文件夹」会调用系统文件管理器。' : '点击「添加路径」输入目录。' }}
+                  {{ fnosAvailable
+                    ? '优先用「选择文件夹」。若弹出空白页，请改用「手动输入」填写 NAS 绝对路径（如 /vol1/1000/…）。'
+                    : '点击「添加路径」输入目录。' }}
                 </div>
               </div>
-              <div class="setting-item-action">
+              <div class="setting-item-action paths-add-actions">
                 <button v-if="fnosAvailable" class="btn-primary btn-sm" @click="browseAddPath" :disabled="pickingFolder">
                   {{ pickingFolder ? '选择中...' : '选择文件夹' }}
                 </button>
-                <button v-else class="btn-primary btn-sm" @click="promptAddPath">添加路径</button>
+                <button
+                  class="btn-sm"
+                  :class="fnosAvailable ? 'btn-ghost' : 'btn-primary'"
+                  @click="promptAddPath"
+                >
+                  {{ fnosAvailable ? '手动输入' : '添加路径' }}
+                </button>
               </div>
             </div>
 
@@ -767,14 +775,22 @@
               <div class="setting-item-info">
                 <div class="setting-item-label">专属音乐库路径</div>
                 <div class="setting-item-desc">
-                  可添加一个或多个目录。{{ fnosAvailable ? '点击「选择文件夹」选择。' : '点击「添加路径」输入。' }}
+                  可添加一个或多个目录。{{ fnosAvailable
+                    ? '优先「选择文件夹」；空白页时用「手动输入」填绝对路径。'
+                    : '点击「添加路径」输入。' }}
                 </div>
               </div>
-              <div class="setting-item-action">
+              <div class="setting-item-action paths-add-actions">
                 <button v-if="fnosAvailable" class="btn-primary btn-sm" @click="browseAddPersonalPath" :disabled="pickingFolder">
                   {{ pickingFolder ? '选择中...' : '选择文件夹' }}
                 </button>
-                <button v-else class="btn-primary btn-sm" @click="promptAddPersonalPath">添加路径</button>
+                <button
+                  class="btn-sm"
+                  :class="fnosAvailable ? 'btn-ghost' : 'btn-primary'"
+                  @click="promptAddPersonalPath"
+                >
+                  {{ fnosAvailable ? '手动输入' : '添加路径' }}
+                </button>
               </div>
             </div>
             <div v-if="personalMusicPaths.length" class="path-list paths-inner">
@@ -3573,8 +3589,8 @@ async function removeAccountAvatar() {
   avatarUploading.value = true
   try {
     const res = await api.auth.deleteAvatar()
-    if (res.user) patchLocalUser({ ...res.user, avatarUrl: '', hasAvatar: false, avatarPreset: '' })
-    else patchLocalUser({ avatarUrl: '', hasAvatar: false, avatarPreset: '' })
+    if (res.user) patchLocalUser(res.user)
+    else patchLocalUser({ avatarUrl: '', hasAvatar: false, hasCustomAvatar: false, avatarPreset: 'lemon' })
     showToast('已移除头像', 'success')
   } catch (err) {
     showToast(err.message || '移除失败', 'error')
@@ -4625,7 +4641,16 @@ async function browseAddPath() {
     newPath.value = path
     await addPath(true)
   } catch (e) {
-    if (e.message && !e.message.includes('未选择')) showToast(e.message, 'error')
+    const msg = String(e?.message || '')
+    if (msg.includes('未选择')) return
+    // 直连端口 / 弹窗失败：自动改手动输入，避免卡在空白选目录页
+    if (/直连端口|弹窗|系统选目录|手动输入/i.test(msg)) {
+      showToast(msg, 'info')
+      pickingFolder.value = false
+      await promptAddPath()
+      return
+    }
+    if (msg) showToast(msg, 'error')
   } finally {
     pickingFolder.value = false
   }
@@ -4803,7 +4828,15 @@ async function browseAddPersonalPath() {
     newPath.value = path
     await addPersonalPath(true)
   } catch (e) {
-    if (e.message && !e.message.includes('未选择')) showToast(e.message, 'error')
+    const msg = String(e?.message || '')
+    if (msg.includes('未选择')) return
+    if (/直连端口|弹窗|系统选目录|手动输入/i.test(msg)) {
+      showToast(msg, 'info')
+      pickingFolder.value = false
+      await promptAddPersonalPath()
+      return
+    }
+    if (msg) showToast(msg, 'error')
   } finally {
     pickingFolder.value = false
   }
@@ -4869,7 +4902,15 @@ async function browseDownloadPath() {
     if (!path) return
     await applySharedDownloadPath(path, true)
   } catch (e) {
-    if (e.message && !e.message.includes('未选择')) showToast(e.message, 'error')
+    const msg = String(e?.message || '')
+    if (msg.includes('未选择')) return
+    if (/直连端口|弹窗|系统选目录|手动输入/i.test(msg)) {
+      showToast(msg, 'info')
+      pickingFolder.value = false
+      await promptEditSharedDownload()
+      return
+    }
+    if (msg) showToast(msg, 'error')
   } finally {
     pickingFolder.value = false
   }
@@ -4910,7 +4951,15 @@ async function browsePersonalDownloadPath() {
     if (!path) return
     await applyPersonalDownloadPath(path, true)
   } catch (e) {
-    if (e.message && !e.message.includes('未选择')) showToast(e.message, 'error')
+    const msg = String(e?.message || '')
+    if (msg.includes('未选择')) return
+    if (/直连端口|弹窗|系统选目录|手动输入/i.test(msg)) {
+      showToast(msg, 'info')
+      pickingFolder.value = false
+      await promptEditPersonalDownload()
+      return
+    }
+    if (msg) showToast(msg, 'error')
   } finally {
     pickingFolder.value = false
   }
@@ -6266,6 +6315,11 @@ function showToast(text, type = 'info') {
   display: flex;
   align-items: center;
   align-self: center;
+}
+.setting-item.setting-item-flat .setting-item-action.paths-add-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
 }
 .setting-item.setting-item-flat .setting-item-action .app-select,
 .setting-item.setting-item-flat .setting-item-action .btn-sm {

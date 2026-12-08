@@ -45,6 +45,13 @@ const routes = [
   { path: '/plugins', name: 'PluginStore', component: () => import('./views/PluginStore.vue') },
   { path: '/about', name: 'About', component: () => import('./views/About.vue') },
   { path: '/auth-callback', name: 'AuthCallback', component: () => import('./views/AuthCallback.vue'), meta: { public: true } },
+  // 飞牛系统选目录误落到本应用 SPA 时的说明页（含 /app/lemon-music/app-auth/…）
+  {
+    path: '/app-auth/:method?',
+    name: 'AppAuthPassthrough',
+    component: () => import('./views/AppAuthPassthrough.vue'),
+    meta: { public: true, hideChrome: true },
+  },
 ]
 
 export const router = createRouter({
