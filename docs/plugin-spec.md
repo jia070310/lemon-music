@@ -279,7 +279,7 @@ export async function deactivate() {
    - `library.favorites.changed`（需 `events.library` 权限）：`setLibraryUserData` 写入 `library.favorites` 且存在增删变化时触发，载荷 `{ userId, origin: 'user' | 'subsonic' | 'backup', added, removed, timestamp }`（插件可按 `origin === 'backup'` 跳过备份恢复批量事件）。
 2. **受控宿主服务 `api.services`**：
    - `checkTrackExistsInLibrary(userId, { name, singer, album })`（需 `library.read` 权限）：复用宿主同曲索引与目录查重逻辑，结果严格收敛在目标用户可访问目录内。
-   - `enqueueDownload(userId, track, opts)`（需 `download.enqueue` 权限）：强制校验 `onlineDownload` 能力、`isDownloadAllowedForUser`、平台启用状态、激活音源及 `download.pathPolicy` / 用户目录边界，禁止覆盖写盘到越权路径。
+   - `enqueueDownload(userId, track, opts)`（需 `download.enqueue` 权限）：强制校验 `onlineDownload` 能力、`isDownloadAllowedForUser`、平台启用状态、激活音源及 `download.pathPolicy` / 用户目录边界，禁止指定 `replacePath` 或强制覆写本地文件。
 
 ### 6.5 前端门控与路由命名安全
 

@@ -11,6 +11,51 @@ export const PLUGIN_EVENT_PERMISSIONS = Object.freeze({
   'library.favorites.changed': 'events.library',
 })
 
+const SENSITIVE_URL_QUERY_KEYS = new Set([
+  'ticket',
+  'token',
+  'cookie',
+  'auth',
+  'authtoken',
+  'session',
+  'authorization',
+  'password',
+  'passwd',
+  'pwd',
+  'secret',
+  'access_token',
+  'apikey',
+  'api_key',
+])
+
+/**
+ * 剥离插件事件载荷 URL 中的内嵌凭据（username/password）与敏感查询参数。
+ * 仅保留站内相对路径（/path）与 http(s) URL。
+ */
+export function stripSensitiveUrlParams(rawUrl) {
+  const s = String(rawUrl || '').trim()
+  if (!s) return ''
+  try {
+    const isRel = s.startsWith('/') && !s.startsWith('//')
+    const u = new URL(s, 'https://lemon.local')
+    u.username = ''
+    u.password = ''
+    for (const key of [...u.searchParams.keys()]) {
+      if (SENSITIVE_URL_QUERY_KEYS.has(key.toLowerCase())) {
+        u.searchParams.delete(key)
+      }
+    }
+    if (isRel) {
+      const qs = u.searchParams.toString()
+      return qs ? `${u.pathname}?${qs}` : u.pathname
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    return u.toString()
+  } catch {
+    return ''
+  }
+}
+
 /** @type {Map<string, Set<{ pluginId: string, handler: Function }>>} */
 const listenersByEvent = new Map()
 /** @type {Map<string, Set<{ eventName: string, entry: { pluginId: string, handler: Function } }>>} */

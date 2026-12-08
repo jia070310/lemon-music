@@ -31,7 +31,11 @@ import { ensureSmoothPlayAac, canSmoothOrRepairTranscode, warmSmoothPlayAac } fr
 import { m4aNeedsBrowserTranscode } from '../utils/audioFormat.js'
 import { assertPluginCapability } from '../plugin/guards.js'
 import { hasCapability } from '../plugin/capabilityRegistry.js'
-import { emitPluginEvent, hasPluginEventListeners } from '../plugin/eventBus.js'
+import {
+  emitPluginEvent,
+  hasPluginEventListeners,
+  stripSensitiveUrlParams,
+} from '../plugin/eventBus.js'
 import { ensureDlnaPlayMp3 } from '../utils/dlnaTranscode.js'
 import {
   getDlnaCastSlot,
@@ -358,38 +362,6 @@ playRouter.post('/ticket', (req, res) => {
     res.status(500).json({ error: e.message || '签发失败' })
   }
 })
-
-const SENSITIVE_QUERY_KEYS = new Set([
-  'ticket',
-  'token',
-  'cookie',
-  'auth',
-  'authtoken',
-  'session',
-  'authorization',
-])
-
-function stripSensitiveUrlParams(rawUrl) {
-  const s = String(rawUrl || '').trim()
-  if (!s) return ''
-  try {
-    const isRel = s.startsWith('/')
-    const u = new URL(s, 'http://lemon.local')
-    for (const key of [...u.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
-        u.searchParams.delete(key)
-      }
-    }
-    if (isRel) {
-      const qs = u.searchParams.toString()
-      return qs ? `${u.pathname}?${qs}` : u.pathname
-    }
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
-    return u.toString()
-  } catch {
-    return ''
-  }
-}
 
 function inferPlayResolvedMimeType(rel, extra = {}, quality = '') {
   if (extra?.local) {

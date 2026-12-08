@@ -580,7 +580,7 @@ test('play.resolved: POST /api/play/url 成功返回后异步触发且严格不�
       await new Promise((r) => server.close(r))
     }
 
-    // 额外验证在线流 payload 构造也剥离了上游签名 URL
+    // 额外验证在线流 payload 构造也剥离了上游签名 URL 与封面内嵌凭据
     const onlinePayload = buildPlayResolvedPayload(
       {
         user: { id: userA.id },
@@ -590,7 +590,7 @@ test('play.resolved: POST /api/play/url 成功返回后异步触发且严格不�
           name: '七里香',
           singer: '周杰伦',
           quality: 'flac',
-          picUrl: 'https://img.example.com/a.jpg?token=SECRET_IMG_TOKEN&w=300',
+          picUrl: 'https://alice:SUPER_PASS_777@img.example.com/a.jpg?token=SECRET_IMG_TOKEN&w=300',
         },
       },
       {
@@ -601,7 +601,28 @@ test('play.resolved: POST /api/play/url 成功返回后异步触发且严格不�
     assert.equal(onlinePayload.local, false)
     assert.equal(onlinePayload.quality, 'flac')
     assert.equal(onlinePayload.mimeType, 'audio/flac')
-    assert.doesNotMatch(JSON.stringify(onlinePayload), /SECRET_IMG_TOKEN|cdn\.example\.com|ticket=|token=/i)
+    assert.equal(onlinePayload.track.picUrl, 'https://img.example.com/a.jpg?w=300')
+    assert.doesNotMatch(
+      JSON.stringify(onlinePayload),
+      /alice|SUPER_PASS_777|SECRET_IMG_TOKEN|cdn\.example\.com|ticket=|token=/i,
+    )
+
+    // 协议相对 URL 同样剥离内嵌凭据与敏感查询参数
+    const protoRelPayload = buildPlayResolvedPayload(
+      {
+        user: { id: userA.id },
+        body: {
+          songId: '12346',
+          source: 'wy',
+          name: '东风破',
+          singer: '周杰伦',
+          picUrl: '//bob:PASS_888@img.example.com/b.jpg?ticket=LEAK_PROTO&size=200',
+        },
+      },
+      { rel: '', extra: {} },
+    )
+    assert.equal(protoRelPayload.track.picUrl, 'https://img.example.com/b.jpg?size=200')
+    assert.doesNotMatch(JSON.stringify(protoRelPayload), /bob|PASS_888|LEAK_PROTO|ticket=/i)
   } finally {
     unsub()
   }
@@ -614,10 +635,19 @@ test('library.favorites.changed: 按需计算 diff、透传 origin (user/subsoni
   })
 
   try {
-    // 1. 用户新增收藏 -> origin: 'user'
+    // 1. 用户新增收藏 -> origin: 'user'（同时验证 picUrl/img 敏感查询参数与内嵌凭据剥离）
     setLibraryUserData(userA.id, {
       favorites: [
-        { id: 'wy:1', name: '稻香', singer: '周杰伦', source: 'wy', token: 'SHOULD_STRIP', ticket: 'NO_LEAK' },
+        {
+          id: 'wy:1',
+          name: '稻香',
+          singer: '周杰伦',
+          source: 'wy',
+          token: 'SHOULD_STRIP',
+          ticket: 'NO_LEAK',
+          picUrl: 'https://favuser:FAV_PASS_999@img.example.com/c.jpg?token=FAV_IMG_TOKEN&w=200',
+          img: '/api/tag/cover?path=a.flac&ticket=FAV_REL_TICKET&cookie=SID123',
+        },
       ],
     }, { origin: 'user' })
     await delay(25)
@@ -629,6 +659,12 @@ test('library.favorites.changed: 按需计算 diff、透传 origin (user/subsoni
     assert.equal(events[0].added[0].name, '稻香')
     assert.equal('token' in events[0].added[0], false)
     assert.equal('ticket' in events[0].added[0], false)
+    assert.equal(events[0].added[0].picUrl, 'https://img.example.com/c.jpg?w=200')
+    assert.equal(events[0].added[0].img, '/api/tag/cover?path=a.flac')
+    assert.doesNotMatch(
+      JSON.stringify(events[0]),
+      /favuser|FAV_PASS_999|FAV_IMG_TOKEN|FAV_REL_TICKET|SID123|SHOULD_STRIP|NO_LEAK/i,
+    )
 
     // 2. 相同列表再次写入 -> 无 diff，不应触发事件
     setLibraryUserData(userA.id, {
@@ -781,6 +817,22 @@ globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
       ),
       (err) => err?.code === 'DOWNLOAD_PATH_FORBIDDEN',
     )
+    // 即使 replacePath 位于当前用户自己的合法下载目录内，也必须一律禁止（防 download.js 重新激活 forceOverwrite）
+    await assert.rejects(
+      () => fullServices.enqueueDownload(
+        userA.id,
+        { name: '兰亭序', singer: '周杰伦', source: 'wy', replacePath: existingTrackFile },
+      ),
+      (err) => err?.code === 'DOWNLOAD_PATH_FORBIDDEN',
+    )
+    await assert.rejects(
+      () => fullServices.enqueueDownload(
+        userA.id,
+        { name: '兰亭序', singer: '周杰伦', source: 'wy' },
+        { replacePath: existingTrackFile },
+      ),
+      (err) => err?.code === 'DOWNLOAD_PATH_FORBIDDEN',
+    )
 
     // 7. skipIfExists 去重短路
     const skippedRes = await fullServices.enqueueDownload(
@@ -812,6 +864,7 @@ globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
     assert.equal(okRes.pathMode, 'personal')
     assert.equal(enqueuedCalls.length, 1)
     assert.equal(enqueuedCalls[0].uid, userA.id)
+    assert.equal(enqueuedCalls[0].tasks[0].replacePath, '')
     assert.equal(enqueuedCalls[0].tasks[0].forceOverwrite, false)
     assert.equal(enqueuedCalls[0].tasks[0].listName, '边听边存')
     assert.equal(enqueuedCalls[0].tasks[0].batchId, 'plugin:p.tee.save')

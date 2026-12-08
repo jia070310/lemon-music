@@ -99,21 +99,16 @@ function assertDownloadPathBoundary(userId, track = {}, opts = {}) {
 
   const rawReplacePath = String(opts?.replacePath ?? track?.replacePath ?? '').trim()
   if (rawReplacePath) {
-    const allowedByUser = isAllowedMediaPath(rawReplacePath, { allowMissing: true, userId })
-    const insideSaveRoot = isPathInsideDir(rawReplacePath, effectiveSavePath)
-    if (!allowedByUser || !insideSaveRoot) {
-      throw Object.assign(new Error('替换目标路径超出当前用户的允许目录边界'), {
-        code: 'DOWNLOAD_PATH_FORBIDDEN',
-        pathPolicy: saveInfo.pathPolicy,
-      })
-    }
+    throw Object.assign(new Error('插件下载入队禁止指定 replacePath 覆盖已有本地文件'), {
+      code: 'DOWNLOAD_PATH_FORBIDDEN',
+      pathPolicy: saveInfo.pathPolicy,
+    })
   }
 
   return {
     saveInfo,
     effectiveSavePath,
     safeListName: rawListName ? sanitizePathSegment(rawListName) : '',
-    safeReplacePath: rawReplacePath,
   }
 }
 
@@ -202,7 +197,7 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
       })
     }
 
-    const { saveInfo, safeListName, safeReplacePath } = assertDownloadPathBoundary(user.id, track, opts)
+    const { saveInfo, safeListName } = assertDownloadPathBoundary(user.id, track, opts)
 
     if (opts?.skipIfExists) {
       const check = checkExistsForUser(user.id, {
@@ -258,7 +253,8 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
       year: String(track.year || '').trim(),
       genre: String(track.genre || '').trim(),
       listName: safeListName,
-      replacePath: safeReplacePath,
+      // 严禁透传 replacePath，避免 download.js 重新激活 forceOverwrite 覆盖本地文件
+      replacePath: '',
       // 插件不得强制覆写任意本地文件
       forceOverwrite: false,
       keepOriginal: Boolean(opts?.keepOriginal),
