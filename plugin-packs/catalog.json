@@ -30,6 +30,23 @@
       "capabilities": ["radio"],
       "badge": "官方预置",
       "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/lemon.radio.zip"
+    },
+    {
+      // 第三方功能包：音源插件
+      "id": "community.online-sources",
+      "name": "在线音源",
+      "version": "0.1.1",
+      "description": "复刻了老版本音源功能，包括音源导入，搜索 试听 下载",
+      "capabilities": [
+      "onlineSearch",
+      "discover",
+      "playUrlResolve",
+      "onlineDownload",
+      "sourceManage",
+      "onlineSubsonic"
+    ],
+      "badge": "第三方功能包",
+      "zipUrl": "https://www.yuand.my:17360/down/KVjcTLhsO9oe.zip"
     }
   ]
 }
