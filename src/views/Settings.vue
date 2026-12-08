@@ -414,11 +414,11 @@
             <div v-else class="paths-inner">
               <div class="summary-row">
                 <span class="summary-key">音乐库</span>
-                <code class="summary-val">{{ mountInfo?.music?.host || (pathsRuntimeIsContainer ? '/music' : '未设置') }}</code>
+                <code class="summary-val">{{ formatMountHost(mountInfo?.music) || (pathsRuntimeIsContainer ? '/music' : '未设置') }}</code>
               </div>
               <div class="summary-row">
                 <span class="summary-key">下载</span>
-                <code class="summary-val">{{ mountInfo?.downloads?.host || (pathsRuntimeIsContainer ? '/downloads' : '未设置') }}</code>
+                <code class="summary-val">{{ formatMountHost(mountInfo?.downloads) || (pathsRuntimeIsContainer ? '/downloads' : '未设置') }}</code>
               </div>
               <div class="summary-row" v-if="mountProbeText">
                 <span class="summary-key">探测</span>
@@ -2037,6 +2037,7 @@ import {
   buildLemonAmcfyMediaDeepLinks,
 } from '../utils/amcfyDeepLink.js'
 import { canPickFolder, pickFolder } from '../utils/fnos.js'
+import { formatMountHost, normalizeFsPath } from '../utils/pathNormalize.js'
 import { appAlert, appConfirm, appPrompt } from '../stores/appDialog.js'
 import { applyTheme, theme as currentTheme, THEME_KEY, COLOR_SCHEME_KEY, CUSTOM_COLOR_KEY, COLOR_SCHEME_OPTIONS, applyColorScheme, setCustomColor, normalizeHex, colorScheme as currentColorScheme, customColor as currentCustomColor } from '../utils/theme.js'
 import {
@@ -4636,8 +4637,11 @@ async function promptAddPath() {
 async function browseAddPath() {
   pickingFolder.value = true
   try {
-    const path = await pickFolder({ title: '选择音乐文件夹' })
-    if (!path) return
+    const path = normalizeFsPath(await pickFolder({ title: '选择音乐文件夹' }))
+    if (!path) {
+      showToast('未拿到有效文件夹路径，请重选或改用手动输入', 'info')
+      return
+    }
     newPath.value = path
     await addPath(true)
   } catch (e) {

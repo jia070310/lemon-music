@@ -145,8 +145,10 @@ function fallbackCustomParametersFromDisk() {
     const mountsPath = path.join(base, 'config', 'mounts.json')
     if (fs.existsSync(mountsPath)) {
       const mounts = JSON.parse(fs.readFileSync(mountsPath, 'utf8'))
-      push('wizard_music_path', mounts?.music || mounts?.musicPath || mounts?.music_path)
-      push('wizard_downloads_path', mounts?.downloads || mounts?.downloadsPath || mounts?.downloads_path)
+      const musicPath = mounts?.music?.host || mounts?.music?.path || mounts?.music || mounts?.musicPath || mounts?.music_path
+      const downloadsPath = mounts?.downloads?.host || mounts?.downloads?.path || mounts?.downloads || mounts?.downloadsPath || mounts?.downloads_path
+      push('wizard_music_path', typeof musicPath === 'object' ? (musicPath?.path || musicPath?.host || '') : musicPath)
+      push('wizard_downloads_path', typeof downloadsPath === 'object' ? (downloadsPath?.path || downloadsPath?.host || '') : downloadsPath)
     }
     const accessible = path.join(base, 'accessible_paths')
     if (fs.existsSync(accessible)) {

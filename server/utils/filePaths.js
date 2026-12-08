@@ -40,6 +40,68 @@ function getMountsFile() {
   return path.join(getConfigRoot(), 'mounts.json')
 }
 
+/**
+ * 飞牛/Trim 有时把路径弄成对象（{ path } / { host }）或字面量 "[object Object]"。
+ * 统一抽成可用的绝对路径字符串。
+ */
+export function normalizeFsPath(value, depth = 0) {
+  if (depth > 5 || value == null) return ''
+  if (typeof value === 'string') {
+    const s = value.trim()
+    if (!s || s === '[object Object]') return ''
+    if (
+      (s.startsWith('{') && s.endsWith('}'))
+      || (s.startsWith('[') && s.endsWith(']'))
+    ) {
+      try {
+        return normalizeFsPath(JSON.parse(s), depth + 1)
+      } catch {
+        return s
+      }
+    }
+    return s
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value)
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const got = normalizeFsPath(item, depth + 1)
+      if (got) return got
+    }
+    return ''
+  }
+  if (typeof value === 'object') {
+    for (const key of ['path', 'filePath', 'dirPath', 'realpath', 'realPath', 'uri', 'value']) {
+      if (value[key] != null) {
+        const got = normalizeFsPath(value[key], depth + 1)
+        if (got) return got
+      }
+    }
+    if (value.host != null) {
+      const got = normalizeFsPath(value.host, depth + 1)
+      if (got) return got
+    }
+    if (value.container != null) {
+      const got = normalizeFsPath(value.container, depth + 1)
+      if (got) return got
+    }
+  }
+  return ''
+}
+
+function normalizeMountEntry(entry) {
+  if (!entry) return null
+  if (typeof entry === 'string') {
+    const p = normalizeFsPath(entry)
+    return p ? { host: p, container: p } : null
+  }
+  const host = normalizeFsPath(entry.host) || normalizeFsPath(entry)
+  const container = normalizeFsPath(entry.container) || host
+  if (!host && !container) return null
+  return { host: host || container, container: container || host }
+}
+
 /** 原生 FPK：DOWNLOAD_PATH 指向本机目录，不再使用容器内 /music 挂载 */
 export function isNativeHostMode() {
   if (process.env.LEMON_NATIVE === '1') return true
@@ -122,15 +184,22 @@ function loadMountMap() {
     mounts = JSON.parse(fs.readFileSync(getMountsFile(), 'utf8'))
   } catch {}
 
-  const musicHost = process.env.MUSIC_HOST_PATH || ''
-  const downloadsHost = process.env.DOWNLOADS_HOST_PATH || ''
-  const downloadPath = process.env.DOWNLOAD_PATH || ''
+  // 纠正 mounts.json 里被写成对象 / "[object Object]" 的 host
+  if (mounts && typeof mounts === 'object') {
+    mounts.music = normalizeMountEntry(mounts.music)
+    mounts.downloads = normalizeMountEntry(mounts.downloads)
+  }
+
+  const musicHost = normalizeFsPath(process.env.MUSIC_HOST_PATH)
+  const downloadsHost = normalizeFsPath(process.env.DOWNLOADS_HOST_PATH)
+  const downloadPath = normalizeFsPath(process.env.DOWNLOAD_PATH)
 
   if (isNativeHostMode()) {
     // 原生：展示用「本机路径」，不再伪造 /music 容器映射
     mounts = mounts || {}
     const music = musicHost || (downloadPath && downloadPath !== DEFAULT_DOWNLOAD_DIR ? downloadPath : '')
-    const downloads = downloadsHost || ''
+      || normalizeFsPath(mounts.music?.host)
+    const downloads = downloadsHost || normalizeFsPath(mounts.downloads?.host)
     if (music) mounts.music = { host: music, container: music }
     if (downloads) mounts.downloads = { host: downloads, container: downloads }
     return mounts.music || mounts.downloads ? mounts : null
@@ -145,8 +214,8 @@ function loadMountMap() {
   const inferred = inferMountsFromProc()
   if (inferred) {
     mounts = mounts || {}
-    if (!mounts.music && inferred.music) mounts.music = inferred.music
-    if (!mounts.downloads && inferred.downloads) mounts.downloads = inferred.downloads
+    if (!mounts.music && inferred.music) mounts.music = normalizeMountEntry(inferred.music)
+    if (!mounts.downloads && inferred.downloads) mounts.downloads = normalizeMountEntry(inferred.downloads)
   }
 
   if (!isNativeHostMode()) {
@@ -163,6 +232,11 @@ function loadMountMap() {
         container: DEFAULT_DOWNLOAD_DIR,
       }
     }
+  }
+
+  if (mounts) {
+    mounts.music = normalizeMountEntry(mounts.music)
+    mounts.downloads = normalizeMountEntry(mounts.downloads)
   }
 
   return mounts && (mounts.music || mounts.downloads) ? mounts : null
@@ -182,8 +256,8 @@ export function resolveReal(p) {
 
 /** 规范化应用内路径：Docker 下转到 /music；原生下转到本机路径并去重别名 */
 export function mapToContainerPath(inputPath) {
-  const p = (inputPath || '').trim()
-  if (!p) return p
+  const p = normalizeFsPath(inputPath)
+  if (!p) return ''
   const mounts = loadMountMap()
 
   if (isNativeHostMode()) {
@@ -223,8 +297,8 @@ export function getMountInfo() {
   const mounts = loadMountMap()
   if (!mounts) return null
   return {
-    music: mounts.music || null,
-    downloads: mounts.downloads || null,
+    music: normalizeMountEntry(mounts.music),
+    downloads: normalizeMountEntry(mounts.downloads),
     native: isNativeHostMode(),
   }
 }
@@ -365,8 +439,9 @@ function dedupePaths(paths) {
 }
 
 function validateDirectoryPath(dirPath, { fromPicker = false } = {}) {
-  const raw = (dirPath || '').trim()
-  const p = mapToContainerPath(raw)
+  const raw = normalizeFsPath(dirPath)
+  if (!raw) throw new Error('请提供路径')
+  const p = mapToContainerPath(raw) || raw
   if (!p) throw new Error('请提供路径')
   if (!fromPicker && !fs.existsSync(p)) {
     const musicRoot = getDefaultMusicPath()
@@ -992,9 +1067,13 @@ function getAuthorizedPathsFromEnv() {
   if (!raw) return []
   try {
     const parsed = JSON.parse(raw)
-    if (Array.isArray(parsed)) return parsed.filter(Boolean)
+    if (Array.isArray(parsed)) {
+      return parsed.map((item) => normalizeFsPath(item)).filter(Boolean)
+    }
+    const one = normalizeFsPath(parsed)
+    if (one) return [one]
   } catch {}
-  return raw.split(':').map(s => s.trim()).filter(Boolean)
+  return raw.split(':').map((s) => normalizeFsPath(s)).filter(Boolean)
 }
 
 function isAuthorizedPath(dirPath) {
@@ -1011,11 +1090,17 @@ export function getSetupStatus() {
   const readablePaths = paths.filter((p) => fs.existsSync(p))
   const native = isNativeHostMode()
   const isContainer = isContainerRuntime()
+  const mountInfo = getMountInfo()
   const musicPath = native
-    ? (process.env.MUSIC_HOST_PATH || process.env.DOWNLOAD_PATH || '')
+    ? (normalizeFsPath(process.env.MUSIC_HOST_PATH)
+      || normalizeFsPath(process.env.DOWNLOAD_PATH)
+      || normalizeFsPath(mountInfo?.music?.host)
+      || '')
     : DEFAULT_MUSIC_DIR
   const downloadsPath = native
-    ? (process.env.DOWNLOADS_HOST_PATH || '')
+    ? (normalizeFsPath(process.env.DOWNLOADS_HOST_PATH)
+      || normalizeFsPath(mountInfo?.downloads?.host)
+      || '')
     : DEFAULT_DOWNLOAD_DIR
   const musicProbe = musicPath && fs.existsSync(musicPath) ? probeDir(musicPath) : null
   const downloadsProbe = downloadsPath && fs.existsSync(downloadsPath) ? probeDir(downloadsPath) : null
@@ -1029,13 +1114,13 @@ export function getSetupStatus() {
     downloadsMounted: Boolean(downloadsProbe?.exists),
     filePathsConfigured: readablePaths.length > 0,
     readablePaths,
-    mountInfo: getMountInfo(),
+    mountInfo,
     isContainer,
     native,
     musicProbe,
     downloadsProbe,
     mountLooksEmpty: Boolean(
-      musicProbe?.readable && musicProbe.entryCount === 0 && getMountInfo()?.music?.host
+      musicProbe?.readable && musicProbe.entryCount === 0 && mountInfo?.music?.host
     ),
   }
 }

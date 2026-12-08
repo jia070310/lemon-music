@@ -84,8 +84,40 @@ parse_accessible_paths() {
   fi
 
   if echo "${raw}" | grep -q '^\['; then
-    auth_music="$(echo "${raw}" | sed -n 's/.*"\([^"]*\)".*/\1/p' | sed -n '1p')"
-    auth_downloads="$(echo "${raw}" | sed -n 's/.*"\([^"]*\)".*/\1/p' | sed -n '2p')"
+    # 兼容 [" /path "] 与 [{ "path": "/path" }]；优先用 node 解析
+    if command -v node >/dev/null 2>&1; then
+      auth_music="$(PATH_JSON="${raw}" node -e '
+        try {
+          const a = JSON.parse(process.env.PATH_JSON || "[]");
+          const pick = (x) => {
+            if (!x) return "";
+            if (typeof x === "string") return x.trim();
+            if (typeof x === "object") return String(x.path || x.host || x.filePath || x.dirPath || "").trim();
+            return "";
+          };
+          const list = Array.isArray(a) ? a : [a];
+          process.stdout.write(pick(list[0]) || "");
+        } catch { process.stdout.write(""); }
+      ' 2>/dev/null || true)"
+      auth_downloads="$(PATH_JSON="${raw}" node -e '
+        try {
+          const a = JSON.parse(process.env.PATH_JSON || "[]");
+          const pick = (x) => {
+            if (!x) return "";
+            if (typeof x === "string") return x.trim();
+            if (typeof x === "object") return String(x.path || x.host || x.filePath || x.dirPath || "").trim();
+            return "";
+          };
+          const list = Array.isArray(a) ? a : [a];
+          process.stdout.write(pick(list[1]) || pick(list[0]) || "");
+        } catch { process.stdout.write(""); }
+      ' 2>/dev/null || true)"
+    fi
+    if [ -z "${auth_music}" ]; then
+      # 回退：抓取形如 /vol… 的路径片段
+      auth_music="$(echo "${raw}" | grep -oE '/vol[^"[:space:],}]+' | sed -n '1p')"
+      auth_downloads="$(echo "${raw}" | grep -oE '/vol[^"[:space:],}]+' | sed -n '2p')"
+    fi
   else
     auth_music="${raw%%:*}"
     if [ "${raw}" != "${auth_music}" ]; then

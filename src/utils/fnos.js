@@ -1,7 +1,25 @@
 import { TrimApp } from '@trimjs/web-app'
+import { normalizeFsPath } from './pathNormalize.js'
 
 const APP_NAME = 'lemon-music'
 const AUTH_MSG = 'lemon-music:auth-result'
+
+function firstPickedPath(payload) {
+  if (payload == null) return ''
+  if (Array.isArray(payload)) {
+    for (const item of payload) {
+      const got = normalizeFsPath(item)
+      if (got) return got
+    }
+    return ''
+  }
+  if (typeof payload === 'object') {
+    if (Array.isArray(payload.path)) return firstPickedPath(payload.path)
+    if (Array.isArray(payload.data)) return firstPickedPath(payload.data)
+    if (Array.isArray(payload.paths)) return firstPickedPath(payload.paths)
+  }
+  return normalizeFsPath(payload)
+}
 
 let trimApp = null
 
@@ -81,9 +99,12 @@ function waitAuthResult() {
       clearTimeout(timer)
       window.removeEventListener('message', onMessage)
       const result = event.data.result
-      if (result?.status === 'success' && result?.path?.length) {
-        resolve(result.path[0])
-        return
+      if (result?.status === 'success') {
+        const picked = firstPickedPath(result.path) || firstPickedPath(result.data) || firstPickedPath(result)
+        if (picked) {
+          resolve(picked)
+          return
+        }
       }
       if (result?.status === 'cancel') {
         reject(new Error('未选择文件夹'))
@@ -137,9 +158,7 @@ export async function pickFolder(options = {}) {
   // 桌面内嵌：直接调系统选文件夹窗口
   if (app.isWeb && !app.isStandaloneWeb) {
     const result = await app.pickUserFile(pickerParams)
-    const paths = result?.data
-    if (Array.isArray(paths) && paths.length) return paths[0]
-    return null
+    return firstPickedPath(result?.data) || firstPickedPath(result) || null
   }
 
   // 独立浏览器：必须有飞牛网关的 /app-auth；直连应用端口会变成空白 SPA
@@ -151,18 +170,30 @@ export async function pickFolder(options = {}) {
     const redirectUri = getAuthCallbackUri()
     const state = `pick-${Date.now()}`
     const pending = waitAuthResult()
-    const authUrl = buildPickUserFileAuthUrl({
-      redirectUri,
-      state,
-      title: pickerParams.title,
-      sidebarGroup: pickerParams.sidebarGroup,
-    })
+    // 优先走 SDK 构造 URL，兼容宿主对 app-auth 参数的变更
+    let authUrl = ''
+    try {
+      if (typeof app.buildAppAuthUrl === 'function') {
+        authUrl = await app.buildAppAuthUrl('pickUserFile', {
+          ...pickerParams,
+          appName: APP_NAME,
+          redirectUri,
+          state,
+        })
+      }
+    } catch {}
+    if (!authUrl) {
+      authUrl = buildPickUserFileAuthUrl({
+        redirectUri,
+        state,
+        title: pickerParams.title,
+        sidebarGroup: pickerParams.sidebarGroup,
+      })
+    }
     openAuthPickerWindow(authUrl)
     return pending
   }
 
   const result = await app.pickUserFile(pickerParams)
-  const paths = result?.data
-  if (Array.isArray(paths) && paths.length) return paths[0]
-  return null
+  return firstPickedPath(result?.data) || firstPickedPath(result) || null
 }
