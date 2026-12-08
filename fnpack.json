@@ -36,23 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.17.28": {
-          "changelog": "紧急修复 bug",
-          "updated_at": "2026-11-25T16:10:51+08:00",
-          "os_min_version": "1.1.8",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.17.28/lemon-music-1.2.17.28-x86.fpk",
-              "sha256": "e792aacd23dc42196660dbbd040bbcff908fdbeda92d4c2c04ae58d019c61e45",
-              "size": 6480353
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.17.28/lemon-music-1.2.17.28-arm.fpk",
-              "sha256": "ed316be80c6916435ad23b7cb8e7615dac041b1670c16abf26814b13700b474e",
-              "size": 6480357
-            }
-          }
-        },
         "1.2.17.29": {
           "changelog": "相对 **v1.2.17.28** 以来的更新与修复。；网络电台；新增拟物收音机、我的电台、公共目录（热门 / 国内 / 换一批）；公共目录热门与国内后台预载 + 本地缓存秒开；LCD 调谐状态、信号徽章与暗黑对比度优化；Subsonic / OpenSubsonic：`radioBrowser` 公共目录与搜索；收藏 / 歌单 / 电台与 Web 同步；公共台支持 `offset` 换页",
           "updated_at": "2026-11-30T00:42:59+08:00",
@@ -237,6 +220,23 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.28/lemon-music-1.2.28-arm.fpk",
               "sha256": "1202acdb5cd4c28a6db5ac8d5d16258f9290f0b0be331305b05e37ce5d28943e",
               "size": 6940769
+            }
+          }
+        },
+        "1.2.29": {
+          "changelog": "本版重点；飞牛路径选择：网关 `/app-auth` 与直连 `:7983` 兜底；设置支持手动输入目录；默认头像改为透明耳机图标；未设置头像时使用该默认图；在线插件安装：仅 GitHub 链接才套加速器，其它直链接直连；插件商店目录更新（保留官方播客/电台，新增社区插件条目）；安装包",
+          "updated_at": "2026-12-08T21:23:10+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.29/lemon-music-1.2.29-x86.fpk",
+              "sha256": "750c93f021ebc20c8b07e0f678bdab43375a6280bb6879806560f86dca48fd0c",
+              "size": 7010226
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.29/lemon-music-1.2.29-arm.fpk",
+              "sha256": "c69e4b363da0aeb7a4001e7dc0cbdeb503c1159d0b0a1ffce2b8cb3401cf466f",
+              "size": 7010303
             }
           }
         }
