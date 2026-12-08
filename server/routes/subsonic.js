@@ -169,6 +169,8 @@ import {
   updateUserByAdmin,
   updateUserPassword,
 } from '../utils/auth.js'
+import { hasCapability } from '../plugin/capabilityRegistry.js'
+import { isDownloadAllowedForUser } from '../utils/downloadPermission.js'
 import { queryMoodCatalog, queryMoodSongsPage } from '../utils/moodCatalog.js'
 import {
   addChatMessage,
@@ -798,6 +800,16 @@ function toSubsonicPlaylist(userId, pl, { includeSongs = false, owner = '' } = {
   }
 }
 
+function denySubsonicCapability(res, req, capabilityId, message) {
+  return sendSubsonicError(res, req, 50, message || `Plugin capability disabled: ${capabilityId}`)
+}
+
+function requireSubsonicCapability(req, res, capabilityId, message) {
+  if (hasCapability(capabilityId)) return true
+  denySubsonicCapability(res, req, capabilityId, message)
+  return false
+}
+
 const handlers = {
   ping(req, res) {
     return sendSubsonicOk(res, req, {})
@@ -1333,6 +1345,9 @@ const handlers = {
   },
 
   async download(req, res) {
+    if (!isDownloadAllowedForUser(req.user)) {
+      return sendSubsonicError(res, req, 50, 'Download not allowed for this user')
+    }
     return handlers.stream(req, res, { isDownload: true })
   },
 
@@ -2677,6 +2692,7 @@ handlers.startScan = (req, res) => {
 }
 
 handlers.getPodcasts = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const params = mergeParams(req)
   const includeEpisodes = String(params.includeEpisodes ?? 'true').toLowerCase() !== 'false'
   const id = String(params.id || '').trim()
@@ -2691,6 +2707,7 @@ handlers.getPodcasts = (req, res) => {
 
 /** OpenSubsonic 扩展：按单集 id 返回 podcastEpisode（见 getOpenSubsonicExtensions → getPodcastEpisode） */
 handlers.getPodcastEpisode = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const id = String(mergeParams(req).id || '').trim()
   if (!id) return sendSubsonicError(res, req, 10, 'Required parameter is missing: id')
   const podcastEpisode = getPodcastEpisodeChild(req.user.id, id)
@@ -2699,12 +2716,14 @@ handlers.getPodcastEpisode = (req, res) => {
 }
 
 handlers.getNewestPodcasts = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const count = Number(mergeParams(req).count) || 20
   const episode = listNewestPodcastEpisodes(req.user.id, count)
   return sendSubsonicOk(res, req, { newestPodcasts: { episode } })
 }
 
 handlers.createPodcastChannel = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const url = String(mergeParams(req).url || '').trim()
   if (!url) return sendSubsonicError(res, req, 10, 'Required parameter is missing: url')
   try {
@@ -2716,6 +2735,7 @@ handlers.createPodcastChannel = async (req, res) => {
 }
 
 handlers.deletePodcastChannel = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const id = String(mergeParams(req).id || '').trim()
   if (!id) return sendSubsonicError(res, req, 10, 'Required parameter is missing: id')
   const ok = deletePodcastChannel(req.user.id, id)
@@ -2724,6 +2744,7 @@ handlers.deletePodcastChannel = (req, res) => {
 }
 
 handlers.refreshPodcasts = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const id = String(mergeParams(req).id || '').trim()
   try {
     await refreshPodcastChannels(req.user.id, id)
@@ -2765,6 +2786,7 @@ handlers.deleteBookmark = (req, res) => {
 
 /** OpenSubsonic / Subsonic 网络电台（映射柠檬「我的电台」） */
 handlers.getInternetRadioStations = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const internetRadioStation = listInternetRadioStations(req.user.id)
   return sendSubsonicOk(res, req, {
     internetRadioStations: { internetRadioStation },
@@ -2772,6 +2794,7 @@ handlers.getInternetRadioStations = (req, res) => {
 }
 
 handlers.createInternetRadioStation = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const params = mergeParams(req)
   const streamUrl = String(params.streamUrl || '').trim()
   const name = String(params.name || '').trim()
@@ -2817,6 +2840,7 @@ handlers.createInternetRadioStation = async (req, res) => {
 }
 
 handlers.updateInternetRadioStation = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const params = mergeParams(req)
   const id = String(params.id || '').trim()
   const streamUrl = String(params.streamUrl || '').trim()
@@ -2851,6 +2875,7 @@ handlers.updateInternetRadioStation = async (req, res) => {
 }
 
 handlers.deleteInternetRadioStation = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const id = String(mergeParams(req).id || '').trim()
   if (!id) return sendSubsonicError(res, req, 10, 'Required parameter is missing: id')
   const ok = deleteInternetRadioStation(req.user.id, id)
@@ -2867,6 +2892,7 @@ handlers.deleteInternetRadioStation = (req, res) => {
  * 参数：scope=hot|cn（默认 hot）；size（默认 40，最大 100）；offset（换页）
  */
 handlers.getPublicRadioStations = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const params = mergeParams(req)
   const scope = String(params.scope || 'hot').toLowerCase() === 'cn' ? 'cn' : 'hot'
   const size = Math.min(100, Math.max(1, Number(params.size || params.limit) || 40))

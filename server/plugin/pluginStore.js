@@ -3,6 +3,7 @@ import path from 'path'
 import zlib from 'zlib'
 import { spawn } from 'child_process'
 import {
+  assertPluginId,
   getBundledPresetsRoot,
   getInstalledPluginsRoot,
   getPluginInstallDir,
@@ -113,8 +114,18 @@ function listInstalledDirs() {
 }
 
 function resolvePluginDir(pluginId, state = ensureState()) {
-  const id = String(pluginId || '').trim()
-  const installed = path.join(getInstalledPluginsRoot(), id)
+  let id
+  try {
+    id = assertPluginId(pluginId)
+  } catch {
+    return null
+  }
+  let installed = ''
+  try {
+    installed = getPluginInstallDir(id)
+  } catch {
+    return null
+  }
   if (fs.existsSync(path.join(installed, 'lemon-plugin.json'))) return { dir: installed, kind: 'installed' }
   for (const dir of listPresetDirs()) {
     try {
@@ -233,6 +244,19 @@ function runCmd(bin, args) {
  * Node 自解压：把 Windows Compress-Archive 写入的反斜杠路径规范成 /。
  * Linux tar 遇到 backslash path separators 会直接失败。
  */
+const MAX_ZIP_ENTRIES = 5000
+const MAX_ZIP_TOTAL_UNCOMPRESSED = 200 * 1024 * 1024
+
+function assertPathInsideDir(candidate, dir) {
+  const root = path.resolve(dir)
+  const target = path.resolve(candidate)
+  const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`
+  if (target !== root && !target.startsWith(prefix)) {
+    throw new Error(`非法路径：${candidate}`)
+  }
+  return target
+}
+
 function unzipWithNode(zipPath, destDir) {
   const data = fs.readFileSync(zipPath)
   if (data.length < 22 || data[0] !== 0x50 || data[1] !== 0x4b) {
@@ -248,8 +272,11 @@ function unzipWithNode(zipPath, destDir) {
   if (eocd < 0) throw new Error('zip 缺少中央目录')
   const cdOffset = data.readUInt32LE(eocd + 16)
   const cdCount = data.readUInt16LE(eocd + 10)
+  if (cdCount > MAX_ZIP_ENTRIES) throw new Error('zip 条目过多')
   let pos = cdOffset
   let wrote = 0
+  let totalUncompressed = 0
+  const root = path.resolve(destDir)
   for (let n = 0; n < cdCount; n++) {
     if (pos + 46 > data.length || data[pos] !== 0x50 || data[pos + 1] !== 0x4b) {
       throw new Error('zip 中央目录损坏')
@@ -268,10 +295,7 @@ function unzipWithNode(zipPath, destDir) {
     let rel = rawName.replace(/\\/g, '/').replace(/^\/+/, '')
     if (!rel || rel.endsWith('/') || rel.includes('..')) continue
 
-    const dest = path.join(destDir, ...rel.split('/'))
-    if (!dest.startsWith(path.resolve(destDir))) {
-      throw new Error(`非法 zip 路径：${rawName}`)
-    }
+    const dest = assertPathInsideDir(path.join(destDir, ...rel.split('/')), root)
     fs.mkdirSync(path.dirname(dest), { recursive: true })
 
     if (localOff + 30 > data.length) throw new Error(`zip 本地头越界：${rel}`)
@@ -283,8 +307,12 @@ function unzipWithNode(zipPath, destDir) {
     if (method === 0) out = Buffer.from(payload)
     else if (method === 8) out = zlib.inflateRawSync(payload)
     else throw new Error(`不支持的压缩方式 ${method}（${rel}）`)
-    if (uncompSize && out.length !== uncompSize) {
-      // 允许部分 zip 工具 uncompSize=0；长度不一致仍写入，由后续清单校验兜住
+    if (uncompSize > 0 && out.length !== uncompSize) {
+      throw new Error(`zip 解压大小不匹配：${rel}`)
+    }
+    totalUncompressed += out.length
+    if (totalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED) {
+      throw new Error('zip 解压体积超过限制')
     }
     fs.writeFileSync(dest, out)
     wrote += 1
@@ -294,38 +322,14 @@ function unzipWithNode(zipPath, destDir) {
 
 async function runUnzip(zipPath, destDir) {
   fs.mkdirSync(destDir, { recursive: true })
+  // 仅使用自研解压，避免 tar/unzip 跟随符号链接逃逸
   try {
     unzipWithNode(zipPath, destDir)
-    return
   } catch (nodeErr) {
-    // 回退系统工具（兼容极大 zip / 特殊格式）
-    try {
-      await runCmd('tar', ['-xf', zipPath, '-C', destDir])
-      return
-    } catch (tarErr) {
-      if (process.platform === 'win32') {
-        try {
-          await runCmd('powershell.exe', [
-            '-NoProfile', '-NonInteractive', '-Command',
-            `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
-          ])
-          return
-        } catch (psErr) {
-          throw Object.assign(
-            new Error(`解压失败：${nodeErr?.message || psErr?.message || tarErr?.message || '未知错误'}`),
-            { code: 'UNZIP_FAILED' },
-          )
-        }
-      }
-      try {
-        await runCmd('unzip', ['-o', zipPath, '-d', destDir])
-      } catch (unzipErr) {
-        throw Object.assign(
-          new Error(`解压失败：${nodeErr?.message || unzipErr?.message || tarErr?.message || '未知错误'}`),
-          { code: 'UNZIP_FAILED' },
-        )
-      }
-    }
+    throw Object.assign(
+      new Error(`解压失败：${nodeErr?.message || '未知错误'}`),
+      { code: 'UNZIP_FAILED', cause: nodeErr },
+    )
   }
 }
 
@@ -357,9 +361,12 @@ function copyDirSync(src, dest) {
     if (name === '.' || name === '..') continue
     const from = path.join(src, name)
     const to = path.join(dest, name)
-    const st = fs.statSync(from)
+    const st = fs.lstatSync(from)
+    if (st.isSymbolicLink()) {
+      throw Object.assign(new Error(`插件包包含符号链接：${name}`), { code: 'PLUGIN_SYMLINK_FORBIDDEN' })
+    }
     if (st.isDirectory()) copyDirSync(from, to)
-    else fs.copyFileSync(from, to)
+    else if (st.isFile()) fs.copyFileSync(from, to)
   }
 }
 
@@ -383,6 +390,11 @@ export async function importPluginZip(zipPath) {
     }
     const manifest = readPluginManifest(root)
     const dest = getPluginInstallDir(manifest.id)
+    // 覆盖升级：先停旧实例再替换目录
+    const existing = resolvePluginDir(manifest.id, ensureState())
+    if (existing) {
+      try { await deactivatePluginModule(existing.dir, manifest.id) } catch {}
+    }
     rmDirSafe(dest)
     copyDirSync(root, dest)
     ensurePluginPackageJson(dest)
@@ -419,14 +431,14 @@ export async function importPluginZip(zipPath) {
 
 export async function uninstallPlugin(pluginId) {
   const state = ensureState()
-  const id = String(pluginId || '').trim()
+  const id = assertPluginId(pluginId)
   const hit = resolvePluginDir(id, state)
   if (hit?.kind === 'preset') {
     throw Object.assign(new Error('预置插件不能卸载，可改为停用'), { code: 'PRESET_NO_UNINSTALL' })
   }
   if (hit) await deactivatePluginModule(hit.dir, id)
   else unregisterPlugin(id)
-  const dir = path.join(getInstalledPluginsRoot(), id)
+  const dir = getPluginInstallDir(id)
   rmDirSafe(dir)
   state.enabled = state.enabled.filter((x) => x !== id)
   state.imported = state.imported.filter((x) => x !== id)
@@ -434,10 +446,11 @@ export async function uninstallPlugin(pluginId) {
   return listPluginCatalog()
 }
 
-/** 启动时按 state 启用插件；无 state 则写入默认三项 */
-export async function bootPlugins() {
-  if (bootPromise) return bootPromise
-  bootPromise = (async () => {
+/** 启动时按 state 启用插件；无 state 则写入默认三项。force=true 时重新引导 */
+export async function bootPlugins({ force = false } = {}) {
+  if (bootPromise && !force) return bootPromise
+  if (force) bootPromise = null
+  const run = (async () => {
     const state = ensureState()
     const errors = []
     for (const id of state.enabled) {
@@ -450,7 +463,13 @@ export async function bootPlugins() {
     }
     return { ...snapshotRegistry(), errors }
   })()
-  return bootPromise
+  bootPromise = run
+  try {
+    return await run
+  } catch (e) {
+    if (bootPromise === run) bootPromise = null
+    throw e
+  }
 }
 
 export function getPluginBootstrap() {

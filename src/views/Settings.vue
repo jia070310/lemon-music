@@ -1170,9 +1170,22 @@
           <button :class="['pill-tab', { active: importMode === 'file' }]" @click="importMode = 'file'">本地导入</button>
           <button :class="['pill-tab', { active: importMode === 'url' }]" @click="importMode = 'url'">在线导入</button>
         </div>
+        <div v-if="isAdminUser" class="source-trust-box">
+          <p class="source-trust-warn">
+            第三方音源脚本与柠檬音乐运行在同一进程内（Node <code>vm</code> 不是安全沙箱）。恶意脚本可能访问本机资源或发起网络请求。请只导入你信任的来源。
+          </p>
+          <label class="source-trust-check">
+            <input v-model="sourceImportTrusted" type="checkbox" />
+            <span>我确认脚本来自可信来源，并知悉导入后与本机同权运行</span>
+          </label>
+        </div>
         <div class="import-area" v-if="isAdminUser && importMode === 'file'">
           <input type="file" ref="fileInput" accept=".js,text/javascript" multiple @change="importFile" style="display:none" />
-          <button class="btn-primary btn-sm" :disabled="importingFiles" @click="$refs.fileInput.click()">
+          <button
+            class="btn-primary btn-sm"
+            :disabled="importingFiles || !sourceImportTrusted"
+            @click="$refs.fileInput.click()"
+          >
             {{ importingFilesLabel }}
           </button>
           <span class="hint">可多选 .js；支持落雪、澜音（CeruMusic），以及 MusicFree / BakaMusic 插件</span>
@@ -1184,7 +1197,11 @@
             rows="3"
             placeholder="输入 .js 直链或 MusicFree plugins.json，多个用逗号或换行分隔"
           />
-          <button class="btn-primary btn-sm" @click="importFromUrl" :disabled="importingUrl">
+          <button
+            class="btn-primary btn-sm"
+            @click="importFromUrl"
+            :disabled="importingUrl || !sourceImportTrusted"
+          >
             {{ importingUrlLabel }}
           </button>
           <span class="hint">多个地址可用逗号或换行分开；GitHub 失败会自动换镜像。plugins.json 会展开为其中的插件脚本</span>
@@ -1493,7 +1510,7 @@
         <div class="setting-item">
           <div class="setting-item-info">
             <div class="setting-item-label">试听音质</div>
-            <div class="setting-item-desc">在线试听优先使用的音质。查找顺序：当前音源先试各平台同档 → 再换其它激活音源各平台 → 仍没有再降档。本地文件不受影响</div>
+            <div class="setting-item-desc">在线试听优先使用的音质。「原音质」按曲目可用最高档取链（源站给什么听什么）。查找顺序：当前音源先试各平台同档 → 再换其它激活音源各平台 → 仍没有再降档。本地文件不受影响</div>
           </div>
           <div class="setting-item-action">
             <AppSelect
@@ -2273,6 +2290,8 @@ const importMode = ref('file')
 const importUrl = ref('')
 const importingUrl = ref(false)
 const importingFiles = ref(false)
+/** 导入第三方音源前的信任确认（服务端也会校验 confirmTrusted） */
+const sourceImportTrusted = ref(false)
 const importElapsedSec = ref(0)
 let importElapsedTimer = 0
 
@@ -5332,10 +5351,15 @@ async function applyAllSourceUpdates() {
 async function importFile(e) {
   const files = [...(e.target.files || [])]
   if (!files.length || importingFiles.value) return
+  if (!sourceImportTrusted.value) {
+    showToast('请先勾选音源信任确认后再导入', 'error')
+    e.target.value = ''
+    return
+  }
   importingFiles.value = true
   startImportElapsed()
   try {
-    const res = await api.source.importFile(files)
+    const res = await api.source.importFile(files, { confirmTrusted: true })
     if (res.error) throw new Error(res.error)
     if (res.batch) {
       const fail = res.failed || 0
@@ -5364,10 +5388,14 @@ async function importFromUrl() {
     if (!urls.length && importUrl.value.trim()) showToast('请填写有效的 http(s) 直链', 'error')
     return
   }
+  if (!sourceImportTrusted.value) {
+    showToast('请先勾选音源信任确认后再导入', 'error')
+    return
+  }
   importingUrl.value = true
   startImportElapsed()
   try {
-    const res = await api.source.importUrl(urls.length === 1 ? urls[0] : urls)
+    const res = await api.source.importUrl(urls.length === 1 ? urls[0] : urls, { confirmTrusted: true })
     if (res.error) throw new Error(res.error)
     if (res.batch) {
       const fail = res.failed || 0
@@ -7268,6 +7296,39 @@ function showToast(text, type = 'info') {
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.4;
+}
+.source-trust-box {
+  margin: 10px 0 12px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--danger, #e35d6a) 35%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--danger, #e35d6a) 8%, var(--bg-elevated, var(--bg)));
+}
+.source-trust-warn {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.source-trust-warn code {
+  font-size: 12px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.source-trust-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.source-trust-check input {
+  margin-top: 2px;
+  flex-shrink: 0;
 }
 .import-area { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .import-area-url { align-items: flex-start; }

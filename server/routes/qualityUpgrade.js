@@ -19,8 +19,21 @@ import {
   isDownloadAllowedForUser,
   downloadForbiddenPayload,
 } from '../utils/downloadPermission.js'
+import { requireOnlineDownloadCapability } from '../plugin/guards.js'
 
 export const qualityUpgradeRouter = Router()
+
+qualityUpgradeRouter.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+  if (!isDownloadAllowedForUser(req.user)) {
+    return res.status(403).json(downloadForbiddenPayload())
+  }
+  return next()
+})
+qualityUpgradeRouter.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+  return requireOnlineDownloadCapability()(req, res, next)
+})
 
 /** 保留原文件时的归档子目录（位于下载目录下） */
 const ORIGINAL_ARCHIVE_SUBDIR = 'lemon-originals'

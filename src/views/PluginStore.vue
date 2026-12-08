@@ -260,7 +260,7 @@ async function reloadAll() {
 
 function applyCatalog(res) {
   catalog.value = res?.data || res
-  refreshPluginBootstrap()
+  refreshPluginBootstrap({ force: true })
 }
 
 async function enable(p) {

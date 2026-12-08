@@ -3,9 +3,16 @@ import { QUALITY_LADDER } from './downloadQuality.js'
 const VALID_QUALITIES = new Set(QUALITY_LADDER)
 const SUBSONIC_DEFAULT_DOWNLOAD_ORDER = ['flac24bit', 'flac', '320k', '128k']
 
+/** 试听偏好「原音质」：按曲目最高可用档取链，非真实音质 token */
+export function isOriginalPlayQuality(raw) {
+  const q = String(raw || '').trim().toLowerCase()
+  return q === 'original' || q === '原音质' || q === 'source'
+}
+
 export function normalizeSubsonicOnlineQuality(raw) {
   const q = String(raw || '').trim().toLowerCase()
   if (!q) return ''
+  if (isOriginalPlayQuality(q)) return ''
   if (VALID_QUALITIES.has(q)) return q
   if (q === '128') return '128k'
   if (q === '192' || q === '192k') return '320k'
@@ -37,22 +44,25 @@ export function pickOnlineQualityForChild(types = [], { preferredQuality = '128k
     if (type) byType.set(type, t)
   }
 
-  const pref = normalizeSubsonicOnlineQuality(preferredQuality) || '128k'
-  let chosen = byType.get(pref) || null
+  const wantOriginal = isOriginalPlayQuality(preferredQuality)
+  const pref = wantOriginal ? '' : (normalizeSubsonicOnlineQuality(preferredQuality) || '128k')
+  let chosen = (!wantOriginal && pref) ? (byType.get(pref) || null) : null
   if (!chosen && byType.size) {
-    const prefIdx = QUALITY_LADDER.indexOf(pref)
-    if (prefIdx >= 0) {
-      for (let i = prefIdx + 1; i < QUALITY_LADDER.length; i += 1) {
-        if (byType.has(QUALITY_LADDER[i])) {
-          chosen = byType.get(QUALITY_LADDER[i])
-          break
-        }
-      }
-      if (!chosen) {
-        for (let i = prefIdx - 1; i >= 0; i -= 1) {
+    if (!wantOriginal && pref) {
+      const prefIdx = QUALITY_LADDER.indexOf(pref)
+      if (prefIdx >= 0) {
+        for (let i = prefIdx + 1; i < QUALITY_LADDER.length; i += 1) {
           if (byType.has(QUALITY_LADDER[i])) {
             chosen = byType.get(QUALITY_LADDER[i])
             break
+          }
+        }
+        if (!chosen) {
+          for (let i = prefIdx - 1; i >= 0; i -= 1) {
+            if (byType.has(QUALITY_LADDER[i])) {
+              chosen = byType.get(QUALITY_LADDER[i])
+              break
+            }
           }
         }
       }
@@ -77,38 +87,44 @@ export function pickOnlineQualityForChild(types = [], { preferredQuality = '128k
  * - 显式传 maxBitRate：按码率上限映射目标档位并允许向下回退；
  * - 显式传 format=mp3（无 maxBitRate）：从 320k 回退到 128k；
  * - download.view 或 format=raw：按最高可用音质（默认 flac24bit → flac → 320k → 128k）回退；
- * - 其余默认 stream.view：跟随用户 player.playQuality 设置（默认 128k，完全向后兼容）。
+ * - 其余默认 stream.view：跟随用户 player.playQuality 设置（默认原音质按最高档回退）。
  */
 export function resolveSubsonicOnlineQualityLadder({
   params = {},
   isDownload = false,
-  userPlayQuality = '128k',
+  userPlayQuality = 'original',
   availableTypes = [],
 } = {}) {
   const rawFormat = String(params?.format || '').trim().toLowerCase()
   const maxBitRate = Number(params?.maxBitRate) || 0
-  const userPref = normalizeSubsonicOnlineQuality(userPlayQuality) || '128k'
+  const wantOriginal = isOriginalPlayQuality(userPlayQuality)
+  const userPref = wantOriginal ? 'flac24bit' : (normalizeSubsonicOnlineQuality(userPlayQuality) || '128k')
   const available = extractAvailableSet(availableTypes)
 
   let startQuality = userPref
-  let includeHiresIfDeclared = false
+  let includeHiresIfDeclared = wantOriginal
 
   if (maxBitRate > 0) {
     if (rawFormat === 'mp3') {
       startQuality = maxBitRate <= 192 ? '128k' : '320k'
+      includeHiresIfDeclared = false
     } else if (maxBitRate <= 192) {
       startQuality = '128k'
+      includeHiresIfDeclared = false
     } else if (maxBitRate <= 500) {
       startQuality = '320k'
+      includeHiresIfDeclared = false
     } else if (maxBitRate <= 1200) {
       startQuality = 'flac'
+      includeHiresIfDeclared = false
     } else {
       startQuality = 'flac24bit'
       includeHiresIfDeclared = true
     }
   } else if (rawFormat === 'mp3') {
     startQuality = '320k'
-  } else if (isDownload || rawFormat === 'raw') {
+    includeHiresIfDeclared = false
+  } else if (isDownload || rawFormat === 'raw' || wantOriginal) {
     const userIdx = QUALITY_LADDER.indexOf(userPref)
     const flac24Idx = QUALITY_LADDER.indexOf('flac24bit')
     startQuality = (userIdx >= 0 && userIdx < flac24Idx) ? userPref : 'flac24bit'

@@ -7,6 +7,7 @@ import {
   currentUser,
   canUseDownload,
 } from './utils/auth.js'
+import { pluginBootstrapReady, pluginFlags } from './stores/plugins.js'
 import { finishRouteLoading, finishRouteLoadingAfterPaint, getRouteLoadingToken, startRouteLoading } from './stores/navigation.js'
 import Login from './views/Login.vue'
 
@@ -87,6 +88,34 @@ router.beforeEach(async (to, from) => {
   if (to.name === 'ChangeDefaultAccount' && !currentUser.value?.mustChangePassword) {
     finishRouteLoading()
     return '/library'
+  }
+
+  if (to.path === '/download' || to.path.startsWith('/download/')) {
+    if (!canUseDownload.value) {
+      finishRouteLoading()
+      return { path: '/library', query: { denied: 'download' } }
+    }
+  }
+
+  // bootstrap 就绪后再拦插件能力；未就绪时放行以免首屏误拦
+  if (pluginBootstrapReady.value) {
+    const flags = pluginFlags.value
+    if ((to.path === '/search' || to.path.startsWith('/search/')) && !flags.hasOnlineSearch && !flags.hasAnyOnline) {
+      finishRouteLoading()
+      return { path: '/plugins', query: { need: 'onlineSearch' } }
+    }
+    if ((to.path === '/discover' || to.path.startsWith('/discover/')) && !flags.hasDiscover && !flags.hasAnyOnline) {
+      finishRouteLoading()
+      return { path: '/plugins', query: { need: 'discover' } }
+    }
+    if ((to.path === '/podcasts' || to.path.startsWith('/podcasts/')) && !flags.hasPodcast) {
+      finishRouteLoading()
+      return { path: '/plugins', query: { need: 'podcast' } }
+    }
+    if ((to.path === '/radio' || to.path.startsWith('/radio/')) && !flags.hasRadio) {
+      finishRouteLoading()
+      return { path: '/plugins', query: { need: 'radio' } }
+    }
   }
 
   // 勿在 await 后再 start 一次：会重置安全定时器，慢鉴权时骨架更容易卡住

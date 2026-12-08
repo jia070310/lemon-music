@@ -14,6 +14,9 @@ import { registerPluginUi } from './uiRegistry.js'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const hostRequire = createRequire(path.join(__dirname, '../../package.json'))
 
+/** 已激活插件模块实例（停用须对同一实例调 deactivate，禁止重新 import） */
+const activePluginModules = new Map()
+
 /** 插件常装在 CONFIG_PATH（仓库外），裸 import 解析不到宿主 node_modules */
 const HOST_LINK_PACKAGES = ['needle', 'express']
 
@@ -96,6 +99,9 @@ export function readPluginManifest(pluginDir) {
   const name = String(raw.name || id || '').trim()
   const version = String(raw.version || '').trim()
   const main = String(raw.main || 'index.js').trim()
+  if (!main || main.includes('..') || path.isAbsolute(main) || main.includes('\\')) {
+    throw Object.assign(new Error('清单 main 路径非法'), { code: 'MANIFEST_INVALID' })
+  }
   const engines = raw.engines && typeof raw.engines === 'object' ? raw.engines : {}
   const lemonPlugin = Number(engines.lemonPlugin)
   if (!id) throw Object.assign(new Error('清单缺少 id'), { code: 'MANIFEST_INVALID' })
@@ -131,12 +137,22 @@ export function readPluginManifest(pluginDir) {
  * @param {string} pluginDir
  * @param {{ source?: 'preset'|'installed'|'import' }} [meta]
  */
+function resolvePluginEntry(pluginDir, main) {
+  const root = path.resolve(pluginDir)
+  const entry = path.resolve(root, main)
+  const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`
+  if (entry === root || !entry.startsWith(prefix)) {
+    throw Object.assign(new Error(`入口越界：${main}`), { code: 'ENTRY_OUTSIDE' })
+  }
+  if (!fs.existsSync(entry)) {
+    throw Object.assign(new Error(`入口不存在：${main}`), { code: 'ENTRY_MISSING' })
+  }
+  return entry
+}
+
 export async function activatePluginDir(pluginDir, meta = {}) {
   const manifest = readPluginManifest(pluginDir)
-  const entry = path.resolve(pluginDir, manifest.main)
-  if (!fs.existsSync(entry)) {
-    throw Object.assign(new Error(`入口不存在：${manifest.main}`), { code: 'ENTRY_MISSING' })
-  }
+  const entry = resolvePluginEntry(pluginDir, manifest.main)
   // 配置目录在仓库外时，保证 ESM 能加载 export activate，并挂上宿主依赖
   const pkgPath = path.join(pluginDir, 'package.json')
   if (!fs.existsSync(pkgPath)) {
@@ -144,7 +160,12 @@ export async function activatePluginDir(pluginDir, meta = {}) {
   }
   ensureHostPackageLinks(pluginDir)
 
-  unregisterPlugin(manifest.id)
+  // 覆盖启用前先停旧实例，避免定时器/句柄泄漏
+  if (activePluginModules.has(manifest.id)) {
+    await deactivatePluginModule(null, manifest.id)
+  } else {
+    unregisterPlugin(manifest.id)
+  }
 
   let mod
   try {
@@ -210,29 +231,43 @@ export async function activatePluginDir(pluginDir, meta = {}) {
 
   rememberPluginDir(manifest.id, pluginDir)
   await activate(api)
+  activePluginModules.set(manifest.id, {
+    mod,
+    api,
+    dir: pluginDir,
+    hadOnlineMedia: [...allowed].some((c) => (
+      c === 'onlineSearch' || c === 'discover' || c === 'playUrlResolve'
+      || c === 'onlineDownload' || c === 'onlineSubsonic' || c === 'sourceManage'
+    )),
+  })
   return { ...manifest, source: meta.source || 'installed', dir: pluginDir }
 }
 
 export async function deactivatePluginModule(pluginDir, pluginId) {
-  let hadOnlineMedia = false
+  const id = String(pluginId || '').trim()
+  const cached = activePluginModules.get(id)
+  let hadOnlineMedia = Boolean(cached?.hadOnlineMedia)
   try {
-    const manifest = readPluginManifest(pluginDir)
-    const caps = manifest.contributes?.capabilities || []
-    hadOnlineMedia = caps.some((c) => (
-      c === 'onlineSearch' || c === 'discover' || c === 'playUrlResolve'
-      || c === 'onlineDownload' || c === 'onlineSubsonic' || c === 'sourceManage'
-    ))
-    const entry = path.resolve(pluginDir, manifest.main)
-    if (fs.existsSync(entry)) {
-      const mod = await import(`${pathToFileURL(entry).href}?t=${Date.now()}`)
-      const deactivate = mod.deactivate || mod.default?.deactivate
+    if (cached?.mod) {
+      const deactivate = cached.mod.deactivate || cached.mod.default?.deactivate
       if (typeof deactivate === 'function') {
-        await deactivate({ unbindOnlineMedia })
+        await deactivate({ unbindOnlineMedia, api: cached.api })
       }
+    } else if (pluginDir) {
+      // 兜底：无缓存时读清单判断是否需解绑在线媒体（不再对 deactivate 重新 import）
+      try {
+        const manifest = readPluginManifest(pluginDir)
+        const caps = manifest.contributes?.capabilities || []
+        hadOnlineMedia = caps.some((c) => (
+          c === 'onlineSearch' || c === 'discover' || c === 'playUrlResolve'
+          || c === 'onlineDownload' || c === 'onlineSubsonic' || c === 'sourceManage'
+        ))
+      } catch {}
     }
   } catch {}
+  activePluginModules.delete(id)
   if (hadOnlineMedia) {
     try { unbindOnlineMedia() } catch {}
   }
-  unregisterPlugin(pluginId)
+  unregisterPlugin(id)
 }

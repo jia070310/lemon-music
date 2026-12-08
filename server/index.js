@@ -129,7 +129,28 @@ app.locals.socketPath = SOCKET_PATH
 const stripGateway = createGatewayPrefixStripper(GATEWAY_PREFIX)
 if (stripGateway) app.use(stripGateway)
 
-app.use(cors({ origin: true, credentials: true }))
+/** CORS：默认不反射任意 Origin；无 Origin / 同源放行；CORS_ORIGINS 白名单可跨域带凭证 */
+function parseCorsOrigins() {
+  const raw = String(process.env.CORS_ORIGINS || '').trim()
+  if (!raw) return []
+  return raw.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean)
+}
+const corsAllowlist = new Set(parseCorsOrigins())
+app.use((req, res, next) => {
+  cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true)
+      if (corsAllowlist.has('*') || corsAllowlist.has(origin)) return cb(null, true)
+      try {
+        const host = String(req.headers.host || '').toLowerCase()
+        const originHost = new URL(origin).host.toLowerCase()
+        if (host && originHost === host) return cb(null, true)
+      } catch {}
+      return cb(null, false)
+    },
+    credentials: true,
+  })(req, res, next)
+})
 app.use(express.json({ limit: '25mb' }))
 app.use(apiVersionHeader)
 

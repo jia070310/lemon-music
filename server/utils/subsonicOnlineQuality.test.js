@@ -80,3 +80,13 @@ test('pickOnlineQualityForChild aligns with preferred quality and falls back cle
     '320k',
   )
 })
+
+test('original play quality prefers highest available types', () => {
+  const types = [{ type: '128k' }, { type: '320k' }, { type: 'flac' }, { type: 'flac24bit' }]
+  assert.deepEqual(
+    resolveSubsonicOnlineQualityLadder({ params: {}, userPlayQuality: 'original', availableTypes: types }),
+    ['flac24bit', 'flac', '320k', '128k'],
+  )
+  assert.equal(pickOnlineQualityForChild(types, { preferredQuality: 'original' }).quality, 'flac24bit')
+  assert.equal(pickOnlineQualityForChild(types, { preferredQuality: '原音质' }).quality, 'flac24bit')
+})

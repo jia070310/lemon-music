@@ -9,6 +9,25 @@ let guardInstalled = false
 let watching = false
 let syncing = null
 
+/** 宿主核心路由名，插件不得覆盖 */
+const HOST_RESERVED_ROUTE_NAMES = new Set([
+  'Home', 'Search', 'Discover', 'Library', 'Download', 'Settings', 'About',
+  'Login', 'Podcasts', 'Radio', 'Plugins', 'PluginStore', 'FullscreenPlayer',
+])
+
+function pluginRouteName(row) {
+  const pluginId = String(row.pluginId || 'plugin').trim() || 'plugin'
+  const raw = String(row.name || '').trim()
+  const base = raw || `page_${String(row.path || 'route').replace(/[^\w]+/g, '_')}`
+  const prefixed = base.startsWith(`plugin:${pluginId}:`)
+    ? base
+    : `plugin:${pluginId}:${base}`
+  if (HOST_RESERVED_ROUTE_NAMES.has(base) || HOST_RESERVED_ROUTE_NAMES.has(prefixed)) {
+    return `plugin:${pluginId}:safe_${base.replace(/[^\w]+/g, '_')}`
+  }
+  return prefixed
+}
+
 export const pluginUiNav = computed(() => {
   const ui = pluginBootstrap.value?.ui
   return Array.isArray(ui?.nav) ? ui.nav : []
@@ -78,7 +97,7 @@ export function syncPluginUiRoutes() {
   const ordered = orderPluginRoutes(pluginUiRoutes.value)
   const signature = routeSignature(ordered)
   if (signature === lastSignature && ordered.every((row) => {
-    const name = String(row.name || `Plugin_${row.pluginId}_${row.path}`)
+    const name = pluginRouteName(row)
     return router.hasRoute(name)
   })) {
     synced.value = true
@@ -87,8 +106,11 @@ export function syncPluginUiRoutes() {
 
   clearDynamicRoutes()
   for (const row of ordered) {
-    const name = String(row.name || `Plugin_${row.pluginId}_${row.path}`)
-    if (router.hasRoute(name)) router.removeRoute(name)
+    const name = pluginRouteName(row)
+    // 仅移除本插件动态路由；绝不覆盖宿主保留名
+    if (HOST_RESERVED_ROUTE_NAMES.has(name)) continue
+    if (router.hasRoute(name) && dynamicNames.has(name)) router.removeRoute(name)
+    if (router.hasRoute(name) && !dynamicNames.has(name)) continue
     router.addRoute({
       path: row.path,
       name,

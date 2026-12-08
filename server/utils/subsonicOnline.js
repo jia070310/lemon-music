@@ -68,6 +68,7 @@ import { lookupArtistBioByName } from './artistBio.js'
 import { getMergedSettings } from './userSettings.js'
 import { probeRemoteAudioDurationSeconds, assertNotPreviewClip } from './audioDuration.js'
 import {
+  isOriginalPlayQuality,
   normalizeSubsonicOnlineQuality,
   pickOnlineQualityForChild,
   resolveSubsonicOnlineQualityLadder,
@@ -103,11 +104,13 @@ function readGlobalSettings() {
 
 function readUserPlayQuality(userId) {
   try {
-    if (!userId) return '128k'
+    if (!userId) return 'original'
     const settings = getMergedSettings(userId)
-    return normalizeSubsonicOnlineQuality(settings?.['player.playQuality']) || '128k'
+    const raw = settings?.['player.playQuality']
+    if (isOriginalPlayQuality(raw)) return 'original'
+    return normalizeSubsonicOnlineQuality(raw) || 'original'
   } catch {
-    return '128k'
+    return 'original'
   }
 }
 
@@ -358,9 +361,9 @@ function normalizeOnlineTypes(snap) {
 
 /**
  * 选一条音质给 Subsonic Child（Amcfy 等用 size/bitRate 显示容量）。
- * 优先对齐用户试听音质设置（默认 128k），无精确匹配时就近回退。
+ * 优先对齐用户试听音质设置（默认原音质），无精确匹配时就近回退。
  */
-function pickOnlineQualityMeta(snap, preferredQuality = '128k') {
+function pickOnlineQualityMeta(snap, preferredQuality = 'original') {
   const types = normalizeOnlineTypes(snap)
   const { quality, chosen } = pickOnlineQualityForChild(types, {
     preferredQuality,
@@ -384,7 +387,7 @@ function pickOnlineQualityMeta(snap, preferredQuality = '128k') {
   }
 }
 
-function suffixFromOnlineSnap(snap, preferredQuality = '128k') {
+function suffixFromOnlineSnap(snap, preferredQuality = 'original') {
   return pickOnlineQualityMeta(snap, preferredQuality).suffix || 'mp3'
 }
 
@@ -400,7 +403,7 @@ export function toChildOnlineSong(snap, key, opts = {}) {
   if (!artist || looksLikeOnlineTrackKey(artist)) artist = '未知艺术家'
   if (!album || looksLikeOnlineTrackKey(album)) album = '未知专辑'
   const duration = Math.max(0, Math.round(parseTrackDurationSec(snap) || 0))
-  const preferredQuality = opts?.preferredQuality || (opts?.userId ? readUserPlayQuality(opts.userId) : '128k')
+  const preferredQuality = opts?.preferredQuality || (opts?.userId ? readUserPlayQuality(opts.userId) : 'original')
   const qMeta = pickOnlineQualityMeta(snap, preferredQuality)
   const suffix = qMeta.suffix || suffixFromOnlineSnap(snap, preferredQuality)
   const source = String(snap?.source || splitOnlineKey(k)?.source || '').trim()

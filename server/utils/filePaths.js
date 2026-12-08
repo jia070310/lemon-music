@@ -718,69 +718,51 @@ export function isAllowedMediaPath(filePath, { allowMissing = false, userId = nu
   } catch {
     return false
   }
-  if (!allowMissing) {
-    const okMapped = fs.existsSync(resolved) && fs.statSync(resolved).isFile()
-    if (!okMapped) {
-      try {
-        const alt = path.resolve(filePath)
-        if (!fs.existsSync(alt) || !fs.statSync(alt).isFile()) return false
-        resolved = alt
-      } catch {
-        return false
-      }
-    }
+
+  let fileExists = false
+  try {
+    fileExists = fs.existsSync(resolved) && fs.statSync(resolved).isFile()
+  } catch {
+    fileExists = false
   }
+  if (!fileExists) {
+    try {
+      const alt = path.resolve(filePath)
+      if (fs.existsSync(alt) && fs.statSync(alt).isFile()) {
+        resolved = alt
+        fileExists = true
+      }
+    } catch {}
+  }
+  if (!fileExists && !allowMissing) return false
 
-  const fileKeys = [...new Set([resolved, tryRealpath(resolved)].filter(Boolean))]
+  // 已存在文件：必须以 realpath 落在根目录内，避免库内符号链接逃逸到库外
+  const fileKey = fileExists ? tryRealpath(resolved) : resolved
+  if (!fileKey) return false
 
+  // 无 userId 时仅共享/环境根，禁止把「所有用户个人目录」并入（防跨用户读）
   const rootList = userId
     ? getUserAccessibleRoots(userId)
-    : (() => {
-      let personalPaths = []
-      let personalMusic = []
-      try {
-        personalPaths = getDB()
-          .prepare('SELECT value FROM user_settings WHERE key = ?')
-          .all(DOWNLOAD_PERSONAL_PATH_KEY)
-          .map((r) => r.value)
-          .filter(Boolean)
-        personalMusic = getDB()
-          .prepare('SELECT value FROM user_settings WHERE key = ?')
-          .all(MUSIC_PATHS_PERSONAL_KEY)
-          .flatMap((r) => {
-            try {
-              const list = JSON.parse(r.value || '[]')
-              return Array.isArray(list) ? list.filter(Boolean) : []
-            } catch {
-              return []
-            }
-          })
-      } catch {}
-      return [
-        ...getSharedMusicPaths(),
-        getSharedDownloadSavePath(),
-        ...personalPaths,
-        ...personalMusic,
-        ...getAuthorizedPathsFromEnv(),
-        process.env.DOWNLOAD_PATH,
-        process.env.MUSIC_HOST_PATH,
-        process.env.DOWNLOADS_HOST_PATH,
-        process.env.MUSIC_PATH,
-        ...(isNativeHostMode() ? [] : [DEFAULT_MUSIC_DIR, DEFAULT_DOWNLOAD_DIR]),
-      ].filter(Boolean)
-    })()
+    : [
+      ...getSharedMusicPaths(),
+      getSharedDownloadSavePath(),
+      ...getAuthorizedPathsFromEnv(),
+      process.env.DOWNLOAD_PATH,
+      process.env.MUSIC_HOST_PATH,
+      process.env.DOWNLOADS_HOST_PATH,
+      process.env.MUSIC_PATH,
+      ...(isNativeHostMode() ? [] : [DEFAULT_MUSIC_DIR, DEFAULT_DOWNLOAD_DIR]),
+    ].filter(Boolean)
 
   const roots = new Set(rootList.map((p) => {
     try { return path.resolve(mapToContainerPath(p) || p) } catch { return null }
   }).filter(Boolean))
 
   for (const root of roots) {
-    const rootKeys = [...new Set([root, tryRealpath(root)].filter(Boolean))]
-    for (const rk of rootKeys) {
-      for (const fk of fileKeys) {
-        if (pathIsUnderRoot(fk, rk)) return true
-      }
-    }
+    const rk = tryRealpath(root) || root
+    if (pathIsUnderRoot(fileKey, rk)) return true
+    // 缺失路径（缓存幽灵清理）：允许相对未 realpath 的根做前缀判断
+    if (!fileExists && allowMissing && pathIsUnderRoot(fileKey, root)) return true
   }
   return false
 }

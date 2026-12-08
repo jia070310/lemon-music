@@ -25,13 +25,18 @@ export async function fetchPicBuffer(picUrl, { size = 0, deadlineMs = 12000 } = 
 
   const prefer = Number(size) > 0 ? Math.min(500, Math.max(120, Number(size))) : 0
   const candidates = expandPicCandidates(picUrl, prefer)
-  const { default: needle } = await import('needle')
+  const { safeNeedleGet, assertPublicHttpUrl } = await import('./safeHttpUrl.js')
   const deadline = Date.now() + Math.max(1000, Number(deadlineMs) || 12000)
 
   for (let url of candidates) {
     if (url.includes('music.126.net') && !/[?&]param=\d+y\d+/i.test(url)) {
       const dim = prefer || 500
       url += `${url.includes('?') ? '&' : '?'}param=${dim}y${dim}`
+    }
+    try {
+      url = (await assertPublicHttpUrl(url)).href
+    } catch {
+      continue
     }
     // 先带平台 Referer；失败后再用无 Referer 尝试一次（酷狗/酷我防盗链兜底）
     for (const withReferer of [true, false]) {
@@ -41,9 +46,8 @@ export async function fetchPicBuffer(picUrl, { size = 0, deadlineMs = 12000 } = 
       try {
         const headers = { 'User-Agent': USER_AGENT, Accept: IMAGE_ACCEPT }
         if (withReferer) headers.Referer = pickReferer(url)
-        const resp = await needle('get', url, {
+        const resp = await safeNeedleGet(url, {
           headers,
-          follow_max: 5,
           parse_response: false,
           timeout,
           open_timeout: Math.min(4000, timeout),

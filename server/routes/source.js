@@ -181,8 +181,20 @@ sourceRouter.get('/list', (req, res) => {
   })))
 })
 
+function assertSourceImportTrusted(req) {
+  const raw = req.body?.confirmTrusted ?? req.headers['x-lemon-source-trusted']
+  const ok = raw === true || raw === 'true' || raw === '1' || raw === 1
+  if (!ok) {
+    const err = new Error('导入第三方音源脚本前须确认：脚本与本机同权运行，仅导入可信来源')
+    err.status = 400
+    err.code = 'SOURCE_TRUST_REQUIRED'
+    throw err
+  }
+}
+
 sourceRouter.post('/import', requireAdmin, upload.any(), (req, res) => {
   try {
+    assertSourceImportTrusted(req)
     const files = (req.files || []).filter((f) => f?.buffer)
     if (files.length > 1) {
       const results = []
@@ -223,7 +235,8 @@ sourceRouter.post('/import', requireAdmin, upload.any(), (req, res) => {
     const result = insertUserApi(script)
     res.json({ ok: true, ...result })
   } catch (e) {
-    res.status(500).json({ error: e.message })
+    const status = Number(e.status) || 500
+    res.status(status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
   }
 })
 
@@ -276,6 +289,7 @@ async function collectImportScripts(urls, depth = 0) {
 
 sourceRouter.post('/import-url', requireAdmin, async (req, res) => {
   try {
+    assertSourceImportTrusted(req)
     const urls = splitSourceUrls(req.body?.urls ?? req.body?.url)
     if (!urls.length) return res.status(400).json({ error: '请提供音源链接（多个可用逗号或换行分隔）' })
 
@@ -300,7 +314,8 @@ sourceRouter.post('/import-url', requireAdmin, async (req, res) => {
       name: results[0].name,
     })
   } catch (e) {
-    res.status(500).json({ error: e.message })
+    const status = Number(e.status) || 500
+    res.status(status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
   }
 })
 

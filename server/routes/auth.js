@@ -22,6 +22,7 @@ import {
   deleteUserSessions,
   completeDefaultAdminCredentials,
   ensureDefaultAdmin,
+  findPendingDefaultAdmin,
   hasPendingDefaultAdmin,
 } from '../utils/auth.js'
 import {
@@ -43,7 +44,7 @@ import {
   isDownloadAllowedForUser,
 } from '../utils/downloadPermission.js'
 import { requireAdmin, requireAuth } from '../middleware/auth.js'
-import { createAuthToken, consumeAuthToken } from '../utils/authTokens.js'
+import { createAuthToken, consumeAuthToken, peekAuthToken } from '../utils/authTokens.js'
 import { setAuthCookie, clearAuthCookie } from '../utils/authCookie.js'
 import {
   isMailConfigured,
@@ -99,6 +100,20 @@ function checkLoginRateLimit(req) {
   return true
 }
 
+function pruneAttemptMap(map, windowMs, maxSize = 2000) {
+  const now = Date.now()
+  for (const [k, v] of map) {
+    if (!v || now - v.start > windowMs) map.delete(k)
+  }
+  if (map.size <= maxSize) return
+  const overflow = map.size - maxSize
+  let i = 0
+  for (const k of map.keys()) {
+    map.delete(k)
+    if (++i >= overflow) break
+  }
+}
+
 function recordLoginAttempt(req, success) {
   const key = getClientKey(req)
   if (success) {
@@ -109,9 +124,10 @@ function recordLoginAttempt(req, success) {
   const record = loginAttempts.get(key)
   if (!record || now - record.start > LOGIN_WINDOW_MS) {
     loginAttempts.set(key, { start: now, count: 1 })
-    return
+  } else {
+    record.count += 1
   }
-  record.count += 1
+  pruneAttemptMap(loginAttempts, LOGIN_WINDOW_MS)
 }
 
 function checkForgotRateLimit(req) {
@@ -131,9 +147,10 @@ function recordForgotAttempt(req) {
   const record = forgotAttempts.get(key)
   if (!record || now - record.start > FORGOT_WINDOW_MS) {
     forgotAttempts.set(key, { start: now, count: 1 })
-    return
+  } else {
+    record.count += 1
   }
-  record.count += 1
+  pruneAttemptMap(forgotAttempts, FORGOT_WINDOW_MS)
 }
 
 async function trySendVerification(req, user) {
@@ -355,9 +372,41 @@ authRouter.post('/complete-default-account', requireAuth, (req, res) => {
     const user = completeDefaultAdminCredentials(req.user.id, {
       username: req.body?.username,
       password: req.body?.password,
+      confirmPassword: req.body?.confirmPassword,
       displayName: req.body?.displayName,
     })
     res.json({ ok: true, user: toPublicUser(user) })
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message })
+  }
+})
+
+/**
+ * 首次安装：无需先用默认账号登录，直接创建管理员用户名/密码并签发会话。
+ * 仅在 must_change_password 待初始化时可用。
+ */
+authRouter.post('/bootstrap-admin', (req, res) => {
+  try {
+    ensureDefaultAdmin()
+    const pending = findPendingDefaultAdmin()
+    if (!pending) {
+      return res.status(400).json({ error: '系统已完成管理员初始化，请直接登录' })
+    }
+    const user = completeDefaultAdminCredentials(pending.id, {
+      username: req.body?.username,
+      password: req.body?.password,
+      confirmPassword: req.body?.confirmPassword,
+      displayName: req.body?.displayName,
+    })
+    const remember = req.body?.remember !== false
+    const session = createSession(user.id, remember)
+    setAuthCookie(res, session.token, session.ttl || Math.max(0, session.expiresAt - Math.floor(Date.now() / 1000)))
+    res.json({
+      ok: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: toPublicUser(user),
+    })
   } catch (e) {
     res.status(e.status || 400).json({ error: e.message })
   }
@@ -422,6 +471,7 @@ authRouter.post('/users', requireAuth, requireAdmin, async (req, res) => {
       password,
       displayName,
       role: role === 'admin' ? 'admin' : 'user',
+      email: email || '',
     })
     const policy = normalizePathsAccessPolicy(pathsAccessPolicy || downloadPathPolicy)
     setPathsAccessPolicy(user.id, policy)
@@ -519,6 +569,13 @@ authRouter.post('/forgot-password', async (req, res) => {
 authRouter.post('/reset-password', (req, res) => {
   try {
     const { token, password } = req.body || {}
+    // 先校验密码，避免错误输入直接烧掉邮件令牌
+    if (!password || String(password).length < 6) {
+      return res.status(400).json({ error: '密码至少 6 个字符' })
+    }
+    if (!peekAuthToken(token, 'password_reset')) {
+      return res.status(400).json({ error: '链接无效或已过期，请重新申请' })
+    }
     const consumed = consumeAuthToken(token, 'password_reset')
     if (!consumed) return res.status(400).json({ error: '链接无效或已过期，请重新申请' })
     updateUserPassword(consumed.userId, password)

@@ -10,6 +10,7 @@ import {
   getCachedCover,
   setCachedCover,
 } from '../utils/coverCache.js'
+import { requireAdmin } from '../middleware/auth.js'
 import { getMusicPaths, getMusicPathsForUser, addMusicPath, removeMusicPath, isUnderConfiguredMusicDir, isAllowedMediaPath } from '../utils/filePaths.js'
 import { listAudioFiles, listDirEntries, probeDir } from '../utils/audioScan.js'
 import { mapWithConcurrency } from '../utils/asyncPool.js'
@@ -189,7 +190,7 @@ tagRouter.get('/dirs', (req, res) => {
   res.json({ ok: true, data: getMusicPathsForUser(req.user?.id) })
 })
 
-tagRouter.post('/dirs', (req, res) => {
+tagRouter.post('/dirs', requireAdmin, (req, res) => {
   try {
     const data = addMusicPath(req.body.dirPath)
     res.json({ ok: true, data })
@@ -198,7 +199,7 @@ tagRouter.post('/dirs', (req, res) => {
   }
 })
 
-tagRouter.delete('/dirs', (req, res) => {
+tagRouter.delete('/dirs', requireAdmin, (req, res) => {
   try {
     const data = removeMusicPath(req.body.dirPath)
     res.json({ ok: true, data })
@@ -211,6 +212,9 @@ tagRouter.post('/read', async (req, res) => {
   try {
     const { filePath } = req.body
     if (!filePath || !fs.existsSync(filePath)) return res.status(400).json({ error: '文件不存在' })
+    if (!isAllowedMediaPath(filePath, { userId: req.user?.id })) {
+      return res.status(403).json({ error: '无权访问该文件' })
+    }
     const meta = await readMeta(filePath)
     recordTagVolume(1)
     res.json({ ok: true, data: meta })
@@ -230,13 +234,18 @@ tagRouter.post('/read-batch', async (req, res) => {
       return res.status(400).json({ error: '单次最多读取 100 个文件' })
     }
 
+    const allowedPaths = filePaths.filter((fp) => isAllowedMediaPath(fp, { userId: req.user?.id }))
+    if (!allowedPaths.length) {
+      return res.status(403).json({ error: '无权访问这些文件' })
+    }
+
     if (lite) {
-      const data = await readBatchFromCacheOrScan(filePaths)
-      recordTagVolume(filePaths.length)
+      const data = await readBatchFromCacheOrScan(allowedPaths)
+      recordTagVolume(allowedPaths.length)
       return res.json({ ok: true, data })
     }
 
-    const results = await mapWithConcurrency(filePaths, 4, async (filePath) => {
+    const results = await mapWithConcurrency(allowedPaths, 4, async (filePath) => {
       if (!filePath || !fs.existsSync(filePath)) {
         return { filePath, ok: false, error: '文件不存在' }
       }
@@ -254,7 +263,7 @@ tagRouter.post('/read-batch', async (req, res) => {
       }
       return { filePath, ok: false, error: lastErr?.message || '读取失败' }
     })
-    recordTagVolume(filePaths.length)
+    recordTagVolume(allowedPaths.length)
     res.json({ ok: true, data: results })
   } catch (e) {
     res.status(500).json({ error: e.message })
@@ -265,6 +274,9 @@ tagRouter.post('/write', async (req, res) => {
   try {
     const { filePath, meta } = req.body
     if (!filePath || !fs.existsSync(filePath)) return res.status(400).json({ error: '文件不存在' })
+    if (!isAllowedMediaPath(filePath, { userId: req.user?.id })) {
+      return res.status(403).json({ error: '无权访问该文件' })
+    }
 
     const ext = path.extname(filePath).toLowerCase()
     const writeData = { ...meta }
@@ -292,12 +304,16 @@ tagRouter.post('/write-batch', async (req, res) => {
 
     const prepared = []
     for (const f of files) {
+      if (!isAllowedMediaPath(f.filePath, { userId: req.user?.id })) continue
       const meta = { ...f.meta }
       if (meta.picUrl && !meta.pic) {
         const pic = await fetchPicBuffer(meta.picUrl)
         if (pic) meta.pic = pic
       }
       prepared.push({ filePath: f.filePath, meta })
+    }
+    if (!prepared.length) {
+      return res.status(403).json({ error: '无权访问这些文件' })
     }
 
     const results = await batchWriteMeta(prepared)

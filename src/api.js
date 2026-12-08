@@ -12,7 +12,11 @@ const DEFAULT_GET_RETRIES = 4
 let activeRequests = 0
 const requestWaitQueue = []
 
+let unauthorizedRedirecting = false
+
 async function redirectAfterUnauthorized() {
+  if (unauthorizedRedirecting) return
+  unauthorizedRedirecting = true
   clearAuthSession()
   let target = withBase('/login')
   try {
@@ -214,8 +218,11 @@ export const api = {
   },
   source: {
     list: () => request('/source/list'),
-    importScript: (script) => request('/source/import', { method: 'POST', body: { script } }),
-    importFile: async (fileOrFiles) => {
+    importScript: (script, { confirmTrusted = false } = {}) => request('/source/import', {
+      method: 'POST',
+      body: { script, confirmTrusted: Boolean(confirmTrusted) },
+    }),
+    importFile: async (fileOrFiles, { confirmTrusted = false } = {}) => {
       const files = Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles]
       const form = new FormData()
       if (files.length === 1) {
@@ -223,6 +230,7 @@ export const api = {
       } else {
         for (const f of files) form.append('files', f)
       }
+      form.append('confirmTrusted', confirmTrusted ? 'true' : 'false')
       const token = getToken()
       const res = await fetch(BASE + '/source/import', {
         method: 'POST',
@@ -234,9 +242,12 @@ export const api = {
       if (!res.ok) throw new Error(formatUserError(data.error || '导入失败', '导入失败'))
       return data
     },
-    importUrl: (urlOrUrls) => request('/source/import-url', {
+    importUrl: (urlOrUrls, { confirmTrusted = false } = {}) => request('/source/import-url', {
       method: 'POST',
-      body: Array.isArray(urlOrUrls) ? { urls: urlOrUrls } : { url: urlOrUrls },
+      body: {
+        ...(Array.isArray(urlOrUrls) ? { urls: urlOrUrls } : { url: urlOrUrls }),
+        confirmTrusted: Boolean(confirmTrusted),
+      },
       timeout: 180000,
     }),
     checkUpdates: (id) => request('/source/check-updates', {
@@ -251,8 +262,8 @@ export const api = {
     }),
     exportScript: (id) => request(`/source/${encodeURIComponent(id)}/export`),
     exportAll: () => request('/source/export-all', { timeout: 60000 }),
-    remove: (id) => request(`/source/${id}`, { method: 'DELETE' }),
-    activate: (id) => request(`/source/activate/${id}`, { method: 'POST', timeout: 25000 }),
+    remove: (id) => request(`/source/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    activate: (id) => request(`/source/activate/${encodeURIComponent(id)}`, { method: 'POST', timeout: 25000 }),
     activateBatch: (ids) => request('/source/batch/activate', {
       method: 'POST',
       body: { ids },
@@ -397,21 +408,21 @@ export const api = {
     cancelPlaylistJob: (id) => request(`/download/playlist-job/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
     continuePlaylistJob: (id) => request(`/download/playlist-job/${encodeURIComponent(id)}/continue`, { method: 'POST' }),
     pausePlaylistJob: (id) => request(`/download/playlist-job/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
-    pause: (id) => request(`/download/pause/${id}`, { method: 'POST' }),
-    resume: (id) => request(`/download/resume/${id}`, { method: 'POST' }),
+    pause: (id) => request(`/download/pause/${encodeURIComponent(id)}`, { method: 'POST' }),
+    resume: (id) => request(`/download/resume/${encodeURIComponent(id)}`, { method: 'POST' }),
     pauseAll: (ids) => request('/download/pause-all', { method: 'POST', body: ids?.length ? { ids } : {} }),
     resumeAll: (ids) => request('/download/resume-all', { method: 'POST', body: ids?.length ? { ids } : {} }),
-    remove: (id) => request(`/download/${id}`, { method: 'DELETE' }),
+    remove: (id) => request(`/download/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     dismiss: (ids) => request('/download/dismiss', { method: 'POST', body: { ids } }),
     dismissAll: () => request('/download/dismiss-all', { method: 'POST' }),
-    confirmDowngrade: (id) => request(`/download/confirm-downgrade/${id}`, { method: 'POST' }),
-    rejectDowngrade: (id) => request(`/download/reject-downgrade/${id}`, { method: 'POST' }),
+    confirmDowngrade: (id) => request(`/download/confirm-downgrade/${encodeURIComponent(id)}`, { method: 'POST' }),
+    rejectDowngrade: (id) => request(`/download/reject-downgrade/${encodeURIComponent(id)}`, { method: 'POST' }),
     confirmExist: (id, applyToRest = false) =>
-      request(`/download/confirm-exist/${id}`, { method: 'POST', body: { applyToRest } }),
+      request(`/download/confirm-exist/${encodeURIComponent(id)}`, { method: 'POST', body: { applyToRest } }),
     skipExist: (id, applyToRest = false) =>
-      request(`/download/skip-exist/${id}`, { method: 'POST', body: { applyToRest } }),
-    confirmSource: (id, sourceApiId) => request(`/download/confirm-source/${id}`, { method: 'POST', body: { sourceApiId } }),
-    rejectSource: (id) => request(`/download/reject-source/${id}`, { method: 'POST' }),
+      request(`/download/skip-exist/${encodeURIComponent(id)}`, { method: 'POST', body: { applyToRest } }),
+    confirmSource: (id, sourceApiId) => request(`/download/confirm-source/${encodeURIComponent(id)}`, { method: 'POST', body: { sourceApiId } }),
+    rejectSource: (id) => request(`/download/reject-source/${encodeURIComponent(id)}`, { method: 'POST' }),
     clearCompleted: () => request('/download/clear-completed', { method: 'POST' }),
   },
   podcasts: {
@@ -945,6 +956,8 @@ export const api = {
     deleteAvatar: () => request('/auth/avatar', { method: 'DELETE' }),
     completeDefaultAccount: (body) =>
       request('/auth/complete-default-account', { method: 'POST', body }),
+    bootstrapAdmin: (body) =>
+      request('/auth/bootstrap-admin', { method: 'POST', body }),
     login: (username, password, remember = true) =>
       request('/auth/login', { method: 'POST', body: { username, password, remember } }),
     setup: (username, password, displayName, email, mail) =>
@@ -968,9 +981,9 @@ export const api = {
       request('/auth/mail/test', { method: 'POST', body: { to } }),
     listUsers: () => request('/auth/users'),
     createUser: (data) => request('/auth/users', { method: 'POST', body: data }),
-    deleteUser: (id) => request(`/auth/users/${id}`, { method: 'DELETE' }),
+    deleteUser: (id) => request(`/auth/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     resetUserPassword: (id, password) =>
-      request(`/auth/users/${id}/reset-password`, { method: 'POST', body: { password } }),
-    updateUser: (id, data) => request(`/auth/users/${id}`, { method: 'PATCH', body: data }),
+      request(`/auth/users/${encodeURIComponent(id)}/reset-password`, { method: 'POST', body: { password } }),
+    updateUser: (id, data) => request(`/auth/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: data }),
   },
 }

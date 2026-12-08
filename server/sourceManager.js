@@ -1,6 +1,13 @@
+/**
+ * 音源脚本信任模型（P0-6）：
+ * Node `vm` 不是安全沙箱。第三方脚本与宿主同进程运行，仅管理员可导入。
+ * 导入前须前端勾选确认；沙箱内 fetch / lx.request 走公网校验以降低脚本侧 SSRF。
+ * 若需真正隔离，应改为独立子进程 / isolated-vm / 容器（未在本版实现）。
+ */
 import vm from 'vm'
 import needle from 'needle'
 import { getDB } from './db.js'
+import { assertPublicHttpUrl, SafeHttpUrlError } from './utils/safeHttpUrl.js'
 import { abortTrackedSourceRequests, runWithSourceAborts, trackSourceAbort } from './utils/sourceRequestScope.js'
 import { parseScriptMeta } from './utils/parseScriptMeta.js'
 import {
@@ -277,6 +284,23 @@ export async function loadSource(id, script) {
       ? globalThis.btoa.bind(globalThis)
       : (s) => Buffer.from(String(s), 'binary').toString('base64')
 
+    /** 沙箱 fetch：拒绝私网/本机，降低恶意脚本 SSRF（仍非完整隔离） */
+    const hostFetch = globalThis.fetch?.bind(globalThis)
+    const sandboxFetch = hostFetch
+      ? async (input, init) => {
+        const raw = typeof input === 'string'
+          ? input
+          : (input?.url || String(input || ''))
+        try {
+          await assertPublicHttpUrl(raw)
+        } catch (e) {
+          const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
+          throw new TypeError(`音源脚本禁止访问该地址：${msg}`)
+        }
+        return hostFetch(input, init)
+      }
+      : undefined
+
     // 落雪宿主：不要注入宿主 Function/Object 等内建，让 createContext 生成独立 realm，
     // 才能安全伪装 toString / 清理 Error.stack，且不污染主进程。
     const sandbox = preferLxHost
@@ -291,7 +315,7 @@ export async function loadSource(id, script) {
           queueMicrotask,
           URL,
           URLSearchParams,
-          fetch,
+          fetch: sandboxFetch || fetch,
           Headers,
           AbortController,
           Request,
@@ -316,7 +340,7 @@ export async function loadSource(id, script) {
           queueMicrotask,
           URL,
           URLSearchParams,
-          fetch,
+          fetch: sandboxFetch || fetch,
           Headers,
           AbortController,
           Request,
@@ -493,56 +517,77 @@ function lxRequestTimeoutMs(options = {}) {
 }
 
 function lxRequest(url, options = {}, callback) {
-  const method = (options.method || 'get').toLowerCase()
-  const timeoutMs = lxRequestTimeoutMs(options)
-  // 对齐落雪桌面 preload 的 needle 选项与回调形态
-  const opts = {
-    headers: options.headers,
-    response_timeout: timeoutMs,
-  }
-
-  let body
-  if (options.body) {
-    body = options.body
-  } else if (options.form) {
-    body = options.form
-    opts.json = false
-  } else if (options.formData) {
-    body = options.formData
-    opts.json = false
-  }
-
-  const req = needle.request(method, url, body, opts, (err, resp) => {
-    if (typeof callback !== 'function') return
-    try {
-      if (err) {
-        callback(err, null, null)
-        return
-      }
-      // 与落雪一致：先 raw 文本，再尝试 JSON
-      let parsedBody = resp.body = resp.raw.toString()
-      try {
-        parsedBody = resp.body = JSON.parse(resp.body)
-      } catch {}
-      callback(null, {
-        statusCode: resp.statusCode,
-        statusMessage: resp.statusMessage,
-        headers: resp.headers,
-        bytes: resp.bytes,
-        raw: resp.raw,
-        body: parsedBody,
-      }, parsedBody)
-    } catch (e) {
-      callback(e instanceof Error ? e : new Error(String(e)), null, null)
-    }
-  })
-
+  let aborted = false
+  let innerAbort = null
   const abort = () => {
-    try {
-      if (!req?.request?.aborted) req?.request?.abort()
-    } catch {}
+    aborted = true
+    try { innerAbort?.() } catch {}
   }
   trackSourceAbort(abort)
+
+  ;(async () => {
+    try {
+      await assertPublicHttpUrl(url)
+    } catch (e) {
+      if (aborted || typeof callback !== 'function') return
+      const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
+      callback(new Error(`音源脚本禁止访问该地址：${msg}`), null, null)
+      return
+    }
+    if (aborted) return
+
+    const method = (options.method || 'get').toLowerCase()
+    const timeoutMs = lxRequestTimeoutMs(options)
+    // 对齐落雪桌面 preload 的 needle 选项与回调形态
+    const opts = {
+      headers: options.headers,
+      response_timeout: timeoutMs,
+    }
+
+    let body
+    if (options.body) {
+      body = options.body
+    } else if (options.form) {
+      body = options.form
+      opts.json = false
+    } else if (options.formData) {
+      body = options.formData
+      opts.json = false
+    }
+
+    const req = needle.request(method, url, body, opts, (err, resp) => {
+      if (aborted || typeof callback !== 'function') return
+      try {
+        if (err) {
+          callback(err, null, null)
+          return
+        }
+        // 与落雪一致：先 raw 文本，再尝试 JSON
+        let parsedBody = resp.body = resp.raw.toString()
+        try {
+          parsedBody = resp.body = JSON.parse(resp.body)
+        } catch {}
+        callback(null, {
+          statusCode: resp.statusCode,
+          statusMessage: resp.statusMessage,
+          headers: resp.headers,
+          bytes: resp.bytes,
+          raw: resp.raw,
+          body: parsedBody,
+        }, parsedBody)
+      } catch (e) {
+        callback(e instanceof Error ? e : new Error(String(e)), null, null)
+      }
+    })
+
+    innerAbort = () => {
+      try {
+        if (!req?.request?.aborted) req?.request?.abort()
+      } catch {}
+    }
+    if (aborted) innerAbort()
+  })()
+
   return abort
 }
 
