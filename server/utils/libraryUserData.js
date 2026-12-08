@@ -11,12 +11,36 @@ const FAVORITES_STRIP_FIELDS = new Set([
   'token',
   'ticket',
   'cookie',
+  'cookies',
   'authtoken',
   'authorization',
+  'auth',
+  'password',
+  'passwd',
+  'pwd',
+  'secret',
+  'accesstoken',
+  'access_token',
+  'refreshtoken',
+  'refresh_token',
+  'apikey',
+  'api_key',
+  'clientsecret',
+  'client_secret',
+  'session',
+  'sessionid',
+  'session_id',
+  'sid',
+  'jwt',
+  'bearer',
+  'credential',
+  'credentials',
   'url',
   'streamurl',
+  'playurl',
+  'downloadurl',
 ])
-const FAVORITES_URL_FIELDS = new Set(['picUrl', 'img', 'cover', 'coverUrl', 'pic'])
+const FAVORITES_URL_FIELDS = new Set(['picUrl', 'img', 'cover', 'coverUrl', 'pic', 'artwork', 'avatar'])
 
 function favoriteItemKey(item) {
   if (!item || typeof item !== 'object') return ''
@@ -26,13 +50,29 @@ function favoriteItemKey(item) {
   return fallback ? `raw:${fallback}` : ''
 }
 
-function sanitizeFavoriteItemForEvent(item) {
+function sanitizeFavoriteValue(value, depth = 0) {
+  if (depth > 4) return undefined
+  if (Array.isArray(value)) {
+    return value.map((row) => sanitizeFavoriteValue(row, depth + 1)).filter((row) => row !== undefined)
+  }
+  if (!value || typeof value !== 'object') return value
+  return sanitizeFavoriteItemForEvent(value, depth + 1)
+}
+
+function sanitizeFavoriteItemForEvent(item, depth = 0) {
   if (!item || typeof item !== 'object') return item
+  if (depth > 4) return {}
   const out = {}
   for (const [k, v] of Object.entries(item)) {
-    if (FAVORITES_STRIP_FIELDS.has(k.toLowerCase())) continue
+    const keyLow = k.toLowerCase()
+    if (FAVORITES_STRIP_FIELDS.has(keyLow)) continue
     if (FAVORITES_URL_FIELDS.has(k) && typeof v === 'string') {
       out[k] = stripSensitiveUrlParams(v)
+      continue
+    }
+    if (v && typeof v === 'object') {
+      const nested = sanitizeFavoriteValue(v, depth + 1)
+      if (nested !== undefined) out[k] = nested
       continue
     }
     out[k] = v
