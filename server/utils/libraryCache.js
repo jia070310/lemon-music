@@ -1424,14 +1424,13 @@ function artistToId(name) {
   return encodeURIComponent(String(name || ''))
 }
 
-/** SQL：判定多歌手署名（与 splitArtists 分隔符大致对齐） */
+/** SQL：判定多歌手署名（与 splitArtists 分隔符大致对齐，不拆中文「和/与」） */
 const MULTI_ARTIST_SQL = `(
   instr(artist, ' / ') > 0 OR instr(artist, '/') > 0
   OR instr(artist, ';') > 0 OR instr(artist, '|') > 0
   OR instr(artist, '_') > 0
   OR instr(artist, '、') > 0 OR instr(artist, '，') > 0 OR instr(artist, ',') > 0
   OR instr(artist, '&') > 0 OR instr(artist, '＆') > 0 OR instr(artist, '×') > 0
-  OR instr(artist, '和') > 0 OR instr(artist, '与') > 0
   OR instr(lower(artist), ' feat') > 0 OR instr(lower(artist), ' ft') > 0
   OR instr(lower(artist), ' featuring') > 0
 )`
@@ -1460,12 +1459,6 @@ function pushArtistMatchFilter(clauses, params, artist) {
     OR artist LIKE ? ESCAPE '\\'
     OR artist LIKE ? ESCAPE '\\'
     OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
   )`)
   params.push(
     name,
@@ -1478,13 +1471,6 @@ function pushArtistMatchFilter(clauses, params, artist) {
     `${esc}\\_%`,
     `%\\_${esc}`,
     `%\\_${esc}\\_%`,
-    // A和B / A与B
-    `${esc}和%`,
-    `%和${esc}`,
-    `%和${esc}和%`,
-    `${esc}与%`,
-    `%与${esc}`,
-    `%与${esc}与%`,
     // 、 ， ,
     `${esc}、%`,
     `%、${esc}`,
