@@ -40,7 +40,7 @@ import {
 } from './utils/musicFreeRuntime.js'
 import { formatUserError } from './utils/userError.js'
 import { assertMusicUrl } from './utils/sourceResult.js'
-import { getSourceHealth } from './utils/sourceHealth.js'
+import { getSourceHealth, getSourceShortCooldown } from './utils/sourceHealth.js'
 import { getProbeScore } from './utils/sourceProbeStore.js'
 import { isSourcePlatformEnabled } from './utils/enabledPlatforms.js'
 import { isValidPlatformKey } from './utils/platformCatalog.js'
@@ -1018,18 +1018,18 @@ function resolveCandidates(source, action, allowedSourceIds = null, userId = nul
       })
       .reverse()
   }
-  // 该平台历史上「完整」的音源优先，「多为试听」的靠后
+  // 该平台历史上「完整」的音源优先，「多为试听」与短冷却中的靠后
   return candidates
     .map((entry, idx) => ({
       entry,
       idx,
-      score: platformHealthScore(entry.id, source),
+      score: scoreCandidate(entry.id, source),
     }))
     .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
     .map((x) => x.entry)
 }
 
-function platformHealthScore(sourceId, platform) {
+export function scoreCandidate(sourceId, platform) {
   let score = 0
   try {
     const h = getSourceHealth(sourceId)
@@ -1040,6 +1040,11 @@ function platformHealthScore(sourceId, platform) {
       else if (p?.level === 'watch') score -= 10
       else if (h.level === 'preview' && !(h.platforms || []).length) score -= 30
     }
+  } catch {}
+  // 极短占位音频自动短冷却：重度降权（-1000），有其他健康源时自动优先切走，仅剩该源时仍可兜底
+  try {
+    const cd = getSourceShortCooldown(sourceId, platform)
+    if (cd?.active) score -= 1000
   } catch {}
   // 周期探针：延迟与可用性参与智能排序
   try {

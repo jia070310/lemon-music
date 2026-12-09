@@ -2,28 +2,85 @@
 const PLAY_URL_TTL_MS = 8 * 60 * 1000
 const MAX_ENTRIES = 120
 
-/** @type {Map<string, { url: string, expiresAt: number }>} */
+/**
+ * @typedef {{ id: string, name: string, switched: boolean, fromId: string|null, fromName: string|null }} CachedSourceInfo
+ * @typedef {{ url: string, expiresAt: number, sourceId: string, platform: string, sourceInfo: CachedSourceInfo|null }} PlayUrlCacheEntry
+ */
+
+/** @type {Map<string, PlayUrlCacheEntry>} */
 const cache = new Map()
-/** @type {Map<string, Promise<string>>} */
+/** @type {Map<string, Promise<PlayUrlCacheEntry|null>>} */
 const inflightFetches = new Map()
+
+function sanitizeSourceInfo(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = String(raw.id || '').trim()
+  if (!id) return null
+  return {
+    id,
+    name: String(raw.name || id).trim() || id,
+    switched: Boolean(raw.switched),
+    fromId: raw.fromId ? String(raw.fromId).trim() : null,
+    fromName: raw.fromName ? String(raw.fromName).trim() : null,
+  }
+}
+
+function cloneEntry(entry) {
+  if (!entry) return null
+  return {
+    url: entry.url,
+    expiresAt: entry.expiresAt,
+    sourceId: entry.sourceId || '',
+    platform: entry.platform || '',
+    sourceInfo: entry.sourceInfo ? { ...entry.sourceInfo } : null,
+  }
+}
 
 export function buildPlayUrlCacheKey(source, songId, quality = '128k') {
   return `${source || ''}:${songId || ''}:${quality || '128k'}`
 }
 
-export function getCachedPlayUrl(key) {
+export function getCachedPlayUrlEntry(key) {
+  if (!key) return null
   const entry = cache.get(key)
-  if (!entry) return ''
+  if (!entry) return null
   if (Date.now() > entry.expiresAt) {
     cache.delete(key)
-    return ''
+    return null
   }
-  return entry.url
+  return cloneEntry(entry)
 }
 
-export function setCachedPlayUrl(key, url, ttlMs = PLAY_URL_TTL_MS) {
+export function getCachedPlayUrl(key) {
+  const entry = getCachedPlayUrlEntry(key)
+  return entry ? entry.url : ''
+}
+
+export function setCachedPlayUrl(key, url, ttlOrOpts = PLAY_URL_TTL_MS, extraOpts = null) {
   if (!key || !url) return
-  cache.set(key, { url, expiresAt: Date.now() + ttlMs })
+  let ttlMs = PLAY_URL_TTL_MS
+  let opts = {}
+  if (typeof ttlOrOpts === 'number') {
+    ttlMs = Number.isFinite(ttlOrOpts) ? ttlOrOpts : PLAY_URL_TTL_MS
+    if (extraOpts && typeof extraOpts === 'object') opts = extraOpts
+  } else if (ttlOrOpts && typeof ttlOrOpts === 'object') {
+    opts = ttlOrOpts
+    if (opts.ttlMs != null && Number.isFinite(Number(opts.ttlMs))) {
+      ttlMs = Number(opts.ttlMs)
+    }
+  }
+  const sourceInfo = sanitizeSourceInfo(opts.sourceInfo)
+  const sourceId = String(opts.sourceId || sourceInfo?.id || '').trim()
+  const platform = String(opts.platform || '').trim().toLowerCase()
+  const entry = {
+    url: String(url),
+    expiresAt: Date.now() + ttlMs,
+    sourceId,
+    platform,
+    sourceInfo,
+  }
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, entry)
   if (cache.size > MAX_ENTRIES) {
     const oldest = cache.keys().next().value
     if (oldest) cache.delete(oldest)
@@ -32,6 +89,23 @@ export function setCachedPlayUrl(key, url, ttlMs = PLAY_URL_TTL_MS) {
 
 export function clearCachedPlayUrl(key) {
   if (key) cache.delete(key)
+}
+
+export function clearCachedPlayUrlsBySource(sourceId, platform = '') {
+  const sid = String(sourceId || '').trim()
+  if (!sid) return 0
+  const plat = String(platform || '').trim().toLowerCase()
+  let removed = 0
+  for (const [key, entry] of cache.entries()) {
+    if (entry.sourceId !== sid) continue
+    if (plat) {
+      const entryPlat = entry.platform || String(key).split(':')[0].toLowerCase()
+      if (entryPlat !== plat) continue
+    }
+    cache.delete(key)
+    removed += 1
+  }
+  return removed
 }
 
 export function trimPlayUrlCache(keepEntries = 40) {
@@ -49,24 +123,66 @@ export function getPlayUrlCacheStats() {
   return { size: cache.size, maxEntries: MAX_ENTRIES, inflight: inflightFetches.size }
 }
 
-/** 合并同一首歌的并发取链请求 */
-export async function getOrFetchPlayUrl(key, fetcher) {
-  const cached = getCachedPlayUrl(key)
-  if (cached) return cached
+function normalizeFetchedResult(result) {
+  if (!result) return null
+  if (typeof result === 'string') {
+    return result ? { url: result, sourceId: '', platform: '', sourceInfo: null } : null
+  }
+  if (typeof result === 'object' && result.url) {
+    return {
+      url: String(result.url),
+      ttlMs: result.ttlMs,
+      sourceId: result.sourceId,
+      platform: result.platform,
+      sourceInfo: result.sourceInfo,
+    }
+  }
+  return null
+}
 
-  const pending = inflightFetches.get(key)
-  if (pending) return pending
+/** 合并同一首歌的并发取链请求并返回完整缓存条目（含 sourceInfo） */
+export async function getOrFetchPlayUrlEntry(key, fetcher, { bypassCache = false } = {}) {
+  if (!bypassCache) {
+    const cached = getCachedPlayUrlEntry(key)
+    if (cached) return { ...cached, cached: true }
+
+    const pending = inflightFetches.get(key)
+    if (pending) {
+      const shared = await pending
+      return shared ? { ...cloneEntry(shared), cached: false } : null
+    }
+  }
 
   const promise = Promise.resolve()
     .then(fetcher)
-    .then((url) => {
-      if (url) setCachedPlayUrl(key, url)
-      return url || ''
+    .then((raw) => {
+      const normalized = normalizeFetchedResult(raw)
+      if (!normalized?.url) return null
+      setCachedPlayUrl(key, normalized.url, normalized)
+      const stored = getCachedPlayUrlEntry(key)
+      if (stored) return stored
+      const sourceInfo = sanitizeSourceInfo(normalized.sourceInfo)
+      return {
+        url: normalized.url,
+        expiresAt: Date.now(),
+        sourceId: String(normalized.sourceId || sourceInfo?.id || '').trim(),
+        platform: String(normalized.platform || '').trim().toLowerCase(),
+        sourceInfo,
+      }
     })
     .finally(() => {
-      inflightFetches.delete(key)
+      if (!bypassCache && inflightFetches.get(key) === promise) {
+        inflightFetches.delete(key)
+      }
     })
 
-  inflightFetches.set(key, promise)
-  return promise
+  if (!bypassCache) inflightFetches.set(key, promise)
+  const entry = await promise
+  return entry ? { ...cloneEntry(entry), cached: false } : null
+}
+
+/** 合并同一首歌的并发取链请求（向后兼容，返回 URL 字符串） */
+export async function getOrFetchPlayUrl(key, fetcher) {
+  const entry = await getOrFetchPlayUrlEntry(key, fetcher)
+  return entry?.url || ''
 }

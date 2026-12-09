@@ -4,6 +4,7 @@ import {
   clearPreviewAutoCloseSkip,
 } from './enabledPlatforms.js'
 import { platformDisplayName } from './platformCatalog.js'
+import { clearCachedPlayUrlsBySource } from './playUrlCache.js'
 
 const HEALTH_KEY = 'source.health'
 const WINDOW = 20
@@ -11,6 +12,23 @@ const MIN_SAMPLES = 5
 const UNHEALTHY_RATIO = 0.5
 /** 有「完整」与「试听」两类平台并存时，标为混合 */
 const MIXED_OK_RATIO = 0.35
+
+/** 极短占位音频自动短冷却参数（纯内存，不放大 DB 写入） */
+const SHORT_AUDIO_THRESHOLD_SEC = 5
+const SHORT_COOLDOWN_CONSECUTIVE_THRESHOLD = 2
+export const SHORT_COOLDOWN_TTL_MS = 10 * 60 * 1000
+const MAX_SHORT_COOLDOWN_ENTRIES = 500
+
+/**
+ * @type {Map<string, {
+ *   sourceId: string,
+ *   platform: string,
+ *   consecutiveShortCount: number,
+ *   cooldownUntil: number,
+ *   updatedAt: number,
+ * }>}
+ */
+const shortCooldownMap = new Map()
 
 const PLATFORM_LABELS = {
   kw: '酷我',
@@ -64,6 +82,115 @@ function normalizePlatform(platform) {
   const p = String(platform || '').trim().toLowerCase()
   if (!p || p === 'local' || p === 'all') return ''
   return p.slice(0, 16)
+}
+
+function resolveNowMs(now) {
+  if (typeof now === 'function') {
+    const v = Number(now())
+    if (Number.isFinite(v)) return v
+  }
+  if (now != null && Number.isFinite(Number(now))) return Number(now)
+  return Date.now()
+}
+
+function shortCooldownKey(sourceId, platform) {
+  return `${sourceId}|${platform}`
+}
+
+function pruneShortCooldownMap(nowMs) {
+  for (const [k, entry] of shortCooldownMap.entries()) {
+    if (entry.cooldownUntil > 0 && nowMs >= entry.cooldownUntil) {
+      shortCooldownMap.delete(k)
+    }
+  }
+  while (shortCooldownMap.size > MAX_SHORT_COOLDOWN_ENTRIES) {
+    const oldestKey = shortCooldownMap.keys().next().value
+    if (!oldestKey) break
+    shortCooldownMap.delete(oldestKey)
+  }
+}
+
+function readShortCooldownEntry(key, nowMs) {
+  const entry = shortCooldownMap.get(key)
+  if (!entry) return null
+  if (entry.cooldownUntil > 0 && nowMs >= entry.cooldownUntil) {
+    shortCooldownMap.delete(key)
+    return null
+  }
+  return entry
+}
+
+function getSourceShortCooldownSummary(sourceId, opts = {}) {
+  const id = String(sourceId || '').trim()
+  if (!id) return { shortCooldownRemainingSec: 0, shortCooldownPlatforms: [] }
+  const nowMs = resolveNowMs(opts?.now)
+  const platforms = []
+  let maxRemainingSec = 0
+  for (const [key, entry] of shortCooldownMap.entries()) {
+    if (entry.sourceId !== id) continue
+    if (entry.cooldownUntil <= 0) continue
+    if (nowMs >= entry.cooldownUntil) {
+      shortCooldownMap.delete(key)
+      continue
+    }
+    const remainingSec = Math.max(1, Math.ceil((entry.cooldownUntil - nowMs) / 1000))
+    if (remainingSec > maxRemainingSec) maxRemainingSec = remainingSec
+    platforms.push({
+      id: entry.platform || 'all',
+      label: entry.platform ? platformLabel(entry.platform) : '全局',
+      remainingSec,
+      consecutiveShortCount: entry.consecutiveShortCount || 0,
+    })
+  }
+  platforms.sort((a, b) => b.remainingSec - a.remainingSec)
+  return {
+    shortCooldownRemainingSec: maxRemainingSec,
+    shortCooldownPlatforms: platforms,
+  }
+}
+
+export function getSourceShortCooldown(sourceId, platform = '', opts = {}) {
+  const id = String(sourceId || '').trim()
+  if (!id) {
+    return { active: false, remainingSec: 0, cooldownUntil: 0, consecutiveShortCount: 0 }
+  }
+  const nowMs = resolveNowMs(opts?.now)
+  const plat = normalizePlatform(platform)
+  const exact = readShortCooldownEntry(shortCooldownKey(id, plat), nowMs)
+  const fallback = (!exact || exact.cooldownUntil <= nowMs) && plat
+    ? readShortCooldownEntry(shortCooldownKey(id, ''), nowMs)
+    : null
+  const picked = (exact && exact.cooldownUntil > nowMs)
+    ? exact
+    : ((fallback && fallback.cooldownUntil > nowMs) ? fallback : exact)
+  if (!picked) {
+    return { active: false, remainingSec: 0, cooldownUntil: 0, consecutiveShortCount: 0 }
+  }
+  const active = picked.cooldownUntil > nowMs
+  const remainingSec = active ? Math.max(1, Math.ceil((picked.cooldownUntil - nowMs) / 1000)) : 0
+  return {
+    active,
+    remainingSec,
+    cooldownUntil: active ? picked.cooldownUntil : 0,
+    consecutiveShortCount: picked.consecutiveShortCount || 0,
+  }
+}
+
+export function clearSourceShortCooldown(sourceId, platform = '') {
+  const id = String(sourceId || '').trim()
+  if (!id) return 0
+  const plat = normalizePlatform(platform)
+  if (plat) {
+    return shortCooldownMap.delete(shortCooldownKey(id, plat)) ? 1 : 0
+  }
+  let removed = 0
+  for (const [key, entry] of shortCooldownMap.entries()) {
+    if (entry.sourceId === id) {
+      shortCooldownMap.delete(key)
+      removed += 1
+    }
+  }
+  return removed
 }
 
 function platformLabel(key) {
@@ -139,7 +266,7 @@ function buildTip(level, overall, platforms) {
   return `${base}，音源可能主要为试听。完整曲请更换或额外激活其他音源。`
 }
 
-function summarize(entry) {
+function summarize(entry, sourceId = '') {
   const outcomes = Array.isArray(entry.outcomes) ? entry.outcomes : []
   const byPlatform = entry.byPlatform && typeof entry.byPlatform === 'object' ? entry.byPlatform : {}
   const overall = summarizeOutcomes(outcomes)
@@ -149,8 +276,10 @@ function summarize(entry) {
     level = 'unknown'
   }
   const shouldWarn = (level === 'preview' || level === 'mixed') && !entry.dismissed
+  const sid = String(sourceId || entry.sourceId || '').trim()
   return {
     ...entry,
+    ...(sid ? { sourceId: sid } : {}),
     outcomes,
     byPlatform,
     sampleCount: overall.sampleCount,
@@ -173,17 +302,18 @@ function pushOutcome(list, isPreview) {
 }
 
 /** Record one outcome for a source. isPreview=true means clip/trial length. */
-export function recordSourceHealthOutcome(sourceId, isPreview, platform = '', userId = null) {
+export function recordSourceHealthOutcome(sourceId, isPreview, platform = '', userId = null, opts = {}) {
   const id = String(sourceId || '').trim()
   if (!id) return null
+  const previewFlag = Boolean(isPreview)
   const map = readAll()
   const prev = map[id] || emptyEntry()
-  const outcomes = pushOutcome(prev.outcomes, isPreview)
+  const outcomes = pushOutcome(prev.outcomes, previewFlag)
   const byPlatform = { ...(prev.byPlatform && typeof prev.byPlatform === 'object' ? prev.byPlatform : {}) }
   const plat = normalizePlatform(platform)
   if (plat) {
     const bucket = byPlatform[plat] || emptyPlatformBucket()
-    byPlatform[plat] = { outcomes: pushOutcome(bucket.outcomes, isPreview) }
+    byPlatform[plat] = { outcomes: pushOutcome(bucket.outcomes, previewFlag) }
   }
 
   let dismissed = Boolean(prev.dismissed)
@@ -193,7 +323,7 @@ export function recordSourceHealthOutcome(sourceId, isPreview, platform = '', us
     byPlatform,
     dismissed,
     updatedAt: new Date().toISOString(),
-  })
+  }, id)
   // recovered → clear dismiss; still bad → keep dismissed until user sees again after new samples
   if (draft.level === 'ok' || draft.level === 'unknown') dismissed = false
 
@@ -203,9 +333,50 @@ export function recordSourceHealthOutcome(sourceId, isPreview, platform = '', us
     byPlatform,
     dismissed,
     updatedAt: new Date().toISOString(),
-  })
+  }, id)
   map[id] = next
   writeAll(map)
+
+  // < 5s 极短占位音频自动短冷却（纯内存状态机）
+  const nowMs = resolveNowMs(opts?.now)
+  const ttlMs = (opts?.cooldownTtlMs != null && Number.isFinite(Number(opts.cooldownTtlMs)) && Number(opts.cooldownTtlMs) > 0)
+    ? Number(opts.cooldownTtlMs)
+    : SHORT_COOLDOWN_TTL_MS
+  const actualSec = opts?.actualSec != null ? Number(opts.actualSec) : NaN
+  const cdKey = shortCooldownKey(id, plat)
+  if (!previewFlag) {
+    shortCooldownMap.delete(cdKey)
+  } else if (Number.isFinite(actualSec) && actualSec > 0 && actualSec < SHORT_AUDIO_THRESHOLD_SEC) {
+    const existing = readShortCooldownEntry(cdKey, nowMs)
+    const consecutiveShortCount = (existing?.consecutiveShortCount || 0) + 1
+    let cooldownUntil = existing?.cooldownUntil || 0
+    if (consecutiveShortCount >= SHORT_COOLDOWN_CONSECUTIVE_THRESHOLD) {
+      cooldownUntil = nowMs + ttlMs
+      clearCachedPlayUrlsBySource(id, plat)
+    }
+    if (shortCooldownMap.has(cdKey)) shortCooldownMap.delete(cdKey)
+    shortCooldownMap.set(cdKey, {
+      sourceId: id,
+      platform: plat,
+      consecutiveShortCount,
+      cooldownUntil,
+      updatedAt: nowMs,
+    })
+    pruneShortCooldownMap(nowMs)
+  } else if (Number.isFinite(actualSec) && actualSec >= SHORT_AUDIO_THRESHOLD_SEC) {
+    const existing = readShortCooldownEntry(cdKey, nowMs)
+    if (existing) {
+      if (existing.cooldownUntil > nowMs) {
+        shortCooldownMap.set(cdKey, {
+          ...existing,
+          consecutiveShortCount: 0,
+          updatedAt: nowMs,
+        })
+      } else {
+        shortCooldownMap.delete(cdKey)
+      }
+    }
+  }
 
   if (userId && plat) {
     const platView = (next.platforms || []).find((p) => p.id === plat)
@@ -223,14 +394,14 @@ export function getSourceHealth(sourceId) {
   if (!id) return null
   const map = readAll()
   if (!map[id]) return null
-  return summarize(map[id])
+  return summarize(map[id], id)
 }
 
 export function getAllSourceHealth() {
   const map = readAll()
   const out = {}
   for (const [id, entry] of Object.entries(map)) {
-    out[id] = summarize(entry)
+    out[id] = summarize(entry, id)
   }
   return out
 }
@@ -245,7 +416,7 @@ export function dismissSourceHealth(sourceId) {
     ...prev,
     dismissed: true,
     updatedAt: new Date().toISOString(),
-  })
+  }, id)
   next.unhealthy = false
   next.tip = ''
   next.badge = ''
@@ -260,11 +431,28 @@ export function clearSourceHealth(sourceId) {
   const map = readAll()
   delete map[id]
   writeAll(map)
+  clearSourceShortCooldown(id)
 }
 
-export function sourceHealthPublicView(entry) {
-  if (!entry) return null
-  const summarized = entry.level ? entry : summarize(entry)
+export function sourceHealthPublicView(entry, sourceId = '', opts = {}) {
+  const resolvedId = String(sourceId || entry?.sourceId || '').trim()
+  const cooldown = getSourceShortCooldownSummary(resolvedId, opts)
+  if (!entry) {
+    if (!cooldown.shortCooldownRemainingSec) return null
+    return {
+      unhealthy: false,
+      level: 'unknown',
+      badge: '',
+      tip: '',
+      previewCount: 0,
+      sampleCount: 0,
+      ratio: 0,
+      platforms: [],
+      shortCooldownRemainingSec: cooldown.shortCooldownRemainingSec,
+      shortCooldownPlatforms: cooldown.shortCooldownPlatforms,
+    }
+  }
+  const summarized = entry.level ? entry : summarize(entry, resolvedId)
   return {
     unhealthy: Boolean(summarized.unhealthy),
     level: summarized.level || 'unknown',
@@ -281,5 +469,7 @@ export function sourceHealthPublicView(entry) {
       previewCount: p.previewCount,
       ratio: p.ratio,
     })),
+    shortCooldownRemainingSec: cooldown.shortCooldownRemainingSec,
+    shortCooldownPlatforms: cooldown.shortCooldownPlatforms,
   }
 }

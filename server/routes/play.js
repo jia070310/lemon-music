@@ -17,7 +17,12 @@ import {
 import { isAllowedMediaPath, mapToContainerPath } from '../utils/filePaths.js'
 import { formatUserError } from '../utils/userError.js'
 import { logRuntime } from '../utils/runtimeLog.js'
-import { buildPlayUrlCacheKey, getCachedPlayUrl, getOrFetchPlayUrl, clearCachedPlayUrl } from '../utils/playUrlCache.js'
+import {
+  buildPlayUrlCacheKey,
+  getCachedPlayUrlEntry,
+  getOrFetchPlayUrlEntry,
+  clearCachedPlayUrl,
+} from '../utils/playUrlCache.js'
 import { createLimiter, withTimeout } from '../utils/asyncLimit.js'
 import { getDB } from '../db.js'
 import { buildSourceFallbackOffer, buildSourceInfoPayload, getSourceFallbackMode } from '../utils/sourceFallback.js'
@@ -249,14 +254,22 @@ export async function resolvePlayStreamRel(req) {
   const bypassCache = Boolean(refresh)
     || (Array.isArray(skipSourceIds) && skipSourceIds.length > 0)
   if (refresh) clearCachedPlayUrl(cacheKey)
-  const cached = bypassCache ? null : getCachedPlayUrl(cacheKey)
+  const cached = bypassCache ? null : getCachedPlayUrlEntry(cacheKey)
   if (cached) {
-    return { rel: cached, extra: { cached: true } }
+    const cachedSourceInfo = cached.sourceInfo || (cached.sourceId
+      ? { id: cached.sourceId, name: cached.sourceId, switched: false, fromId: null, fromName: null }
+      : null)
+    return {
+      rel: cached.url,
+      extra: {
+        cached: true,
+        ...(cachedSourceInfo ? { sourceInfo: cachedSourceInfo } : {}),
+      },
+    }
   }
 
-  let wrappedSourceInfo = null
   const allowedSourceIds = getStoredActiveSourceIds(req.user?.id)
-  const wrapped = await playUrlLimiter(() => getOrFetchPlayUrl(cacheKey, async () => {
+  const fetched = await playUrlLimiter(() => getOrFetchPlayUrlEntry(cacheKey, async () => {
     const result = await withTimeout(
       requestSourceWithMeta(source, 'musicUrl', {
         type,
@@ -274,13 +287,23 @@ export async function resolvePlayStreamRel(req) {
     )
     const url = extractMusicUrl(result.data)
     if (!url) throw new Error('获取播放链接失败')
-    wrappedSourceInfo = buildSourceInfoPayload(result)
-    return wrapPlayUrl(url, source, cacheKey)
-  }))
+    const sourceInfo = buildSourceInfoPayload(result)
+    return {
+      url: wrapPlayUrl(url, source, cacheKey),
+      sourceId: result.sourceId || sourceInfo?.id || '',
+      platform: source,
+      sourceInfo,
+    }
+  }, { bypassCache }))
+
+  if (!fetched?.url) throw new Error('获取播放链接失败')
 
   return {
-    rel: wrapped,
-    extra: wrappedSourceInfo ? { sourceInfo: wrappedSourceInfo } : {},
+    rel: fetched.url,
+    extra: {
+      ...(fetched.cached ? { cached: true } : {}),
+      ...(fetched.sourceInfo ? { sourceInfo: fetched.sourceInfo } : {}),
+    },
   }
 }
 

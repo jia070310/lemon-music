@@ -4658,8 +4658,14 @@ async function playUrlAndVerifyFull(item, source, {
   const preview = detectPreviewClip(actual, expected)
   const sourceId = currentPlaySourceApiId || sourceApiId || ''
   const platform = item.source || source || ''
+  const reportSongId = item.songId || item.songmid || item.hash || item.copyrightId || item.id || ''
   if (sourceId) {
-    api.source.reportHealth(sourceId, Boolean(preview), platform).catch(() => {})
+    api.source.reportHealth(sourceId, Boolean(preview), platform, {
+      actualSec: actual,
+      expectedSec: expected,
+      songId: reportSongId,
+      quality: q,
+    }).catch(() => {})
   }
   if (preview) {
     clearCachedPlayUrl(item, source, q)
@@ -4784,8 +4790,16 @@ function maybeWarnPreviewClip(item, source) {
   const info = detectPreviewClip(actual, expected)
   const sourceId = currentPlaySourceApiId
   const platform = item.source || source || ''
+  const reportSongId = item.songId || item.songmid || item.hash || item.copyrightId || item.id || ''
+  const reportQuality = currentPlayQuality.value || resolveTrackPlayQuality(item) || getPlayQuality() || ''
+  const reportExtra = {
+    actualSec: actual,
+    expectedSec: expected,
+    songId: reportSongId,
+    quality: reportQuality,
+  }
   if (info) {
-    if (sourceId) api.source.reportHealth(sourceId, true, platform).catch(() => {})
+    if (sourceId) api.source.reportHealth(sourceId, true, platform, reportExtra).catch(() => {})
     if (previewSwitchInFlight) {
       previewWarnedTrackKey = trackKey
       showPlayerNotice(formatPreviewClipMessage(info))
@@ -4809,7 +4823,7 @@ function maybeWarnPreviewClip(item, source) {
     return
   }
   previewWarnedTrackKey = trackKey
-  if (sourceId) api.source.reportHealth(sourceId, false, platform).catch(() => {})
+  if (sourceId) api.source.reportHealth(sourceId, false, platform, reportExtra).catch(() => {})
 }
 
 function pickRandomIndex(exclude = -1) {

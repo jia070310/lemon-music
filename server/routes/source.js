@@ -29,6 +29,11 @@ import {
   recordSourceHealthOutcome,
   sourceHealthPublicView,
 } from '../utils/sourceHealth.js'
+import {
+  buildPlayUrlCacheKey,
+  getCachedPlayUrlEntry,
+  clearCachedPlayUrl,
+} from '../utils/playUrlCache.js'
 import { parseScriptMeta, metaToDbFields, scriptUpdateUrl } from '../utils/parseScriptMeta.js'
 import { peekPluginMeta, tryParsePluginManifest } from '../utils/musicFreeRuntime.js'
 import { fetchSourceScriptFromUrl } from '../utils/fetchSourceScript.js'
@@ -174,7 +179,7 @@ sourceRouter.get('/list', (req, res) => {
     sources: JSON.parse(r.sources || '{}'),
     active: activeIds.has(r.id),
     health: {
-      ...(sourceHealthPublicView(healthMap[r.id]) || {}),
+      ...(sourceHealthPublicView(healthMap[r.id], r.id) || {}),
       autoClosedPlatforms: getAutoClosedPlatformsPublic(req.user?.id, r.id),
     },
     probe: probeView.sources?.[r.id] || null,
@@ -568,7 +573,7 @@ sourceRouter.get('/health', (req, res) => {
     const sources = {}
     for (const [id, entry] of Object.entries(map)) {
       sources[id] = {
-        ...(sourceHealthPublicView(entry) || {}),
+        ...(sourceHealthPublicView(entry, id) || {}),
         autoClosedPlatforms: getAutoClosedPlatformsPublic(req.user?.id, id),
       }
     }
@@ -578,21 +583,90 @@ sourceRouter.get('/health', (req, res) => {
   }
 })
 
+const REPORT_PLATFORM_RE = /^[a-z0-9_-]{1,32}$/i
+const REPORT_QUALITY_RE = /^[a-z0-9_-]{1,32}$/i
+const REPORT_CONTROL_OR_SPACE_RE = /[\s\u0000-\u001f\u007f]/
+
+function parseOptionalDurationSec(raw) {
+  if (raw == null || raw === '') return undefined
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0 || n > 86400) return undefined
+  return n
+}
+
+export function resolveReportCacheKey(body = {}) {
+  const rawCacheKey = typeof body.cacheKey === 'string' ? body.cacheKey.trim() : ''
+  if (rawCacheKey) {
+    if (rawCacheKey.length <= 256 && !REPORT_CONTROL_OR_SPACE_RE.test(rawCacheKey)) {
+      const firstColon = rawCacheKey.indexOf(':')
+      const lastColon = rawCacheKey.lastIndexOf(':')
+      if (firstColon > 0 && lastColon > firstColon + 1 && lastColon < rawCacheKey.length - 1) {
+        const plat = rawCacheKey.slice(0, firstColon)
+        const songId = rawCacheKey.slice(firstColon + 1, lastColon)
+        const quality = rawCacheKey.slice(lastColon + 1)
+        if (REPORT_PLATFORM_RE.test(plat) && songId.length <= 180 && REPORT_QUALITY_RE.test(quality)) {
+          return buildPlayUrlCacheKey(plat.toLowerCase(), songId, quality)
+        }
+      }
+    }
+    return ''
+  }
+
+  const rawPlat = String(body.platform || body.source || '').trim().toLowerCase()
+  const rawSongId = typeof body.songId === 'string' || typeof body.songId === 'number'
+    ? String(body.songId).trim()
+    : ''
+  if (!rawPlat || !REPORT_PLATFORM_RE.test(rawPlat)) return ''
+  if (!rawSongId || rawSongId.length > 180 || REPORT_CONTROL_OR_SPACE_RE.test(rawSongId)) return ''
+
+  const rawQuality = typeof body.quality === 'string' ? body.quality.trim() : ''
+  const quality = rawQuality
+    ? (REPORT_QUALITY_RE.test(rawQuality) ? rawQuality : '')
+    : '128k'
+  if (!quality) return ''
+  return buildPlayUrlCacheKey(rawPlat, rawSongId, quality)
+}
+
 /** 客户端上报试听片段检测结果（播放侧） */
 sourceRouter.post('/health/report', (req, res) => {
   try {
-    const { sourceId, isPreview, platform, source } = req.body || {}
-    if (!sourceId) return res.status(400).json({ error: '缺少 sourceId' })
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const sourceId = typeof body.sourceId === 'string' ? body.sourceId.trim() : ''
+    if (!sourceId || sourceId.length > 120 || REPORT_CONTROL_OR_SPACE_RE.test(sourceId)) {
+      return res.status(400).json({ error: '缺少或无效的 sourceId' })
+    }
+    const isPreview = Boolean(body.isPreview)
+    const rawPlatform = String(body.platform || body.source || '').trim().toLowerCase()
+    const platform = rawPlatform && REPORT_PLATFORM_RE.test(rawPlatform) ? rawPlatform : ''
+    const actualSec = parseOptionalDurationSec(body.actualSec)
+    const expectedSec = parseOptionalDurationSec(body.expectedSec)
+
+    if (isPreview) {
+      const targetCacheKey = resolveReportCacheKey({
+        cacheKey: body.cacheKey,
+        platform,
+        songId: body.songId,
+        quality: body.quality,
+      })
+      if (targetCacheKey) {
+        const existing = getCachedPlayUrlEntry(targetCacheKey)
+        if (!existing || !existing.sourceId || existing.sourceId === sourceId) {
+          clearCachedPlayUrl(targetCacheKey)
+        }
+      }
+    }
+
     const entry = recordSourceHealthOutcome(
       sourceId,
-      Boolean(isPreview),
-      platform || source || '',
+      isPreview,
+      platform,
       req.user?.id || null,
+      { actualSec, expectedSec },
     )
     res.json({
       ok: true,
       health: {
-        ...(sourceHealthPublicView(entry) || {}),
+        ...(sourceHealthPublicView(entry, sourceId) || {}),
         autoClosedPlatforms: getAutoClosedPlatformsPublic(req.user?.id, sourceId),
       },
     })
@@ -610,7 +684,7 @@ sourceRouter.post('/health/dismiss', (req, res) => {
     res.json({
       ok: true,
       health: {
-        ...(sourceHealthPublicView(entry) || {}),
+        ...(sourceHealthPublicView(entry, sourceId) || {}),
         autoClosedPlatforms: [],
       },
     })

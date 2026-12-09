@@ -287,10 +287,30 @@ export const api = {
     deleteFault: () => request('/source/fault/delete', { method: 'POST' }),
     dismissFault: () => request('/source/fault/dismiss', { method: 'POST' }),
     reimportFault: () => request('/source/fault/reimport', { method: 'POST' }),
-    reportHealth: (sourceId, isPreview, platform = '') => request('/source/health/report', {
-      method: 'POST',
-      body: { sourceId, isPreview: Boolean(isPreview), platform },
-    }),
+    reportHealth: (sourceId, isPreview, platform = '', extra = {}) => {
+      const body = { sourceId, isPreview: Boolean(isPreview), platform }
+      if (extra && typeof extra === 'object') {
+        if (extra.actualSec != null && Number.isFinite(Number(extra.actualSec))) {
+          body.actualSec = Number(extra.actualSec)
+        }
+        if (extra.expectedSec != null && Number.isFinite(Number(extra.expectedSec))) {
+          body.expectedSec = Number(extra.expectedSec)
+        }
+        if (extra.songId != null && String(extra.songId).trim()) {
+          body.songId = String(extra.songId).trim()
+        }
+        if (extra.quality != null && String(extra.quality).trim()) {
+          body.quality = String(extra.quality).trim()
+        }
+        if (extra.cacheKey != null && String(extra.cacheKey).trim()) {
+          body.cacheKey = String(extra.cacheKey).trim()
+        }
+      }
+      return request('/source/health/report', {
+        method: 'POST',
+        body,
+      })
+    },
     dismissHealth: (sourceId) => request('/source/health/dismiss', {
       method: 'POST',
       body: { sourceId },
