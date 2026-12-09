@@ -105,9 +105,10 @@ export function isRetryableDownloadError(error) {
   const code = error?.code || ''
   const text = `${message} ${code}`
   if (isNoActiveSourceError(error)) return false
-  // 假无损 / 试听片段：换其他激活音源再试同一音质
+  // 假无损 / 试听片段 / 上游错曲：换其他激活音源再试同一音质
   if (code === 'FAKE_LOSSLESS' || /假无损|假 FLAC|不是有效 FLAC|不是 FLAC/i.test(message)) return true
   if (code === 'PREVIEW_CLIP' || /仅提供约.*试听片段|时长不完整/i.test(message)) return true
+  if (code === 'WRONG_AUDIO' || /疑似错曲|上游返回错曲/i.test(message)) return true
   // 单源拒绝 / 链接失效：同档换其它激活音源再试
   if (/HTTP\s*40[134]|statusCode[:\s]*40[134]|\b40[134]\b|拒绝访问|下载响应异常/i.test(text)) return true
   if (/HTTP\s*429|statusCode[:\s]*429|\b429\b|请求过于频繁/i.test(text)) return true

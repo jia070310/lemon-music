@@ -17,6 +17,7 @@ import {
 import {
   cleanFilenameNoise,
   isPlaceholderName,
+  isTruePlaceholderTitledTrack,
   parseFilename,
 } from './filenameParse.js'
 import { canonicalizeTitle } from '../../shared/songIdentity.js'
@@ -110,6 +111,7 @@ function resolveTitleArtist(track) {
 }
 
 const TRACK_INDEX_TOKEN_RE = /^(?:cd|disc|track|第)?\s*\d{1,3}(?:\s*[首轨])?$/i
+const OPAQUE_FILENAME_RE = /^(?:\d+|[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
 
 function normalizeComparableTitle(raw) {
   const canonical = canonicalizeTitle(raw, { stripVersions: true })
@@ -156,9 +158,11 @@ function splitExplicitDashPair(cleanBase) {
 
 /**
  * 音质升级匹配前置护栏：校验内部标签与文件名是否冲突或含占位标题，防止错标盲配串歌覆盖。
- * - 若标签 title 为占位词（未知 / Unknown / Unknown Title / Track XX 等）→ 拒绝自动升级；
+ * - 若标签 title 为占位词（未知 / Unknown / Unknown Title / Track XX 等）→ 拒绝自动升级，
+ *   但保护真歌名即为《未知》/《Unknown》且文件名与真实歌手一致的曲目（如 `容祖儿 - 未知.flac`、`姜没 - Unknown.flac`）；
  * - 若文件名明确符合「歌手 - 歌名」（排除倒序「歌名 - 歌手」、简繁/标点/常见括号后缀差异），
- *   但内部非占位歌手与歌名同时与文件名冲突 → 拒绝自动升级；
+ *   则覆盖三类冲突：双冲突、缺/占位歌手但歌名冲突、同歌手但歌名严重不符；
+ * - 若文件名无横杠分隔但包含可读曲名（排除纯数字/哈希/UUID），歌名与文件名主干完全不符时亦拦截；
  * - 若标题一致但内部歌手为占位词，则剥离占位歌手并优先采用文件名中的真实歌手。
  */
 export function inspectUpgradeTagFilenameConflict({
@@ -172,6 +176,7 @@ export function inspectUpgradeTagFilenameConflict({
   const baseName = String(fileName || (filePath ? path.basename(filePath) : '')).trim()
   const stemNoExt = baseName.replace(/\.[^.\\/]+$/, '').trim()
   const cleanBase = cleanFilenameNoise(stemNoExt)
+  const filenameHint = cleanBase || baseName
   const dashPair = splitExplicitDashPair(cleanBase)
   const parsed = parseFilename(baseName)
 
@@ -182,6 +187,17 @@ export function inspectUpgradeTagFilenameConflict({
   )
 
   if (isPlaceholderName(rawTitle)) {
+    // 保护真歌名本身即为《未知》/《Unknown》的曲目（需歌手非占位且与文件名一致）
+    if (isTruePlaceholderTitledTrack({ filePath, fileName: baseName, title: rawTitle, artist: rawArtist })) {
+      return {
+        blocked: false,
+        code: '',
+        reason: '',
+        effectiveTitle: rawTitle,
+        effectiveArtist: rawArtist,
+        filenameHint,
+      }
+    }
     const label = rawTitle || '空'
     return {
       blocked: true,
@@ -191,32 +207,89 @@ export function inspectUpgradeTagFilenameConflict({
         : `标签歌名为占位词「${label}」，无法安全识别曲目，已拦截自动升级`,
       effectiveTitle: '',
       effectiveArtist: '',
+      filenameHint,
     }
   }
 
-  if (dashPair && !isPlaceholderName(rawArtist)) {
-    const titleMatchesEither =
+  const hasRealArtist = !isPlaceholderName(rawArtist)
+
+  if (dashPair) {
+    const titleMatchesRight =
       titlesLooselyMatch(rawTitle, dashPair.right)
-      || titlesLooselyMatch(rawTitle, dashPair.left)
-    const artistMatchesEither =
+      || titlesLooselyMatch(rawTitle, cleanFilenameNoise(dashPair.right))
+    const titleMatchesLeft =
+      titlesLooselyMatch(rawTitle, dashPair.left)
+      || titlesLooselyMatch(rawTitle, cleanFilenameNoise(dashPair.left))
+    const titleMatchesEither = titleMatchesRight || titleMatchesLeft
+    const artistMatchesEither = hasRealArtist && (
       isArtistConsistent(rawArtist, dashPair.left)
       || isArtistConsistent(rawArtist, dashPair.right)
-    if (!titleMatchesEither && !artistMatchesEither) {
+    )
+
+    if (hasRealArtist && !titleMatchesEither && !artistMatchesEither) {
       return {
         blocked: true,
         code: 'TAG_FILENAME_CONFLICT',
         reason: `标签（${rawArtist} - ${rawTitle}）与文件名（${cleanBase}）冲突，疑似错标，已拦截自动升级`,
         effectiveTitle: rawTitle,
         effectiveArtist: rawArtist,
+        filenameHint,
+      }
+    }
+    if (!hasRealArtist && !titleMatchesEither) {
+      return {
+        blocked: true,
+        code: 'TAG_FILENAME_CONFLICT',
+        reason: `标签歌名（${rawTitle}）与文件名（${cleanBase}）不符且缺少有效歌手，疑似错标，已拦截自动升级`,
+        effectiveTitle: rawTitle,
+        effectiveArtist: '',
+        filenameHint,
+      }
+    }
+    if (hasRealArtist && artistMatchesEither && !titleMatchesEither) {
+      return {
+        blocked: true,
+        code: 'TAG_FILENAME_CONFLICT',
+        reason: `标签歌名（${rawTitle}）与文件名（${cleanBase}）严重不符，疑似错标，已拦截自动升级`,
+        effectiveTitle: rawTitle,
+        effectiveArtist: rawArtist,
+        filenameHint,
+      }
+    }
+  } else if (
+    cleanBase
+    && !isPlaceholderName(cleanBase)
+    && !TRACK_INDEX_TOKEN_RE.test(cleanBase)
+    && !OPAQUE_FILENAME_RE.test(cleanBase)
+  ) {
+    const parsedTitleCandidate = parsed.title && !isPlaceholderName(parsed.title) ? parsed.title : ''
+    const titleMatchesNoDash =
+      titlesLooselyMatch(rawTitle, cleanBase)
+      || (parsedTitleCandidate && titlesLooselyMatch(rawTitle, parsedTitleCandidate))
+      || (hasRealArtist && isArtistConsistent(rawArtist, cleanBase) && cleanBase.toLowerCase().includes(rawTitle.toLowerCase()))
+    if (!titleMatchesNoDash) {
+      return {
+        blocked: true,
+        code: 'TAG_FILENAME_CONFLICT',
+        reason: `标签歌名（${rawTitle}）与文件名（${cleanBase}）不符，疑似错标，已拦截自动升级`,
+        effectiveTitle: rawTitle,
+        effectiveArtist: hasRealArtist ? rawArtist : '',
+        filenameHint,
       }
     }
   }
 
-  let effectiveArtist = isPlaceholderName(rawArtist) ? '' : rawArtist
+  let effectiveArtist = hasRealArtist ? rawArtist : ''
   if (!effectiveArtist && dashPair) {
-    if (titlesLooselyMatch(rawTitle, dashPair.right) && !isPlaceholderName(dashPair.left)) {
+    if (
+      (titlesLooselyMatch(rawTitle, dashPair.right) || titlesLooselyMatch(rawTitle, cleanFilenameNoise(dashPair.right)))
+      && !isPlaceholderName(dashPair.left)
+    ) {
       effectiveArtist = dashPair.left
-    } else if (titlesLooselyMatch(rawTitle, dashPair.left) && !isPlaceholderName(dashPair.right)) {
+    } else if (
+      (titlesLooselyMatch(rawTitle, dashPair.left) || titlesLooselyMatch(rawTitle, cleanFilenameNoise(dashPair.left)))
+      && !isPlaceholderName(dashPair.right)
+    ) {
       effectiveArtist = dashPair.right
     }
   }
@@ -227,6 +300,7 @@ export function inspectUpgradeTagFilenameConflict({
     reason: '',
     effectiveTitle: rawTitle,
     effectiveArtist,
+    filenameHint,
   }
 }
 
@@ -420,9 +494,17 @@ export function scanLossyLibraryTracks(userId, {
       continue
     }
 
+    const fileName = t.fileName || path.basename(t.filePath || '')
+    const guard = inspectUpgradeTagFilenameConflict({
+      filePath: t.filePath,
+      fileName,
+      title,
+      artist,
+    })
+
     const entry = {
       filePath: t.filePath,
-      fileName: t.fileName || path.basename(t.filePath || ''),
+      fileName,
       title,
       artist,
       album: String(t.album || '').trim(),
@@ -431,6 +513,10 @@ export function scanLossyLibraryTracks(userId, {
       localLabel: local.label || (ext ? ext.toUpperCase() : '未知'),
       size: Number(t.size) || 0,
       isLossless: LOSSLESS_EXTS.has(ext),
+      tagConflict: guard.blocked === true,
+      tagConflictCode: guard.blocked ? (guard.code || 'TAG_FILENAME_CONFLICT') : '',
+      tagConflictReason: guard.blocked ? (guard.reason || '') : '',
+      filenameHint: guard.filenameHint || fileName,
     }
     allByFormat.push(entry)
 
@@ -443,8 +529,12 @@ export function scanLossyLibraryTracks(userId, {
     upgradable.push(entry)
   }
 
-  const filtered = upgradable.filter((c) => formatMatchesFilter(c.format, filterId))
+  // 疑似错标前置展示，方便用户在弹窗顶部直观核查
+  const filtered = upgradable
+    .filter((c) => formatMatchesFilter(c.format, filterId))
+    .sort((a, b) => (a.tagConflict === b.tagConflict ? 0 : (a.tagConflict ? -1 : 1)))
   const candidates = filtered.slice(0, max)
+  const tagConflictCount = candidates.filter((c) => c.tagConflict).length
 
   // 芯片数量 = 库内该格式总数（每种扩展名只计一次，避免翻倍）
   const libraryGroupCounts = {
@@ -515,6 +605,7 @@ export function scanLossyLibraryTracks(userId, {
     skippedNoTitle,
     truncated: filtered.length > max,
     candidateCount: candidates.length,
+    tagConflictCount,
     filteredLibraryCount: filteredLibrary.length,
     allLossyCount: libraryGroupCounts.lossy || 0,
     allUpgradableCount: upgradable.length,

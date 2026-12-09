@@ -38,6 +38,7 @@ import {
   probeRemoteAudioDurationSeconds,
   assertNotPreviewClip,
 } from '../utils/audioDuration.js'
+import { verifyDownloadedAudioFile } from '../utils/downloadAudioVerify.js'
 import { recordDownloadFail, recordDownloadOk } from '../utils/featureUsage.js'
 import {
   assertLosslessContentType,
@@ -1177,6 +1178,9 @@ function downloadRetryTip(attempt, lastError, partBytes = 0) {
   if (code === 'PREVIEW_CLIP' || /试听片段|时长不完整/i.test(msg)) {
     return `检测到试听片段，换源重试（${n}）…`
   }
+  if (code === 'WRONG_AUDIO' || /疑似错曲|上游返回错曲/i.test(msg)) {
+    return `检测到上游返回错曲，换源重试（${n}）…`
+  }
   if (/HTTP\s*40[134]|下载响应异常 HTTP 40/i.test(msg)) {
     return `链接失效，换链重试（${n}）…`
   }
@@ -1193,8 +1197,8 @@ function shouldSkipSourceAfterError(error) {
   const message = error?.message || String(error || '')
   const code = error?.code || ''
   if (code === 'RANGE_RESET') return false
-  if (code === 'FAKE_LOSSLESS' || code === 'PREVIEW_CLIP') return true
-  if (/假无损|试听片段|时长不完整|HTTP\s*40[134]|拒绝访问|下载响应异常/i.test(message)) return true
+  if (code === 'FAKE_LOSSLESS' || code === 'PREVIEW_CLIP' || code === 'WRONG_AUDIO') return true
+  if (/假无损|试听片段|时长不完整|疑似错曲|上游返回错曲|HTTP\s*40[134]|拒绝访问|下载响应异常/i.test(message)) return true
   return false
 }
 
@@ -2570,6 +2574,26 @@ async function downloadTask(task, settings, abortSignal = null) {
                 })
                 if (!meta.lockedSourceApiId) skipCurrentDownloadSource(meta, task.id, source)
                 throw postErr
+              }
+
+              // 写标签前核验暂存文件原生内嵌标签与时长，拦住上游吐错歌（如自带无关歌手标签/严重偏长）
+              const wrongAudioErr = await verifyDownloadedAudioFile(stagedPath, {
+                title: task.name || musicInfo.name || '',
+                artist: task.singer || meta.albumArtist || musicInfo.singer || '',
+                expectedSec,
+                actualSec: checkSec,
+              })
+              if (isTaskAborted()) return
+              if (wrongAudioErr) {
+                cleanupDownloadPath(stagedPath)
+                cleanupStagingDir(task.id)
+                publishTaskProgress(task.id, {
+                  downloaded: 0,
+                  total: 0,
+                  tip: '检测到上游返回错曲，已拒绝保存，正在换源…',
+                })
+                if (!meta.lockedSourceApiId) skipCurrentDownloadSource(meta, task.id, source)
+                throw wrongAudioErr
               }
             }
 

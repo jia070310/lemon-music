@@ -106,13 +106,57 @@ function coverExtFromMime(mime) {
   return '.jpg'
 }
 
+/** ipod/m4a 容器原生支持直拷的封面格式（JPEG / PNG）；WebP / GIF 等需转码为 MJPEG */
+export function isM4aNativeCoverMime(mime) {
+  return /^image\/(jpe?g|png)$/i.test(String(mime || '').trim())
+}
+
+/** 构造 M4A/MP4 写标签 ffmpeg 参数（音频始终 -c:a copy；非 JPEG/PNG 封面转码 -c:v mjpeg） */
+export function buildM4aFfmpegArgs({
+  inputPath,
+  metaFile,
+  outFile,
+  coverFile = '',
+  coverMime = '',
+  clearPic = false,
+}) {
+  const args = ['-y', '-i', inputPath]
+  if (coverFile) {
+    const nativeCover = isM4aNativeCoverMime(coverMime)
+    args.push('-i', coverFile, '-i', metaFile)
+    // 0=原音频(+可能旧封面) 1=新封面 2=文本元数据；只保留音轨 + 新封面
+    args.push(
+      '-map', '0:a',
+      '-map', '1:v:0',
+      '-map_metadata', '2',
+      '-c:a', 'copy',
+    )
+    if (nativeCover) {
+      args.push('-c:v', 'copy')
+    } else {
+      args.push('-c:v', 'mjpeg', '-q:v', '2', '-frames:v', '1')
+    }
+    args.push('-disposition:v:0', 'attached_pic')
+  } else if (clearPic) {
+    args.push('-i', metaFile)
+    args.push('-map', '0:a', '-map_metadata', '1', '-c:a', 'copy')
+  } else {
+    args.push('-i', metaFile)
+    // 保留原流（含已有封面），只替换元数据
+    args.push('-map', '0', '-map_metadata', '1', '-c', 'copy')
+  }
+  args.push('-movflags', '+faststart', outFile)
+  return args
+}
+
 /**
  * @param {string} filePath
  * @param {object} meta
- * @param {{ decodePicInput?: Function }} [helpers]
+ * @param {{ decodePicInput?: Function, runFfmpegImpl?: Function, ffmpegBin?: string }} [helpers]
  */
-export async function writeM4aMeta(filePath, meta, { decodePicInput } = {}) {
-  const ffmpeg = await assertFfmpegFeatureReady('写入 M4A/MP4 标签')
+export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegImpl, ffmpegBin } = {}) {
+  const ffmpeg = ffmpegBin || await assertFfmpegFeatureReady('写入 M4A/MP4 标签')
+  const execFfmpeg = runFfmpegImpl || runFfmpeg
   const resolved = path.resolve(filePath)
   if (!fs.existsSync(resolved)) throw new Error('文件不存在')
 
@@ -140,35 +184,44 @@ export async function writeM4aMeta(filePath, meta, { decodePicInput } = {}) {
   const metaFile = path.join(tmpDir, 'ffmeta.txt')
   const outFile = path.join(tmpDir, `out${ext}`)
   let coverFile = ''
+  let coverMime = ''
 
   try {
     fs.writeFileSync(metaFile, buildFfmetadataFile(merged), 'utf8')
 
-    const args = ['-y', '-i', resolved]
     if (picBuf?.length) {
-      const mime = detectImageMime(picBuf)
-      coverFile = path.join(tmpDir, `cover${coverExtFromMime(mime)}`)
+      coverMime = detectImageMime(picBuf)
+      coverFile = path.join(tmpDir, `cover${coverExtFromMime(coverMime)}`)
       fs.writeFileSync(coverFile, picBuf)
-      args.push('-i', coverFile, '-i', metaFile)
-      // 0=原音频(+可能旧封面) 1=新封面 2=文本元数据；只保留音轨 + 新封面
-      args.push(
-        '-map', '0:a',
-        '-map', '1',
-        '-map_metadata', '2',
-        '-c', 'copy',
-        '-disposition:v:0', 'attached_pic',
-      )
-    } else if (clearPic) {
-      args.push('-i', metaFile)
-      args.push('-map', '0:a', '-map_metadata', '1', '-c', 'copy')
+      const argsWithCover = buildM4aFfmpegArgs({
+        inputPath: resolved,
+        metaFile,
+        outFile,
+        coverFile,
+        coverMime,
+      })
+      try {
+        await execFfmpeg(ffmpeg, argsWithCover)
+      } catch (coverErr) {
+        console.warn(`[M4A标签] 嵌入封面失败（${coverMime || 'unknown'}），降级仅写入文字标签: ${coverErr?.message || coverErr}`)
+        try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile) } catch {}
+        const fallbackArgs = buildM4aFfmpegArgs({
+          inputPath: resolved,
+          metaFile,
+          outFile,
+          clearPic: true,
+        })
+        await execFfmpeg(ffmpeg, fallbackArgs)
+      }
     } else {
-      args.push('-i', metaFile)
-      // 保留原流（含已有封面），只替换元数据
-      args.push('-map', '0', '-map_metadata', '1', '-c', 'copy')
+      const args = buildM4aFfmpegArgs({
+        inputPath: resolved,
+        metaFile,
+        outFile,
+        clearPic,
+      })
+      await execFfmpeg(ffmpeg, args)
     }
-
-    args.push('-movflags', '+faststart', outFile)
-    await runFfmpeg(ffmpeg, args)
 
     const st = fs.statSync(outFile)
     if (!st.size) throw new Error('写入结果为空，已取消替换以免损坏文件')

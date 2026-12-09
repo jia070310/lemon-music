@@ -3,7 +3,7 @@ import fs from 'fs'
 import path from 'path'
 import { readMeta, readMetaLite, batchWriteMeta, writeMeta, readEmbeddedCover } from '../meta.js'
 import { matchByFilename, matchByArtistTitle, fetchMatchMeta, normalizeTagSource } from '../utils/tagMatch.js'
-import { parseFilename } from '../utils/filenameParse.js'
+import { parseFilename, isPlaceholderName, isTruePlaceholderTitledTrack } from '../utils/filenameParse.js'
 import { detectImageMime, fetchPicBuffer } from '../utils/fetchPic.js'
 import {
   buildLocalCoverCacheKey,
@@ -485,28 +485,49 @@ tagRouter.post('/match-batch', async (req, res) => {
     const results = await mapWithConcurrency(files, concurrency, async (file) => {
       try {
         const cached = cacheMap.get(path.resolve(String(file.filePath || ''))) || {}
-        const parsedName = parseFilename(file.fileName || path.basename(file.filePath || ''))
-        const existArtist = String(file.artist || cached.artist || '').trim()
-        const existTitle = String(file.title || cached.title || '').trim()
-        const existAlbum = String(file.album || cached.album || '').trim()
+        const baseFileName = file.fileName || path.basename(file.filePath || '')
+        const parsedName = parseFilename(baseFileName)
+        const rawExistArtist = String(file.artist || cached.artist || '').trim()
+        const rawExistTitle = String(file.title || cached.title || '').trim()
+        const rawExistAlbum = String(file.album || cached.album || '').trim()
         const parsedArtist = String(parsedName.artist || '').trim()
         const parsedTitle = String(parsedName.title || '').trim()
+
+        // 保护本身真歌名即「未知 / Unknown」且文件名与标签一致的真歌；否则将占位词视为空值
+        const keepTruePlaceholderTitle = isTruePlaceholderTitledTrack({
+          filePath: file.filePath || '',
+          fileName: baseFileName,
+          title: rawExistTitle,
+          artist: rawExistArtist,
+        })
+        const rawTitleUsable = Boolean(rawExistTitle && (!isPlaceholderName(rawExistTitle) || keepTruePlaceholderTitle))
+        let existTitle = rawTitleUsable ? rawExistTitle : ''
+        let existArtist = (rawExistArtist && !isPlaceholderName(rawExistArtist)) ? rawExistArtist : ''
+        let existAlbum = (rawExistAlbum && !isPlaceholderName(rawExistAlbum)) ? rawExistAlbum : ''
+
+        // 内嵌标题缺失或为占位词，且文件名可解析出明确「歌手 - 歌名」→ 整段信文件名，丢弃可能错标的内嵌歌手/专辑
+        const fellBackToFilename = Boolean(!rawTitleUsable && parsedArtist && parsedTitle)
+        if (fellBackToFilename) {
+          existArtist = ''
+          existAlbum = ''
+        }
+
         const folderAlbum = preferFolderAlbum ? albumHintFromFilePath(file.filePath) : ''
         // 整理标签：与右侧「网络获取」一致——文件名与已有歌名/歌手合并搜索，避免只认文件名点到无风格条目
         const artist = rewriteAll
           ? (useExistingTags ? (existArtist || parsedArtist) : (parsedArtist || existArtist))
-          : existArtist
+          : (fellBackToFilename ? parsedArtist : existArtist)
         const title = rewriteAll
           ? (useExistingTags ? (existTitle || parsedTitle) : (parsedTitle || existTitle))
-          : existTitle
+          : (fellBackToFilename ? parsedTitle : existTitle)
         const taggedAlbum = rewriteAll ? (existAlbum || '') : existAlbum
         const album = taggedAlbum || folderAlbum
         let matches
         if (rewriteAll) {
-          const byName = await matchByFilename(file.fileName, sdkSource, 8, taggedAlbum, folderAlbum)
+          const byName = await matchByFilename(baseFileName, sdkSource, 8, taggedAlbum, folderAlbum)
           const tagArtist = existArtist || parsedArtist
           const tagTitle = existTitle || parsedTitle
-          // 只要本地已有歌名/歌手，就并入标签搜索（与右侧手动检测同源）
+          // 只要本地已有有效歌名/歌手，就并入标签搜索（与右侧手动检测同源）
           if (tagArtist || tagTitle) {
             const byTags = await matchByArtistTitle(
               tagArtist,
@@ -522,9 +543,9 @@ tagRouter.post('/match-batch', async (req, res) => {
             matches = byName
           }
         } else {
-          matches = (title || artist || album)
+          matches = (title || artist)
             ? await matchByArtistTitle(artist, title, sdkSource, 8, null, taggedAlbum, folderAlbum)
-            : await matchByFilename(file.fileName, sdkSource, 8, taggedAlbum, folderAlbum)
+            : await matchByFilename(baseFileName, sdkSource, 8, taggedAlbum, folderAlbum)
         }
         if (!matches.length) {
           return { filePath: file.filePath, ok: false, error: '未找到匹配' }
@@ -567,9 +588,9 @@ tagRouter.post('/match-batch', async (req, res) => {
         }
         if (fillMissingOnly) {
           meta = mergeMatchMetaFillMissing({
-            title: cached.title || title,
-            artist: cached.artist || artist,
-            albumArtist: cached.albumArtist || '',
+            title: keepTruePlaceholderTitle ? rawExistTitle : existTitle,
+            artist: existArtist,
+            albumArtist: fellBackToFilename ? '' : (cached.albumArtist || ''),
             album: taggedAlbum,
             year: cached.year || '',
             genre: cached.genre || '',
