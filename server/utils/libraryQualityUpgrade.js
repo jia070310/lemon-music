@@ -144,7 +144,7 @@ function titlesLooselyMatch(a, b) {
  */
 function splitExplicitDashPair(cleanBase) {
   const s = String(cleanBase || '').trim()
-  if (!s) return null
+  if (!s || OPAQUE_FILENAME_RE.test(s)) return null
   let m = s.match(/^(.+?)\s+[-–—]\s+(.+)$/)
   if (!m) m = s.match(/^(.+?)\s*[-–—]\s*(.+)$/)
   if (!m) return null

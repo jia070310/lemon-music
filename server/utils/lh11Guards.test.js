@@ -279,6 +279,7 @@ test('HOST-LH11-003: M4A 写标签对 WebP/GIF 封面转码 -c:v mjpeg，失败�
   })
   assert.equal(webpArgs[webpArgs.indexOf('-c:a') + 1], 'copy')
   assert.equal(webpArgs[webpArgs.indexOf('-c:v') + 1], 'mjpeg')
+  assert.equal(webpArgs[webpArgs.indexOf('-pix_fmt') + 1], 'yuvj420p')
   assert.ok(webpArgs.includes('-q:v') && webpArgs.includes('-frames:v'))
 
   // 模拟 WebP 封面字节头（RIFF....WEBP）
@@ -303,10 +304,11 @@ test('HOST-LH11-003: M4A 写标签对 WebP/GIF 封面转码 -c:v mjpeg，失败�
   )
   assert.equal(callsA.length, 1)
   assert.equal(callsA[0][callsA[0].indexOf('-c:v') + 1], 'mjpeg')
+  assert.equal(callsA[0][callsA[0].indexOf('-pix_fmt') + 1], 'yuvj420p')
   assert.equal(fs.readFileSync(sampleM4a, 'utf8'), 'transcoded-m4a-with-mjpeg')
 
-  // (B) 封面嵌入仍异常时，自动降级重试仅写文字标签，不再整包失败
-  const callsB = []
+  // (B1) 封面嵌入失败时，优先以 clearPic: false（-map 0 -c copy）保留已有旧封面并写入文字标签
+  const callsB1 = []
   await writeM4aMeta(
     sampleM4a,
     { title: '要怎样才能把你忘记 (Remix)', artist: 'TF / ING张子墨', pic: webpBuf },
@@ -314,8 +316,31 @@ test('HOST-LH11-003: M4A 写标签对 WebP/GIF 封面转码 -c:v mjpeg，失败�
       ffmpegBin: '/mock/ffmpeg',
       decodePicInput: (p) => p,
       runFfmpegImpl: async (_bin, args) => {
-        callsB.push(args)
-        if (callsB.length === 1) {
+        callsB1.push(args)
+        if (callsB1.length === 1) {
+          throw new Error('Could not find tag for codec webp')
+        }
+        const out = args[args.length - 1]
+        fs.writeFileSync(out, Buffer.from('fallback-preserve-existing-cover-m4a'))
+      },
+    },
+  )
+  assert.equal(callsB1.length, 2)
+  assert.equal(callsB1[1][callsB1[1].indexOf('-map') + 1], '0', 'first fallback must preserve existing streams/cover')
+  assert.equal(callsB1[1][callsB1[1].indexOf('-c') + 1], 'copy')
+  assert.equal(fs.readFileSync(sampleM4a, 'utf8'), 'fallback-preserve-existing-cover-m4a')
+
+  // (B2) 若保留原流仍失败（如原文件含损坏视频轨），再二级降级 clearPic: true（仅保留音轨写文字标签）
+  const callsB2 = []
+  await writeM4aMeta(
+    sampleM4a,
+    { title: '要怎样才能把你忘记 (Remix)', artist: 'TF / ING张子墨', pic: webpBuf },
+    {
+      ffmpegBin: '/mock/ffmpeg',
+      decodePicInput: (p) => p,
+      runFfmpegImpl: async (_bin, args) => {
+        callsB2.push(args)
+        if (callsB2.length <= 2) {
           throw new Error('Could not find tag for codec webp')
         }
         const out = args[args.length - 1]
@@ -323,9 +348,11 @@ test('HOST-LH11-003: M4A 写标签对 WebP/GIF 封面转码 -c:v mjpeg，失败�
       },
     },
   )
-  assert.equal(callsB.length, 2)
-  assert.equal(callsB[1].includes('-c:v'), false, 'fallback must omit cover stream')
-  assert.equal(callsB[1][callsB[1].indexOf('-c:a') + 1], 'copy')
+  assert.equal(callsB2.length, 3)
+  assert.equal(callsB2[1][callsB2[1].indexOf('-map') + 1], '0')
+  assert.equal(callsB2[2][callsB2[2].indexOf('-map') + 1], '0:a', 'second fallback must strip broken video stream')
+  assert.equal(callsB2[2].includes('-c:v'), false)
+  assert.equal(callsB2[2][callsB2[2].indexOf('-c:a') + 1], 'copy')
   assert.equal(fs.readFileSync(sampleM4a, 'utf8'), 'fallback-text-only-m4a')
 })
 
@@ -333,6 +360,8 @@ test('HOST-LH11-002: 批量补标拒搜纯占位词、排除单字母/群星目�
   // 1) pathAlbumHint 排除单字母首字母目录、群星与占位目录
   assert.equal(normalizeFolderAlbumHint('Q'), '')
   assert.equal(normalizeFolderAlbumHint('#'), '')
+  assert.equal(normalizeFolderAlbumHint('群星 (Various Artists)'), '')
+  assert.equal(normalizeFolderAlbumHint('Various Artists'), '')
   assert.equal(normalizeFolderAlbumHint('Unknown Album'), '')
   assert.equal(normalizeFolderAlbumHint('未知专辑'), '')
   assert.deepEqual(
@@ -364,14 +393,26 @@ test('HOST-LH11-002: 批量补标拒搜纯占位词、排除单字母/群星目�
   assert.equal(merged.album, '单曲')
   assert.equal(merged.year, '2024')
 
-  // 4) matchByArtistTitle 拒绝无有效歌手的纯占位标题盲搜
+  // 真歌名《未知》在 preserveTitle: true 下不被带版本后缀的在线标题覆盖
+  const mergedTrueSong = mergeMatchMetaFillMissing(
+    { title: '未知', artist: '容祖儿', album: 'EP' },
+    { title: '未知 (Live)', artist: '容祖儿', album: 'EP', genre: 'Cantopop' },
+    { preserveTitle: true },
+  )
+  assert.equal(mergedTrueSong.title, '未知')
+  assert.equal(mergedTrueSong.genre, 'Cantopop')
+
+  // 4) matchByArtistTitle 拒绝无有效歌手的纯占位标题盲搜，且默认拒绝空标题裸歌手盲搜
   tagSearchCalls = []
   tagSearchMock = {
     未知: [{ id: 'wy_joey', name: '未知', singer: '容祖儿', album: 'EP', source: 'wy' }],
+    容祖儿: [{ id: 'wy_joey_rand', name: '挥着翅膀的女孩', singer: '容祖儿', album: '我的骄傲', source: 'wy' }],
   }
   const blindEmpty = await matchByArtistTitle('', '未知', 'wy')
   assert.deepEqual(blindEmpty, [])
-  assert.equal(tagSearchCalls.length, 0, 'must not send search request for pure placeholder title')
+  const blindArtistOnly = await matchByArtistTitle('容祖儿', '', 'wy')
+  assert.deepEqual(blindArtistOnly, [])
+  assert.equal(tagSearchCalls.length, 0, 'must not send search request for pure placeholder title or empty title')
 
   // 有真实歌手的真歌「容祖儿 - 未知」允许搜索，但绝不发裸词 "未知"
   const trueSong = await matchByArtistTitle('容祖儿', '未知', 'wy')
@@ -379,18 +420,30 @@ test('HOST-LH11-002: 批量补标拒搜纯占位词、排除单字母/群星目�
   assert.equal(trueSong[0].singer, '容祖儿')
   assert.equal(tagSearchCalls.some((c) => c.keyword === '未知'), false, 'must never query bare placeholder keyword')
 
-  // 5) HTTP POST /api/tag/match-batch：错标「未知 / 容祖儿 / Joey」自动丢弃错标、信文件名匹配正确曲目
+  // 5) HTTP POST /api/tag/match-batch：
+  //    - 错标「未知 / 容祖儿 / Joey」自动丢弃错标、信文件名匹配正确曲目
+  //    - 真歌「容祖儿 - 未知.flac」即使在线返回「未知 (Live)」，fillMissingOnly 下仍保留真歌名「未知」
+  //    - 01.flac 配「未知 / 容祖儿」直接跳过盲搜（rewriteAll false/true 均零搜索请求）
+  //    - 纯歌名无歌手文件名（无横杠）在占位标题下正确回退使用 parsedTitle
   tagSearchCalls = []
   tagSearchMock = {
     要怎样才能把你忘记: [
       { id: 'wy_real', name: '要怎样才能把你忘记 (Remix)', singer: 'TF / ING张子墨', album: '要怎样才能把你忘记 (Remix)', source: 'wy' },
     ],
     未知: [
-      { id: 'wy_joey', name: '未知', singer: '容祖儿', album: 'EP', source: 'wy' },
+      { id: 'wy_joey', name: '未知 (Live)', singer: '容祖儿', album: 'EP', source: 'wy' },
+    ],
+    晴天: [
+      { id: 'wy_sunny', name: '晴天', singer: '周杰伦', album: '叶惠美', source: 'wy' },
+    ],
+    容祖儿: [
+      { id: 'wy_joey_rand', name: '挥着翅膀的女孩', singer: '容祖儿', album: '我的骄傲', source: 'wy' },
     ],
   }
   const corruptPath = path.join(musicRoot, 'Q', '群星 (Various Artists)', '要怎样才能把你忘记 (remix)', 'TF _ ING张子墨 - 要怎样才能把你忘记 (Remix).m4a')
   const truePath = path.join(musicRoot, 'R', '容祖儿', 'EP', '容祖儿 - 未知.flac')
+  const trackNumPath = path.join(musicRoot, 'R', '容祖儿', 'EP', '01.flac')
+  const pureTitlePath = path.join(musicRoot, 'Z', '周杰伦', '叶惠美', '晴天.mp3')
   const resp = await postJson('/api/tag/match-batch', {
     source: 'wy',
     fillMissingOnly: true,
@@ -410,17 +463,54 @@ test('HOST-LH11-002: 批量补标拒搜纯占位词、排除单字母/群星目�
         artist: '容祖儿',
         album: 'EP',
       },
+      {
+        filePath: trackNumPath,
+        fileName: path.basename(trackNumPath),
+        title: '未知',
+        artist: '容祖儿',
+      },
+      {
+        filePath: pureTitlePath,
+        fileName: path.basename(pureTitlePath),
+        title: '未知',
+        artist: '周杰伦',
+      },
     ],
   })
   assert.equal(resp.status, 200)
   assert.equal(resp.body.ok, true)
-  const [corruptRes, trueRes] = resp.body.data
+  const [corruptRes, trueRes, trackNumRes, pureTitleRes] = resp.body.data
   assert.equal(corruptRes.ok, true)
   assert.equal(corruptRes.meta.title, '要怎样才能把你忘记 (Remix)')
   assert.equal(corruptRes.meta.artist, 'TF / ING张子墨')
   assert.equal(trueRes.ok, true)
-  assert.equal(trueRes.meta.title, '未知')
+  assert.equal(trueRes.meta.title, '未知', 'fillMissingOnly with preserveTitle must keep true title 未知 instead of 未知 (Live)')
   assert.equal(trueRes.meta.artist, '容祖儿')
+  assert.equal(trackNumRes.ok, false)
+  assert.equal(trackNumRes.error, '缺少有效歌名，已跳过盲搜')
+  assert.equal(pureTitleRes.ok, true)
+  assert.equal(pureTitleRes.meta.title, '晴天')
+  assert.equal(pureTitleRes.meta.artist, '周杰伦')
+  assert.equal(tagSearchCalls.some((c) => c.keyword === '容祖儿'), false, 'must never issue bare-artist search for 01.flac')
+
+  // rewriteAll: true 下对 01.flac（title: 未知, artist: 容祖儿）同样跳过盲搜且零上游请求
+  tagSearchCalls = []
+  const respRewriteTrackNum = await postJson('/api/tag/match-batch', {
+    source: 'wy',
+    rewriteAll: true,
+    files: [
+      {
+        filePath: trackNumPath,
+        fileName: path.basename(trackNumPath),
+        title: '未知',
+        artist: '容祖儿',
+      },
+    ],
+  })
+  assert.equal(respRewriteTrackNum.status, 200)
+  assert.equal(respRewriteTrackNum.body.data[0].ok, false)
+  assert.equal(respRewriteTrackNum.body.data[0].error, '缺少有效歌名，已跳过盲搜')
+  assert.equal(tagSearchCalls.length, 0)
 })
 
 test('HOST-LH11-001: 下载期错曲校验拦住「未知/容祖儿」与严重偏长，真实队列自动换源落盘并保护原文件', async () => {
@@ -620,6 +710,14 @@ test('HOST-LH11-005: 音质升级 3 类漏网拦截 + 真歌放行 + 扫描前�
   })
   assert.equal(okNumeric.blocked, false)
 
+  // UUID 文件名不被 splitExplicitDashPair 误切导致误拦
+  const okUuid = inspectUpgradeTagFilenameConflict({
+    filePath: '/music/550e8400-e29b-41d4-a716-446655440000.mp3',
+    title: '晴天',
+    artist: '周杰伦',
+  })
+  assert.equal(okUuid.blocked, false)
+
   // 真歌《未知》/《Unknown》与文件名一致时放行
   const okJoeyTrue = inspectUpgradeTagFilenameConflict({
     filePath: '/music/R/容祖儿/EP/容祖儿 - 未知.flac',
@@ -768,4 +866,22 @@ test('HOST-LH11-005: 音质升级 3 类漏网拦截 + 真歌放行 + 扫描前�
   assert.equal(startMixed.body.matchedCount, 1)
   assert.equal(startMixed.body.skippedCount, 1)
   assert.equal(startMixed.body.skipped[0].code, 'TAG_FILENAME_CONFLICT')
+
+  // 3d) 未入索引文件伪造客户端 row.fileName 企图绕过真歌判定 → 仍按 path.basename(filePath) 拦截
+  const unindexedPath = path.join(musicRoot, 'Q', '群星 (Various Artists)', 'TF _ ING张子墨 - 未入索引错标.m4a')
+  fs.writeFileSync(unindexedPath, 'mock-unindexed')
+  const startSpoofFileName = await postJson('/api/library/quality-upgrade/start', {
+    preferredQuality: 'flac',
+    matched: [{
+      filePath: unindexedPath,
+      fileName: '容祖儿 - 未知.m4a',
+      title: '未知',
+      artist: '容祖儿',
+      targetQuality: 'flac',
+      source: 'tx',
+      onlineItem: { name: '未知', singer: '容祖儿', source: 'tx', songmid: 'm_joey' },
+    }],
+  })
+  assert.equal(startSpoofFileName.status, 400)
+  assert.equal(startSpoofFileName.body.code, 'TAG_FILENAME_CONFLICT')
 })

@@ -134,7 +134,7 @@ export function buildM4aFfmpegArgs({
     if (nativeCover) {
       args.push('-c:v', 'copy')
     } else {
-      args.push('-c:v', 'mjpeg', '-q:v', '2', '-frames:v', '1')
+      args.push('-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '2', '-frames:v', '1')
     }
     args.push('-disposition:v:0', 'attached_pic')
   } else if (clearPic) {
@@ -203,15 +203,27 @@ export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegIm
       try {
         await execFfmpeg(ffmpeg, argsWithCover)
       } catch (coverErr) {
-        console.warn(`[M4A标签] 嵌入封面失败（${coverMime || 'unknown'}），降级仅写入文字标签: ${coverErr?.message || coverErr}`)
+        console.warn(`[M4A标签] 嵌入封面失败（${coverMime || 'unknown'}），先尝试保留原封面仅更新文字标签: ${coverErr?.message || coverErr}`)
         try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile) } catch {}
-        const fallbackArgs = buildM4aFfmpegArgs({
+        const preserveArgs = buildM4aFfmpegArgs({
           inputPath: resolved,
           metaFile,
           outFile,
-          clearPic: true,
+          clearPic: false,
         })
-        await execFfmpeg(ffmpeg, fallbackArgs)
+        try {
+          await execFfmpeg(ffmpeg, preserveArgs)
+        } catch (preserveErr) {
+          console.warn(`[M4A标签] 保留原流写标签仍失败，降级仅保留音轨写文字标签: ${preserveErr?.message || preserveErr}`)
+          try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile) } catch {}
+          const textOnlyArgs = buildM4aFfmpegArgs({
+            inputPath: resolved,
+            metaFile,
+            outFile,
+            clearPic: true,
+          })
+          await execFfmpeg(ffmpeg, textOnlyArgs)
+        }
       }
     } else {
       const args = buildM4aFfmpegArgs({

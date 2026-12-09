@@ -415,7 +415,16 @@ tagRouter.post('/match', async (req, res) => {
     const { fileName, keyword, artist, title, album, source = 'wy' } = req.body
 
     if (artist !== undefined || title !== undefined || album !== undefined) {
-      const matches = await matchByArtistTitle(artist || '', title || '', source, 8, null, album || '')
+      const matches = await matchByArtistTitle(
+        artist || '',
+        title || '',
+        source,
+        8,
+        null,
+        album || '',
+        '',
+        { allowArtistOnly: true },
+      )
       return res.json({
         ok: true,
         data: matches,
@@ -505,8 +514,15 @@ tagRouter.post('/match-batch', async (req, res) => {
         let existArtist = (rawExistArtist && !isPlaceholderName(rawExistArtist)) ? rawExistArtist : ''
         let existAlbum = (rawExistAlbum && !isPlaceholderName(rawExistAlbum)) ? rawExistAlbum : ''
 
+        const usableParsedArtist = (parsedArtist && !isPlaceholderName(parsedArtist)) ? parsedArtist : ''
+        const usableParsedTitle = (
+          parsedTitle
+          && !/^\d{1,3}$/.test(parsedTitle)
+          && (!isPlaceholderName(parsedTitle) || keepTruePlaceholderTitle)
+        ) ? parsedTitle : ''
+
         // 内嵌标题缺失或为占位词，且文件名可解析出明确「歌手 - 歌名」→ 整段信文件名，丢弃可能错标的内嵌歌手/专辑
-        const fellBackToFilename = Boolean(!rawTitleUsable && parsedArtist && parsedTitle)
+        const fellBackToFilename = Boolean(!rawTitleUsable && usableParsedArtist && usableParsedTitle)
         if (fellBackToFilename) {
           existArtist = ''
           existAlbum = ''
@@ -515,20 +531,25 @@ tagRouter.post('/match-batch', async (req, res) => {
         const folderAlbum = preferFolderAlbum ? albumHintFromFilePath(file.filePath) : ''
         // 整理标签：与右侧「网络获取」一致——文件名与已有歌名/歌手合并搜索，避免只认文件名点到无风格条目
         const artist = rewriteAll
-          ? (useExistingTags ? (existArtist || parsedArtist) : (parsedArtist || existArtist))
-          : (fellBackToFilename ? parsedArtist : existArtist)
+          ? (useExistingTags ? (existArtist || usableParsedArtist) : (usableParsedArtist || existArtist))
+          : (fellBackToFilename ? usableParsedArtist : existArtist)
         const title = rewriteAll
-          ? (useExistingTags ? (existTitle || parsedTitle) : (parsedTitle || existTitle))
-          : (fellBackToFilename ? parsedTitle : existTitle)
+          ? (useExistingTags ? (existTitle || usableParsedTitle) : (usableParsedTitle || existTitle))
+          : (fellBackToFilename ? usableParsedTitle : (existTitle || usableParsedTitle))
         const taggedAlbum = rewriteAll ? (existAlbum || '') : existAlbum
         const album = taggedAlbum || folderAlbum
+        if (!title) {
+          return { filePath: file.filePath, ok: false, error: '缺少有效歌名，已跳过盲搜' }
+        }
         let matches
         if (rewriteAll) {
-          const byName = await matchByFilename(baseFileName, sdkSource, 8, taggedAlbum, folderAlbum)
-          const tagArtist = existArtist || parsedArtist
-          const tagTitle = existTitle || parsedTitle
-          // 只要本地已有有效歌名/歌手，就并入标签搜索（与右侧手动检测同源）
-          if (tagArtist || tagTitle) {
+          const byName = usableParsedTitle
+            ? await matchByFilename(baseFileName, sdkSource, 8, taggedAlbum, folderAlbum)
+            : []
+          const tagArtist = existArtist || usableParsedArtist
+          const tagTitle = existTitle || usableParsedTitle
+          // 只要本地已有有效歌名，就并入标签搜索（与右侧手动检测同源）
+          if (tagTitle) {
             const byTags = await matchByArtistTitle(
               tagArtist,
               tagTitle,
@@ -543,9 +564,7 @@ tagRouter.post('/match-batch', async (req, res) => {
             matches = byName
           }
         } else {
-          matches = (title || artist)
-            ? await matchByArtistTitle(artist, title, sdkSource, 8, null, taggedAlbum, folderAlbum)
-            : await matchByFilename(baseFileName, sdkSource, 8, taggedAlbum, folderAlbum)
+          matches = await matchByArtistTitle(artist, title, sdkSource, 8, null, taggedAlbum, folderAlbum)
         }
         if (!matches.length) {
           return { filePath: file.filePath, ok: false, error: '未找到匹配' }
@@ -598,7 +617,7 @@ tagRouter.post('/match-batch', async (req, res) => {
             lyric: cached.lyric || '',
             hasPicture: Boolean(cached.hasPicture),
             picUrl: cached.picUrl || '',
-          }, meta)
+          }, meta, { preserveTitle: keepTruePlaceholderTitle })
         } else if (!taggedAlbum && folderAlbum && !String(meta.album || '').trim()) {
           meta.album = folderAlbum
         }

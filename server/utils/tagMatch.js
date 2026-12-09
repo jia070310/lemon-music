@@ -422,8 +422,9 @@ export async function matchByFilename(fileName, source = 'wy', limit = 8, album 
   return matchByArtistTitle(parsed.artist, parsed.title, source, limit, parsed, album, folderAlbum)
 }
 
-export async function matchByArtistTitle(artist = '', title = '', source = 'wy', limit = 8, parsedOverride = null, album = '', folderAlbum = '') {
+export async function matchByArtistTitle(artist = '', title = '', source = 'wy', limit = 8, parsedOverride = null, album = '', folderAlbum = '', options = {}) {
   const sdkSource = normalizeTagSource(source)
+  const allowArtistOnly = Boolean(options?.allowArtistOnly)
   const rawA = String(artist || '').trim()
   const a = isPlaceholderName(rawA) ? '' : rawA
   const t = String(title || '').trim()
@@ -432,9 +433,9 @@ export async function matchByArtistTitle(artist = '', title = '', source = 'wy',
   const rawAlb = String(album || parsedOverride?.album || '').trim()
   const alb = (isPlaceholderName(rawAlb) ? '' : rawAlb) || folderAlb
 
-  // 拒绝无有效歌手时的纯占位标题盲搜（防止搜 "未知" 错刮成 "容祖儿 - 未知"）
+  // 拒绝无有效标题盲搜（防止搜 "未知" 或仅凭裸歌手名随机错刮；仅手动单曲搜索允许 allowArtistOnly）
   const titleIsPlaceholder = Boolean(t && isPlaceholderName(t))
-  if ((!t && !a) || (titleIsPlaceholder && !a)) {
+  if ((!t && (!allowArtistOnly || !a)) || (titleIsPlaceholder && !a)) {
     return []
   }
 
@@ -459,6 +460,9 @@ export async function matchByArtistTitle(artist = '', title = '', source = 'wy',
   if (!parsed.album && alb) parsed.album = alb
   if (!parsed.folderAlbum && folderAlb) parsed.folderAlbum = folderAlb
 
+  if (!parsed.title && (!allowArtistOnly || !parsed.artist)) {
+    return []
+  }
   if (isPlaceholderName(parsed.title) && !parsed.artist) {
     return []
   }
@@ -506,8 +510,8 @@ export async function matchByArtistTitle(artist = '', title = '', source = 'wy',
       .map(item => ({ ...item, _score: scoreMatchForTag(item, parsed) }))
       .filter(i => i._score > 0)
   let finalPool = pool
-  if (!finalPool.length && sdkSource !== 'tx' && (parsed.title || parsed.artist)) {
-    return matchByArtistTitle(artist, title, 'tx', limit, parsed, album, folderAlb)
+  if (!finalPool.length && sdkSource !== 'tx' && (parsed.title || (allowArtistOnly && parsed.artist))) {
+    return matchByArtistTitle(artist, title, 'tx', limit, parsed, album, folderAlb, options)
   }
   // 无可靠评分时宁可空结果，勿直接取搜索首条（易串歌歌词）
   if (!finalPool.length) return []

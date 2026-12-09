@@ -188,7 +188,7 @@ qualityUpgradeRouter.post('/start', (req, res) => {
       const cached = cachedByPath.get(path.resolve(filePath)) || null
       const localTitle = String(cached?.title || row?.title || row?.name || '').trim()
       const localArtist = String(cached?.artist || row?.artist || row?.singer || '').trim()
-      const localFileName = String(cached?.fileName || row?.fileName || path.basename(filePath)).trim()
+      const localFileName = path.basename(filePath)
 
       const guard = inspectUpgradeTagFilenameConflict({
         filePath,

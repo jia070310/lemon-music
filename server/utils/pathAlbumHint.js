@@ -49,6 +49,7 @@ export function normalizeFolderAlbumHint(raw) {
   if (SKIP_FOLDER_NAMES.has(lower)) return ''
   if (/^\d{1,3}$/.test(s)) return ''
   if (INITIAL_DIR_RE.test(s)) return ''
+  if (COMPILATION_FOLDER_RE.test(s)) return ''
   if (isPlaceholderName(s)) return ''
 
   const stripped = s
@@ -59,7 +60,13 @@ export function normalizeFolderAlbumHint(raw) {
     .trim()
   if (stripped) s = stripped
 
-  if (!s || SKIP_FOLDER_NAMES.has(s.toLowerCase()) || INITIAL_DIR_RE.test(s) || isPlaceholderName(s)) return ''
+  if (
+    !s
+    || SKIP_FOLDER_NAMES.has(s.toLowerCase())
+    || INITIAL_DIR_RE.test(s)
+    || COMPILATION_FOLDER_RE.test(s)
+    || isPlaceholderName(s)
+  ) return ''
   if (s.length > 120) s = s.slice(0, 120)
   return s
 }
@@ -141,14 +148,19 @@ const TEXT_KEYS = ['title', 'artist', 'albumArtist', 'album', 'year', 'genre', '
 const PLACEHOLDER_SENSITIVE_KEYS = new Set(['title', 'artist', 'albumArtist', 'album'])
 
 /**
- * 仅补全本地空字段（并将占位词视作缺失字段），避免刮削覆盖已有正确信息
+ * 仅补全本地空字段（并将占位词视作缺失字段），避免刮削覆盖已有正确信息。
+ * 若确认本地曲目真歌名即为「未知 / Unknown」，可传 `{ preserveTitle: true }` 豁免标题覆盖。
  */
-export function mergeMatchMetaFillMissing(existing = {}, incoming = {}) {
+export function mergeMatchMetaFillMissing(existing = {}, incoming = {}, { preserveTitle = false } = {}) {
   const out = { ...incoming }
   for (const key of TEXT_KEYS) {
     const local = String(existing[key] || '').trim()
     if (!local) continue
-    if (PLACEHOLDER_SENSITIVE_KEYS.has(key) && isPlaceholderName(local)) continue
+    if (
+      PLACEHOLDER_SENSITIVE_KEYS.has(key)
+      && isPlaceholderName(local)
+      && !(key === 'title' && preserveTitle)
+    ) continue
     out[key] = existing[key]
   }
   const hasLocalCover = Boolean(
