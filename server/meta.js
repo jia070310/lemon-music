@@ -2,6 +2,7 @@ import NodeID3 from 'node-id3'
 import fs from 'fs'
 import path from 'path'
 import { detectImageMime } from './utils/fetchPic.js'
+import { prepareFlacEmbedCover } from './utils/subsonicCoverJpeg.js'
 import { normalizeLyricText, pickBestLyricText } from './utils/lyric.js'
 import { writeWavMeta } from './utils/wavTag.js'
 import { writeApeMeta } from './utils/apeTag.js'
@@ -157,15 +158,35 @@ async function writeFlacMeta(filePath, meta) {
   applyField('LYRICS', meta.lyric)
 
   const comments = vorbisTagsToComments(tags)
-  const picBuf = decodePicInput(meta.pic)
+  let picEmbed = null
   const clearPic = meta.clearPicture === true || meta.pic === ''
+  const rawPic = decodePicInput(meta.pic)
+  if (rawPic) {
+    // WebP 等转 JPEG，并写入真实宽高；宽高为 0 时 Chromium 无法 demux 原 FLAC
+    picEmbed = await prepareFlacEmbedCover(rawPic)
+    if (!picEmbed?.buffer?.length || !(picEmbed.width > 0 && picEmbed.height > 0)) {
+      console.warn('[meta] skip FLAC cover embed: missing image dimensions (would break browser playback)')
+      picEmbed = null
+    }
+  } else if (!clearPic) {
+    // 顺带修复已有「宽高为 0」的封面（历史写入会导致浏览器原格式无法播放）
+    const oldPicBlock = parsed.blocks.find((b) => b.type === 6 && b.data?.length > 32)
+    const oldPic = oldPicBlock ? parseFlacPictureBlock(oldPicBlock.data) : null
+    if (oldPic?.buffer?.length && !(oldPic.width > 0 && oldPic.height > 0)) {
+      picEmbed = await prepareFlacEmbedCover(oldPic.buffer)
+      if (!picEmbed?.buffer?.length || !(picEmbed.width > 0 && picEmbed.height > 0)) {
+        console.warn('[meta] skip repairing FLAC cover: still missing image dimensions')
+        picEmbed = null
+      }
+    }
+  }
 
-  if (comments.length === 0 && !picBuf && !clearPic && !oldComment) {
+  if (comments.length === 0 && !picEmbed && !clearPic && !oldComment) {
     // 无任何变更
     return
   }
 
-  const newFile = rebuildFlacBlocks(parsed, comments, picBuf, { clearPic })
+  const newFile = rebuildFlacBlocks(parsed, comments, picEmbed, { clearPic })
   atomicReplaceFile(filePath, newFile)
 }
 
@@ -252,10 +273,43 @@ function buildVorbisCommentBlock(comments) {
   return { type: 4, data: Buffer.concat(parts) }
 }
 
+/** 解析已有 FLAC PICTURE 块（用于修复宽高为 0 的历史封面） */
+function parseFlacPictureBlock(block) {
+  if (!Buffer.isBuffer(block) || block.length < 32) return null
+  try {
+    let off = 4 // skip picture type
+    const mimeLen = block.readUInt32BE(off); off += 4
+    if (mimeLen < 0 || off + mimeLen + 4 > block.length) return null
+    const mime = block.slice(off, off + mimeLen).toString('ascii'); off += mimeLen
+    const descLen = block.readUInt32BE(off); off += 4
+    if (descLen < 0 || off + descLen + 20 > block.length) return null
+    off += descLen
+    const width = block.readUInt32BE(off); off += 4
+    const height = block.readUInt32BE(off); off += 4
+    const depth = block.readUInt32BE(off); off += 4
+    off += 4 // colors
+    const dataLen = block.readUInt32BE(off); off += 4
+    if (dataLen <= 0 || off + dataLen > block.length) return null
+    const buffer = block.slice(off, off + dataLen)
+    return { mime: mime || detectImageMime(buffer), width, height, depth, buffer }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * @param {Buffer|{ buffer: Buffer, mime?: string, width?: number, height?: number, depth?: number }} pic
+ */
 function buildPictureBlock(pic) {
-  const picBuf = Buffer.isBuffer(pic) ? pic : Buffer.from(pic)
-  const mime = Buffer.from(detectImageMime(picBuf))
+  const picBuf = Buffer.isBuffer(pic)
+    ? pic
+    : (Buffer.isBuffer(pic?.buffer) ? pic.buffer : Buffer.from(pic?.buffer || []))
+  const mimeStr = String(pic?.mime || detectImageMime(picBuf) || 'image/jpeg')
+  const mime = Buffer.from(mimeStr)
   const desc = Buffer.from('')
+  const width = Math.max(0, Number(pic?.width) || 0)
+  const height = Math.max(0, Number(pic?.height) || 0)
+  const depth = Math.max(1, Number(pic?.depth) || 24)
 
   const header = Buffer.alloc(32 + mime.length + desc.length)
   let off = 0
@@ -263,9 +317,9 @@ function buildPictureBlock(pic) {
   header.writeUInt32BE(mime.length, off); off += 4
   mime.copy(header, off); off += mime.length
   header.writeUInt32BE(desc.length, off); off += 4
-  header.writeUInt32BE(0, off); off += 4
-  header.writeUInt32BE(0, off); off += 4
-  header.writeUInt32BE(24, off); off += 4
+  header.writeUInt32BE(width, off); off += 4
+  header.writeUInt32BE(height, off); off += 4
+  header.writeUInt32BE(depth, off); off += 4
   header.writeUInt32BE(0, off); off += 4
   header.writeUInt32BE(picBuf.length, off); off += 4
 

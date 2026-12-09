@@ -112,3 +112,92 @@ export function detectImageMime(buffer) {
   if (buffer.slice(0, 4).toString() === 'RIFF') return 'image/webp'
   return 'image/jpeg'
 }
+
+/**
+ * 从常见位图魔数读取宽高（不引入依赖）。
+ * Chromium 对 FLAC PICTURE 的 width/height=0 会直接 demux 失败。
+ * @param {Buffer} buffer
+ * @returns {{ width: number, height: number, depth: number } | null}
+ */
+export function probeImageSize(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 16) return null
+  try {
+    if (buffer[0] === 0xff && buffer[1] === 0xd8) {
+      // JPEG: 找 SOF0/SOF2
+      let i = 2
+      while (i + 9 < buffer.length) {
+        if (buffer[i] !== 0xff) { i += 1; continue }
+        const marker = buffer[i + 1]
+        if (marker === 0xd9 || marker === 0xda) break
+        const len = (buffer[i + 2] << 8) | buffer[i + 3]
+        if (len < 2) break
+        // SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+        if (
+          (marker >= 0xc0 && marker <= 0xc3)
+          || (marker >= 0xc5 && marker <= 0xc7)
+          || (marker >= 0xc9 && marker <= 0xcb)
+          || (marker >= 0xcd && marker <= 0xcf)
+        ) {
+          const precision = buffer[i + 4]
+          const height = (buffer[i + 5] << 8) | buffer[i + 6]
+          const width = (buffer[i + 7] << 8) | buffer[i + 8]
+          if (width > 0 && height > 0) {
+            return { width, height, depth: precision || 8 }
+          }
+          break
+        }
+        i += 2 + len
+      }
+      return null
+    }
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer.length >= 24) {
+      // PNG IHDR
+      const width = buffer.readUInt32BE(16)
+      const height = buffer.readUInt32BE(20)
+      const bitDepth = buffer[24] || 8
+      const colorType = buffer[25] || 2
+      const channels = colorType === 0 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 3
+      if (width > 0 && height > 0) {
+        return { width, height, depth: bitDepth * channels }
+      }
+      return null
+    }
+    if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer.length >= 10) {
+      const width = buffer.readUInt16LE(6)
+      const height = buffer.readUInt16LE(8)
+      if (width > 0 && height > 0) return { width, height, depth: 8 }
+      return null
+    }
+    if (
+      buffer.slice(0, 4).toString('ascii') === 'RIFF'
+      && buffer.slice(8, 12).toString('ascii') === 'WEBP'
+      && buffer.length >= 30
+    ) {
+      // VP8X / VP8 / VP8L
+      const chunk = buffer.slice(12, 16).toString('ascii')
+      if (chunk === 'VP8X' && buffer.length >= 30) {
+        const width = 1 + buffer[24] + (buffer[25] << 8) + (buffer[26] << 16)
+        const height = 1 + buffer[27] + (buffer[28] << 8) + (buffer[29] << 16)
+        if (width > 0 && height > 0) return { width, height, depth: 24 }
+      } else if (chunk === 'VP8 ' && buffer.length >= 30) {
+        // lossy: start code 0x9d012a at offset 23
+        if (buffer[23] === 0x9d && buffer[24] === 0x01 && buffer[25] === 0x2a) {
+          const width = buffer.readUInt16LE(26) & 0x3fff
+          const height = buffer.readUInt16LE(28) & 0x3fff
+          if (width > 0 && height > 0) return { width, height, depth: 24 }
+        }
+      } else if (chunk === 'VP8L' && buffer.length >= 25) {
+        const b0 = buffer[21]
+        const b1 = buffer[22]
+        const b2 = buffer[23]
+        const b3 = buffer[24]
+        const width = 1 + (((b1 & 0x3f) << 8) | b0)
+        const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6))
+        if (width > 0 && height > 0) return { width, height, depth: 24 }
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
