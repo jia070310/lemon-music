@@ -109,7 +109,7 @@ export function isRetryableDownloadError(error) {
   const code = error?.code || ''
   const text = `${message} ${code}`
   if (isNoActiveSourceError(error)) return false
-  if (code === 'RANGE_RESET') return true
+  if (code === 'RANGE_RESET' || code === 'STREAM_TRUNCATED') return true
   if (code === 'URL_NOT_PUBLIC' || code === 'ENCRYPTED_AUDIO_URL' || error instanceof SafeHttpUrlError) return true
   // 假无损 / 试听片段 / 上游错曲：换其他激活音源再试同一音质
   if (code === 'FAKE_LOSSLESS' || /假无损|假 FLAC|不是有效 FLAC|不是 FLAC/i.test(message)) return true
@@ -118,7 +118,7 @@ export function isRetryableDownloadError(error) {
   // 单源拒绝 / 链接失效：同档换其它激活音源再试
   if (/HTTP\s*40[134]|statusCode[:\s]*40[134]|\b40[134]\b|拒绝访问|下载响应异常/i.test(text)) return true
   if (/HTTP\s*429|statusCode[:\s]*429|\b429\b|请求过于频繁/i.test(text)) return true
-  if (/socket hang up|ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|ERR_SOCKET/i.test(text)) return true
+  if (/socket hang up|ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE|Premature close/i.test(text)) return true
   if (/timeout|timed out|请求超时|后端失败/i.test(text) && !/音源初始化超时/i.test(text)) return true
   if (/获取.*音质.*失败|获取播放链接失败|未获取到URL|获取URL失败/i.test(text)) return true
   return false

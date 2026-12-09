@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
+import net from 'node:net'
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lemon-lh13-test-'))
 const configDir = path.join(tmpRoot, 'config')
@@ -1210,6 +1211,482 @@ test('LH-13 #6 (HOST-LH13-001 & #003): 锁源与临时尝试分离、原/跨平�
     setDownloadUrlValidatorForTest(null)
     try { unloadSource('src_p1') } catch {}
     try { unloadSource('src_p2') } catch {}
+    await closeServer(cdnSrv)
+  }
+})
+
+test('LH-13 #7 (HOST-LH13-004 ~ #006): 206 上界与收流截断/部分尾段校验、跨平台暂停后关闭补源门控、显式锁源自动降档保持锁定', async () => {
+  clearDownloadSourceHealth()
+
+  // ---- Part A (HOST-LH13-006): 206 上界 (rangeEnd >= rangeTotal / total=0)、existing=0 的 206 校验、部分尾段与提前断流完整性 ----
+  const fullBuf = Buffer.alloc(512)
+  fullBuf.write('fLaC', 0, 'ascii')
+  fullBuf[4] = 0x80
+  fullBuf[7] = 34
+  for (let i = 42; i < fullBuf.length; i++) fullBuf[i] = (i * 19 + 7) & 0xff
+
+  let subRangeStep = 0
+  let rawTruncStep = 0
+
+  // 使用原始 TCP 服务精确模拟：1) 声明 206 bytes 64-511/512 但仅吐出 128 字节就干净关连接（无 Content-Length 走 EOF）；
+  // 2) 声明 200 Content-Length: 512 但仅吐出 200 字节就关连接；3) 续传请求返回剩余尾段完成逐字节一致
+  const rawSrv = net.createServer((socket) => {
+    let reqBuf = ''
+    socket.on('data', (chunk) => {
+      reqBuf += chunk.toString('latin1')
+      if (!reqBuf.includes('\r\n\r\n')) return
+      const lines = reqBuf.split('\r\n')
+      const reqLine = lines[0] || ''
+      const m = reqLine.match(/^GET\s+(\S+)\s+HTTP\//)
+      const reqPath = m ? m[1] : '/'
+      const rangeLine = lines.find((l) => /^range:/i.test(l)) || ''
+      const rm = /bytes=(\d+)-/i.exec(rangeLine)
+      const reqStart = rm ? Number(rm[1]) : 0
+
+      if (reqPath === '/trunc-206-eof.flac') {
+        rawTruncStep += 1
+        if (rawTruncStep === 1) {
+          // 起点 64 正确，声明 64-511/512（448 字节），但仅发送 128 字节后直接结束连接
+          const partial = fullBuf.subarray(64, 64 + 128)
+          socket.write(
+            'HTTP/1.1 206 Partial Content\r\n'
+            + 'Content-Type: audio/flac\r\n'
+            + `Content-Range: bytes 64-${fullBuf.length - 1}/${fullBuf.length}\r\n`
+            + 'Connection: close\r\n\r\n',
+          )
+          socket.end(partial)
+          return
+        }
+        const rest = fullBuf.subarray(reqStart)
+        socket.write(
+          'HTTP/1.1 206 Partial Content\r\n'
+          + 'Content-Type: audio/flac\r\n'
+          + `Content-Range: bytes ${reqStart}-${fullBuf.length - 1}/${fullBuf.length}\r\n`
+          + `Content-Length: ${rest.length}\r\n`
+          + 'Connection: close\r\n\r\n',
+        )
+        socket.end(rest)
+        return
+      }
+
+      if (reqPath === '/trunc-200-cl.flac') {
+        const partial = fullBuf.subarray(0, 200)
+        socket.write(
+          'HTTP/1.1 200 OK\r\n'
+          + 'Content-Type: audio/flac\r\n'
+          + `Content-Length: ${fullBuf.length}\r\n`
+          + 'Connection: close\r\n\r\n',
+        )
+        socket.end(partial)
+        return
+      }
+
+      socket.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+    })
+  })
+  await new Promise((resolve) => rawSrv.listen(0, '127.0.0.1', resolve))
+  const rawBase = `http://127.0.0.1:${rawSrv.address().port}`
+
+  const rangeSrv = http.createServer((req, res) => {
+    const reqUrl = String(req.url || '')
+    const range = String(req.headers.range || '')
+    const rm = /^bytes=(\d+)-$/.exec(range)
+    const reqStart = rm ? Number(rm[1]) : 0
+
+    if (reqUrl === '/206-end-eq-total.flac') {
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Range': `bytes 64-${fullBuf.length}/${fullBuf.length}`,
+      })
+      res.end(fullBuf.subarray(64))
+      return
+    }
+    if (reqUrl === '/206-zero-total.flac') {
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Range': 'bytes 64-127/0',
+      })
+      res.end(fullBuf.subarray(64, 128))
+      return
+    }
+    if (reqUrl === '/206-cl-mismatch.flac') {
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Range': `bytes 64-${fullBuf.length - 1}/${fullBuf.length}`,
+        'Content-Length': '100',
+      })
+      res.end(fullBuf.subarray(64, 164))
+      return
+    }
+    if (reqUrl === '/206-from0-oob.flac') {
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Range': `bytes 0-${fullBuf.length}/${fullBuf.length}`,
+      })
+      res.end(fullBuf)
+      return
+    }
+    if (reqUrl === '/206-from0-missing-cr.flac') {
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Length': String(fullBuf.length),
+      })
+      res.end(fullBuf)
+      return
+    }
+    if (reqUrl === '/206-from0-ok.flac') {
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Range': `bytes 0-${fullBuf.length - 1}/${fullBuf.length}`,
+        'Content-Length': String(fullBuf.length),
+      })
+      res.end(fullBuf)
+      return
+    }
+    if (reqUrl === '/206-partial-subrange.flac') {
+      subRangeStep += 1
+      if (subRangeStep === 1) {
+        // 合法子范围：起点 64 正确，但仅返回 64-191/512（部分尾段），并非整曲结束
+        const slice = fullBuf.subarray(64, 192)
+        res.writeHead(206, {
+          'Content-Type': 'audio/flac',
+          'Content-Range': `bytes 64-191/${fullBuf.length}`,
+          'Content-Length': String(slice.length),
+        })
+        res.end(slice)
+        return
+      }
+      const rest = fullBuf.subarray(reqStart)
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Range': `bytes ${reqStart}-${fullBuf.length - 1}/${fullBuf.length}`,
+        'Content-Length': String(rest.length),
+      })
+      res.end(rest)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  const rangeBase = await listenServer(rangeSrv)
+  const allowBoth = async (u) => {
+    if (String(u || '').startsWith(rangeBase) || String(u || '').startsWith(rawBase)) return
+    return assertPublicHttpUrl(u)
+  }
+
+  try {
+    assert.equal(isRetryableDownloadError(Object.assign(new Error('truncated'), { code: 'STREAM_TRUNCATED' })), true)
+    assert.equal(shouldSkipSourceAfterError(Object.assign(new Error('truncated'), { code: 'STREAM_TRUNCATED' })), false)
+
+    // A1) rangeEnd >= rangeTotal、rangeTotal === 0、Content-Length 与范围长度不符均抛 RANGE_RESET 并清 .part
+    for (const badPath of ['/206-end-eq-total.flac', '/206-zero-total.flac', '/206-cl-mismatch.flac']) {
+      const p = path.join(tmpRoot, `bad-${badPath.slice(1)}.part`)
+      fs.writeFileSync(p, fullBuf.subarray(0, 64))
+      await assert.rejects(
+        () => streamToFile(`${rangeBase}${badPath}`, p, 't-206-bad', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth }),
+        (e) => e?.code === 'RANGE_RESET',
+      )
+      assert.equal(fs.existsSync(p), false, `${badPath} must unlink .part`)
+    }
+
+    // A2) existing === 0 收到 206：越界或缺失 Content-Range 拒接；合法完整 206 放行且逐字节一致
+    for (const bad0 of ['/206-from0-oob.flac', '/206-from0-missing-cr.flac']) {
+      const p = path.join(tmpRoot, `bad0-${bad0.slice(1)}.part`)
+      await assert.rejects(
+        () => streamToFile(`${rangeBase}${bad0}`, p, 't-206-bad0', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth }),
+        (e) => e?.code === 'RANGE_RESET',
+      )
+      assert.equal(fs.existsSync(p), false)
+    }
+    const ok0Part = path.join(tmpRoot, 'ok-206-from0.part')
+    await streamToFile(`${rangeBase}/206-from0-ok.flac`, ok0Part, 't-206-ok0', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth })
+    assert.equal(Buffer.compare(fs.readFileSync(ok0Part), fullBuf), 0)
+
+    // A3) 206 起点正确但连接提前断开仅吐出部分尾段（无 Content-Length 走 EOF）：必判 STREAM_TRUNCATED 且保留 .part 供下次续传完整
+    const trunc206Part = path.join(tmpRoot, 'trunc-206-eof.part')
+    fs.writeFileSync(trunc206Part, fullBuf.subarray(0, 64))
+    await assert.rejects(
+      () => streamToFile(`${rawBase}/trunc-206-eof.flac`, trunc206Part, 't-trunc-206', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth }),
+      (e) => e?.code === 'STREAM_TRUNCATED',
+    )
+    assert.equal(fs.existsSync(trunc206Part), true, 'truncated 206 must preserve .part for resume')
+    assert.equal(fs.statSync(trunc206Part).size, 192, '.part should retain 64 + 128 valid bytes')
+    // 第二次续传从 192 续完剩余字节，逐字节 100% 一致
+    await streamToFile(`${rawBase}/trunc-206-eof.flac`, trunc206Part, 't-trunc-206', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth })
+    assert.equal(Buffer.compare(fs.readFileSync(trunc206Part), fullBuf), 0)
+
+    // A4) 206 仅返回部分子区间（64-191/512 < total-1）：必判 STREAM_TRUNCATED 且保留 192 字节 .part，下一轮续传完整
+    const subRangePart = path.join(tmpRoot, 'subrange-206.part')
+    fs.writeFileSync(subRangePart, fullBuf.subarray(0, 64))
+    await assert.rejects(
+      () => streamToFile(`${rangeBase}/206-partial-subrange.flac`, subRangePart, 't-subrange', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth }),
+      (e) => e?.code === 'STREAM_TRUNCATED',
+    )
+    assert.equal(fs.existsSync(subRangePart), true)
+    assert.equal(fs.statSync(subRangePart).size, 192)
+    await streamToFile(`${rangeBase}/206-partial-subrange.flac`, subRangePart, 't-subrange', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth })
+    assert.equal(Buffer.compare(fs.readFileSync(subRangePart), fullBuf), 0)
+
+    // A5) 200 声明 Content-Length 但提前断流：必拒绝并保留已收 200 字节 .part
+    const trunc200Part = path.join(tmpRoot, 'trunc-200-cl.part')
+    await assert.rejects(
+      () => streamToFile(`${rawBase}/trunc-200-cl.flac`, trunc200Part, 't-trunc-200', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth }),
+      (e) => e?.code === 'STREAM_TRUNCATED' || isRetryableDownloadError(e),
+    )
+    assert.equal(fs.existsSync(trunc200Part), true, 'truncated 200 must preserve .part')
+    assert.equal(fs.statSync(trunc200Part).size, 200)
+  } finally {
+    await closeServer(rangeSrv)
+    await new Promise((resolve) => rawSrv.close(() => resolve()))
+  }
+
+  // ---- Part B (HOST-LH13-004 & HOST-LH13-005): 跨平台暂停后关闭补源门控 + 显式锁源自动降档不漂移 ----
+  const openSlowResponses = new Set()
+  const cdnHits = []
+  let txCrossGateShouldFail = true
+  let crossSearchCount = 0
+  let stallReachedCallback = null
+  const validMp3Payload = makeFakeMp3Payload(64 * 1024)
+
+  const cdnSrv = http.createServer((req, res) => {
+    const reqUrl = String(req.url || '')
+    const range = String(req.headers.range || '')
+    const isProbe = range.startsWith('bytes=0-')
+    const m = reqUrl.match(/^\/track\/([^/]+)\/([^/]+)\/([^/]+)\/([^/?]+)\.(flac|mp3)$/)
+    if (!m) {
+      res.writeHead(404)
+      res.end()
+      return
+    }
+    const [, srcId, plat, qual, songKey, ext] = m
+
+    if (songKey === 'tx_gate_1' && plat === 'tx' && txCrossGateShouldFail) {
+      cdnHits.push({ srcId, plat, qual, songKey, range: range || 'NO_RANGE', status: 404 })
+      res.writeHead(404)
+      res.end()
+      return
+    }
+
+    const payload = ext === 'mp3' ? validMp3Payload : validFlacPayload
+    const ctype = ext === 'mp3' ? 'audio/mpeg' : 'audio/flac'
+
+    if (isProbe) {
+      const end = Math.min(payload.length - 1, 65535)
+      res.writeHead(206, {
+        'Content-Type': ctype,
+        'Content-Range': `bytes 0-${end}/${payload.length}`,
+        'Content-Length': String(end + 1),
+      })
+      res.end(payload.subarray(0, end + 1))
+      return
+    }
+
+    cdnHits.push({ srcId, plat, qual, songKey, range: range || 'NO_RANGE', status: 200 })
+
+    if (!range && srcId === 'src_lock_a' && plat === 'wy' && songKey === 'wy_gate_1' && stallReachedCallback) {
+      res.writeHead(200, {
+        'Content-Type': ctype,
+        'Content-Length': String(payload.length),
+        'Accept-Ranges': 'bytes',
+      })
+      res.write(payload.subarray(0, 64 * 1024))
+      openSlowResponses.add(res)
+      req.on('close', () => openSlowResponses.delete(res))
+      const cb = stallReachedCallback
+      stallReachedCallback = null
+      setTimeout(cb, 30)
+      return
+    }
+
+    const rm = /^bytes=(\d+)-$/.exec(range)
+    const start = rm ? Number(rm[1]) : 0
+    const slice = payload.subarray(start)
+    res.writeHead(start > 0 ? 206 : 200, {
+      'Content-Type': ctype,
+      ...(start > 0 ? { 'Content-Range': `bytes ${start}-${payload.length - 1}/${payload.length}` } : {}),
+      'Content-Length': String(slice.length),
+      'Accept-Ranges': 'bytes',
+    })
+    res.end(slice)
+  })
+  const cdnBase = await listenServer(cdnSrv)
+  setDownloadUrlValidatorForTest(allowLocalBase(cdnBase))
+
+  bindOnlineMedia({
+    AVAILABLE_SOURCES: {
+      tx: { name: 'QQ音乐' },
+      wy: { name: '网易云' },
+    },
+    searchMusic: async (keyword, source) => {
+      crossSearchCount += 1
+      if (source === 'wy' && keyword.includes('CrossGatePause')) {
+        return { list: [{ name: 'CrossGatePause', singer: 'ArtistG', source: 'wy', songId: 'wy_gate_1', duration: 180 }] }
+      }
+      return { list: [] }
+    },
+    getLyric: async () => ({ lyric: '', tlyric: '', rlyric: '', ylyric: '' }),
+    getPic: async () => '',
+  })
+
+  const srcAScript = `
+    const { EVENT_NAMES, on, send } = globalThis.lx
+    on(EVENT_NAMES.request, ({ action, source, info }) => {
+      if (action === 'musicUrl') {
+        const songId = String(info?.musicInfo?.songId || '')
+        const q = String(info?.type || '320k')
+        if (songId === 'locked_downgrade_1' && q === 'flac') {
+          return Promise.reject(new Error('所有后端均失败（目标无损不可用）'))
+        }
+        if (songId === 'locked_floor_fail_1') {
+          return Promise.reject(new Error('所有后端均失败（目标档不可用）'))
+        }
+        const ext = q === 'flac' ? 'flac' : 'mp3'
+        return Promise.resolve('${cdnBase}/track/src_lock_a/' + source + '/' + q + '/' + songId + '.' + ext)
+      }
+      return Promise.reject(new Error('unsupported'))
+    })
+    send(EVENT_NAMES.inited, {
+      sources: {
+        tx: { name: 'QQ音乐', type: 'music', actions: ['musicUrl'], qualitys: ['flac', '320k'] },
+        wy: { name: '网易云', type: 'music', actions: ['musicUrl'], qualitys: ['flac', '320k'] },
+      },
+    })
+  `
+
+  const srcBScript = `
+    const { EVENT_NAMES, on, send } = globalThis.lx
+    on(EVENT_NAMES.request, ({ action, source, info }) => {
+      if (action === 'musicUrl') {
+        const songId = String(info?.musicInfo?.songId || '')
+        const q = String(info?.type || '320k')
+        const ext = q === 'flac' ? 'flac' : 'mp3'
+        return Promise.resolve('${cdnBase}/track/src_lock_b/' + source + '/' + q + '/' + songId + '.' + ext)
+      }
+      return Promise.reject(new Error('unsupported'))
+    })
+    send(EVENT_NAMES.inited, {
+      sources: {
+        tx: { name: 'QQ音乐', type: 'music', actions: ['musicUrl'], qualitys: ['flac', '320k'] },
+        wy: { name: '网易云', type: 'music', actions: ['musicUrl'], qualitys: ['flac', '320k'] },
+      },
+    })
+  `
+
+  try {
+    await loadSource('src_lock_a', srcAScript)
+    await loadSource('src_lock_b', srcBScript)
+    setGlobalDefaultSourceIds(['src_lock_a', 'src_lock_b'])
+    setGlobalSettings({ 'download.isUseOtherSource': 'true' })
+
+    // B1) HOST-LH13-004：跨平台中途暂停 → 用户关闭跨平台补源 → 恢复后绝不再访问 wy，立即还原 tx、清理跨平台 .part 并从原平台从头下载完成
+    txCrossGateShouldFail = true
+    crossSearchCount = 0
+    cdnHits.length = 0
+    const stallCross = new Promise((resolve) => { stallReachedCallback = resolve })
+    const { added: [gateTaskId] } = enqueueDownloadTasks(testUser.id, [{
+      name: 'CrossGatePause',
+      singer: 'ArtistG',
+      source: 'tx',
+      songId: 'tx_gate_1',
+      quality: 'flac',
+      duration: 180,
+    }])
+    await stallCross
+    assert.equal(pauseTask(gateTaskId), true)
+    await waitFor(() => getDB().prepare('SELECT status FROM download_tasks WHERE id = ?').get(gateTaskId)?.status === 'paused')
+    const pausedGateRow = getDB().prepare('SELECT * FROM download_tasks WHERE id = ?').get(gateTaskId)
+    const pausedGateMeta = JSON.parse(pausedGateRow.meta || '{}')
+    assert.equal(pausedGateRow.source, 'wy', 'task should be paused on cross-platform wy')
+    assert.equal(pausedGateMeta.originalTrackIdentity?.source, 'tx')
+
+    // 关闭跨平台补源并让原平台 tx 恢复可用，清空记录后恢复任务
+    setGlobalSettings({ 'download.isUseOtherSource': 'false' })
+    txCrossGateShouldFail = false
+    crossSearchCount = 0
+    cdnHits.length = 0
+
+    assert.equal(resumeTask(gateTaskId), true)
+    const doneGate = await waitFor(() => {
+      const r = getDB().prepare('SELECT * FROM download_tasks WHERE id = ?').get(gateTaskId)
+      return r?.status === 'completed' || r?.status === 'error' ? r : null
+    })
+    assert.equal(doneGate.status, 'completed', `cross-platform disabled resume failed: ${doneGate.error}`)
+    assert.equal(doneGate.source, 'tx', 'must restore original platform tx when allowCrossPlatform is disabled')
+    assert.equal(crossSearchCount, 0, 'must NEVER search cross-platform after allowCrossPlatform disabled')
+    assert.equal(
+      cdnHits.filter((h) => h.plat === 'wy').length,
+      0,
+      `must NEVER hit wy CDN after allowCrossPlatform disabled, got ${JSON.stringify(cdnHits)}`,
+    )
+    assert.ok(
+      cdnHits.some((h) => h.plat === 'tx' && h.songKey === 'tx_gate_1' && h.range === 'NO_RANGE'),
+      `cross-platform .part must be cleared so original tx downloads from offset 0, got ${JSON.stringify(cdnHits)}`,
+    )
+    const doneGateMeta = JSON.parse(doneGate.meta || '{}')
+    assert.equal(doneGateMeta.originalTrackIdentity, undefined)
+
+    // B2) HOST-LH13-005：用户显式锁定 src_lock_a → 目标档 flac 不可用 → 自动降档 320k → 仍严格仅尝试 src_lock_a（绝不切源 src_lock_b）
+    clearDownloadSourceHealth()
+    cdnHits.length = 0
+    const { added: [lockTaskId] } = enqueueDownloadTasks(testUser.id, [{
+      name: 'LockedDowngradeSong',
+      singer: 'ArtistL',
+      source: 'tx',
+      songId: 'locked_downgrade_1',
+      quality: 'flac',
+      qualityPolicy: 'cascade',
+      lockedSourceApiId: 'src_lock_a',
+      duration: 180,
+    }])
+    const doneLock = await waitFor(() => {
+      const r = getDB().prepare('SELECT * FROM download_tasks WHERE id = ?').get(lockTaskId)
+      return r?.status === 'completed' || r?.status === 'error' ? r : null
+    })
+    assert.equal(doneLock.status, 'completed', `locked source downgrade failed: ${doneLock.error}`)
+    assert.equal(doneLock.quality, '320k', 'should automatically downgrade to 320k')
+    assert.equal(
+      cdnHits.filter((h) => h.srcId === 'src_lock_b').length,
+      0,
+      `must NEVER switch to unlocked src_lock_b before or after downgrade, got ${JSON.stringify(cdnHits)}`,
+    )
+    assert.ok(
+      cdnHits.some((h) => h.srcId === 'src_lock_a' && h.qual === '320k' && h.songKey === 'locked_downgrade_1'),
+      `should download downgraded 320k via locked src_lock_a, got ${JSON.stringify(cdnHits)}`,
+    )
+    const doneLockMeta = JSON.parse(doneLock.meta || '{}')
+    assert.equal(doneLockMeta.lockedSourceApiId, 'src_lock_a', 'explicit lockedSourceApiId must be preserved')
+
+    // B3) HOST-LH13-005 补充：显式锁源任务彻底失败（floor=flac 不降档）时失败收尾同样保留 meta.lockedSourceApiId
+    cdnHits.length = 0
+    const { added: [lockFailId] } = enqueueDownloadTasks(testUser.id, [{
+      name: 'LockedFloorFailSong',
+      singer: 'ArtistL2',
+      source: 'tx',
+      songId: 'locked_floor_fail_1',
+      quality: 'flac',
+      qualityPolicy: 'floor',
+      qualityFloor: 'flac',
+      lockedSourceApiId: 'src_lock_a',
+      duration: 180,
+    }])
+    const doneLockFail = await waitFor(() => {
+      const r = getDB().prepare('SELECT * FROM download_tasks WHERE id = ?').get(lockFailId)
+      return r?.status === 'completed' || r?.status === 'error' ? r : null
+    })
+    assert.equal(doneLockFail.status, 'error')
+    assert.equal(cdnHits.filter((h) => h.srcId === 'src_lock_b').length, 0)
+    const doneLockFailMeta = JSON.parse(doneLockFail.meta || '{}')
+    assert.equal(doneLockFailMeta.lockedSourceApiId, 'src_lock_a', 'failure cleanup must preserve explicit lockedSourceApiId')
+    assert.equal(doneLockFailMeta.activeAttemptSourceId || '', '')
+  } finally {
+    setGlobalSettings({ 'download.isUseOtherSource': 'true' })
+    for (const res of openSlowResponses) {
+      try { res.destroy() } catch {}
+    }
+    openSlowResponses.clear()
+    setDownloadUrlValidatorForTest(null)
+    try { unloadSource('src_lock_a') } catch {}
+    try { unloadSource('src_lock_b') } catch {}
     await closeServer(cdnSrv)
   }
 })

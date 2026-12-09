@@ -312,6 +312,9 @@ export function enqueueDownloadTasks(userId, tasks, { broadcastAdded = true } = 
         forceOverwrite: Boolean(t.forceOverwrite || replacePath),
         keepOriginal: t.keepOriginal === true,
         sourceApiId: String(t.sourceApiId || '').trim(),
+        ...(String(t.lockedSourceApiId || '').trim()
+          ? { lockedSourceApiId: String(t.lockedSourceApiId || '').trim() }
+          : {}),
       })
       insert.run(id, t.name, t.singer || t.albumArtist || '', t.source || '', t.album || '', t.interval || '', quality, meta, userId)
       added.push(id)
@@ -1209,7 +1212,7 @@ function downloadRetryTip(attempt, lastError, partBytes = 0) {
 export function shouldSkipSourceAfterError(error) {
   const message = error?.message || String(error || '')
   const code = error?.code || ''
-  if (code === 'RANGE_RESET') return false
+  if (code === 'RANGE_RESET' || code === 'STREAM_TRUNCATED') return false
   if (code === 'URL_NOT_PUBLIC' || code === 'ENCRYPTED_AUDIO_URL' || error instanceof SafeHttpUrlError) return true
   if (code === 'FAKE_LOSSLESS' || code === 'PREVIEW_CLIP' || code === 'WRONG_AUDIO') return true
   if (/假无损|试听片段|时长不完整|疑似错曲|上游返回错曲|HTTP\s*40[134]|拒绝访问|下载响应异常/i.test(message)) return true
@@ -1237,9 +1240,8 @@ function applyQualityDowngrade(row, toQuality, { autoCascade = false, reason = '
     restoreTrackIdentity(row, meta, meta.originalTrackIdentity)
     nextSource = row.source || meta.source || nextSource
   }
-  // 换音质后重新按激活音源顺序尝试，不锁死在上一档用过的音源 / 平台
+  // 换音质后清空调度临时状态，重新尝试；保留用户显式锁源 meta.lockedSourceApiId
   delete meta.sourceApiId
-  delete meta.lockedSourceApiId
   delete meta.activeAttemptSourceId
   delete meta.originalTrackIdentity
   delete meta.skipSourceIds
@@ -1394,6 +1396,37 @@ const DOWNLOAD_IDLE_TIMEOUT_MS = 3 * 60 * 1000
 /** 首包魔数早停缓冲上限（字节）：覆盖 ID3v2 小头跳过与常规容器头 */
 const FIRST_CHUNK_INSPECT_LIMIT = 256
 
+function parseContentLengthHeader(rawHeader) {
+  const s = String(rawHeader ?? '').trim()
+  if (!/^\d+$/.test(s)) return null
+  const n = Number(s)
+  return Number.isSafeInteger(n) && n >= 0 ? n : null
+}
+
+function parseContentRangeHeader(rawHeader) {
+  const cr = String(rawHeader || '').trim()
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr)
+  if (!match) return { raw: cr, valid: false }
+  const start = Number(match[1])
+  const end = Number(match[2])
+  const hasTotal = match[3] !== '*'
+  const total = hasTotal ? Number(match[3]) : 0
+  const valid = Number.isSafeInteger(start)
+    && Number.isSafeInteger(end)
+    && start >= 0
+    && end >= start
+    && (!hasTotal || (Number.isSafeInteger(total) && total > 0 && end < total))
+  return {
+    raw: cr,
+    valid,
+    start,
+    end,
+    total,
+    hasTotal,
+    length: valid ? (end - start + 1) : 0,
+  }
+}
+
 export async function streamToFile(url, partPath, taskId, abort, quality = '', source = '', opts = {}) {
   const createAbortError = () => {
     const err = new Error('下载已中止')
@@ -1452,6 +1485,10 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
 
     let writer = null
     let downloaded = existing
+    let receivedBytes = 0
+    let expectedBodyBytes = 0
+    let expectedFinalSize = 0
+    let headerReceived = false
     let total = 0
     let settled = false
     let responseContentType = ''
@@ -1527,6 +1564,7 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
             return false
           }
           downloaded += buf.length
+          receivedBytes += buf.length
           const ok = writer.write(buf)
           if (!ok) {
             stream.pause()
@@ -1628,51 +1666,56 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
             return
           }
 
+          const contentLength = parseContentLengthHeader(respHeaders?.['content-length'])
           let tip = ''
           if (existing > 0 && status === 200) {
             // CDN 不支持 Range：丢弃半成品从头写，并重新启用首包无损校验
             existing = 0
             downloaded = 0
+            receivedBytes = 0
             firstChunkChecked = !needLosslessCheck
             firstChunkBufs = []
             firstChunkBytes = 0
             openWriter(false)
-            total = parseInt(respHeaders['content-length'], 10) || 0
+            total = contentLength ?? 0
+            expectedBodyBytes = contentLength ?? 0
+            expectedFinalSize = contentLength ?? 0
             tip = '当前链接不支持续传，已重新下载'
           } else if (existing > 0 && status === 206) {
-            const cr = String(respHeaders?.['content-range'] || '').trim()
-            const rangeMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr)
-            const rangeStart = rangeMatch ? Number(rangeMatch[1]) : NaN
-            const rangeEnd = rangeMatch ? Number(rangeMatch[2]) : NaN
-            const rangeTotal = rangeMatch && rangeMatch[3] !== '*' ? Number(rangeMatch[3]) : 0
-            if (!rangeMatch || !Number.isFinite(rangeStart) || rangeStart !== existing || rangeEnd < rangeStart) {
-              const err = new Error(`断点续传范围不匹配（期望起点 ${existing}，响应 Content-Range=${cr || '缺失'}）`)
+            const cr = parseContentRangeHeader(respHeaders?.['content-range'])
+            if (!cr.valid || cr.start !== existing || (contentLength !== null && contentLength !== cr.length)) {
+              const err = new Error(`断点续传范围不匹配（期望起点 ${existing}，响应 Content-Range=${cr.raw || '缺失'}）`)
               err.code = 'RANGE_RESET'
               abortStreamEarly(err)
               return
             }
             firstChunkChecked = true
             openWriter(true)
-            total = rangeTotal > 0 ? rangeTotal : (existing + (parseInt(respHeaders['content-length'], 10) || 0))
+            expectedBodyBytes = cr.length
+            total = cr.hasTotal ? cr.total : (existing + cr.length)
+            expectedFinalSize = total
             tip = '断点续传中…'
           } else {
             if (status === 206) {
-              const cr = String(respHeaders?.['content-range'] || '').trim()
-              if (cr) {
-                const rangeMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr)
-                const rangeStart = rangeMatch ? Number(rangeMatch[1]) : NaN
-                if (!rangeMatch || rangeStart !== 0) {
-                  const err = new Error(`响应 Content-Range 起点非 0（${cr}）`)
-                  err.code = 'RANGE_RESET'
-                  abortStreamEarly(err)
-                  return
-                }
+              const cr = parseContentRangeHeader(respHeaders?.['content-range'])
+              if (!cr.valid || cr.start !== 0 || (contentLength !== null && contentLength !== cr.length)) {
+                const err = new Error(`响应 Content-Range 非法（期望起点 0，响应 Content-Range=${cr.raw || '缺失'}）`)
+                err.code = 'RANGE_RESET'
+                abortStreamEarly(err)
+                return
               }
+              expectedBodyBytes = cr.length
+              total = cr.hasTotal ? cr.total : cr.length
+              expectedFinalSize = total
+            } else {
+              total = contentLength ?? 0
+              expectedBodyBytes = contentLength ?? 0
+              expectedFinalSize = contentLength ?? 0
             }
             firstChunkChecked = !needLosslessCheck
             openWriter(false)
-            total = parseInt(respHeaders['content-length'], 10) || 0
           }
+          headerReceived = true
           publishTaskProgress(taskId, { downloaded, total, tip })
         })
 
@@ -1726,14 +1769,37 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
             firstChunkChecked = true
             if (!writeChunkToFile(headBuf)) return
           }
-          if (!err && pendingProgress) flushProgress(true)
+          let finalErr = err || null
+          if (!finalErr && !headerReceived) {
+            finalErr = Object.assign(new Error('下载连接未收到有效响应头'), { code: 'STREAM_TRUNCATED' })
+          } else if (!finalErr && expectedBodyBytes > 0 && receivedBytes !== expectedBodyBytes) {
+            if (receivedBytes < expectedBodyBytes) {
+              finalErr = Object.assign(
+                new Error(`下载流提前截断（实际接收 ${receivedBytes} 字节，期望 ${expectedBodyBytes} 字节）`),
+                { code: 'STREAM_TRUNCATED' },
+              )
+            } else {
+              finalErr = Object.assign(
+                new Error(`下载流超出声明长度（实际接收 ${receivedBytes} 字节，声明 ${expectedBodyBytes} 字节）`),
+                { code: 'RANGE_RESET' },
+              )
+            }
+          } else if (!finalErr && expectedFinalSize > 0 && downloaded < expectedFinalSize) {
+            finalErr = Object.assign(
+              new Error(`下载范围不完整（当前 ${downloaded}/${expectedFinalSize} 字节）`),
+              { code: 'STREAM_TRUNCATED' },
+            )
+          }
+          if ((!finalErr || finalErr.code === 'STREAM_TRUNCATED') && pendingProgress) {
+            flushProgress(true)
+          }
           if (!writer || writer.destroyed) {
-            if (err) finish(err)
+            if (finalErr) finish(finalErr)
             else finish()
             return
           }
           writer.end(() => {
-            if (err) finish(err)
+            if (finalErr) finish(finalErr)
             else finish()
           })
         })
@@ -2268,11 +2334,10 @@ function prepareTaskForRetry(taskRow, { cleanupFiles = true, forceRedownload = f
       restoreTrackIdentity(taskRow, meta, meta.originalTrackIdentity)
       restoredSource = String(taskRow.source || meta.source || '').trim()
     }
-    // 重试原音质：清空本档已跳过的音源/平台与调度临时状态，避免一直卡在「没有可用的音源」
+    // 重试原音质：清空本档已跳过的音源/平台与调度临时状态，保留用户显式锁源 meta.lockedSourceApiId
     delete meta.skipSourceIds
     delete meta.skipPlatforms
     delete meta.crossPlatformExhausted
-    delete meta.lockedSourceApiId
     delete meta.activeAttemptSourceId
     delete meta.originalTrackIdentity
     delete meta.sourceApiId
@@ -2602,7 +2667,7 @@ async function downloadTask(task, settings, abortSignal = null) {
   const activeIds = getStoredActiveSourceIds(task.user_id)
   // meta.lockedSourceApiId 仅代表用户/调用方显式锁源，调度器绝不覆写，避免暂停/停机重启后误锁单源
   const explicitLockedSourceId = String(meta.lockedSourceApiId || '').trim()
-  const resumeAttemptSourceId = String(meta.activeAttemptSourceId || '').trim()
+  let resumeAttemptSourceId = String(meta.activeAttemptSourceId || '').trim()
   const currentIdentitySnap = snapshotTrackIdentity(task, meta)
   const hasPersistedOriginalIdentity = Boolean(
     meta.originalTrackIdentity && typeof meta.originalTrackIdentity === 'object' && meta.originalTrackIdentity.source,
@@ -2611,10 +2676,26 @@ async function downloadTask(task, settings, abortSignal = null) {
     ? { ...currentIdentitySnap, ...meta.originalTrackIdentity }
     : currentIdentitySnap
   const originalPlatform = String(originalIdentitySnap.source || meta.source || task.source || '').trim()
-  const currentPlatform = String(currentIdentitySnap.source || meta.source || task.source || '').trim()
-  const resumingCrossPlatform = Boolean(
+  let currentPlatform = String(currentIdentitySnap.source || meta.source || task.source || '').trim()
+  let resumingCrossPlatform = Boolean(
     hasPersistedOriginalIdentity && currentPlatform && originalPlatform && currentPlatform !== originalPlatform,
   )
+  if (resumingCrossPlatform && !allowCrossPlatform) {
+    // 跨平台阶段暂停后用户已关闭跨平台补源：立即还原原曲身份、清跨平台残留 .part 与临时调度状态，回原平台从头下载
+    restoreTrackIdentity(task, meta, originalIdentitySnap)
+    safeUnlink(getTaskPartPath(task.id))
+    delete meta.originalTrackIdentity
+    delete meta.activeAttemptSourceId
+    delete meta.sourceApiId
+    delete meta.skipSourceIds
+    delete meta.skipPlatforms
+    delete meta.crossPlatformExhausted
+    resumingCrossPlatform = false
+    resumeAttemptSourceId = ''
+    currentPlatform = originalPlatform
+    getDB().prepare('UPDATE download_tasks SET source = ?, meta = ?, downloaded_size = 0, progress = 0 WHERE id = ?')
+      .run(task.source, JSON.stringify(meta), task.id)
+  }
   const resumePairKey = resumeAttemptSourceId && currentPlatform
     ? `${resumeAttemptSourceId}|${currentPlatform}`
     : ''
@@ -2925,7 +3006,6 @@ async function downloadTask(task, settings, abortSignal = null) {
         meta.downloadArtifacts = [filePath]
         delete meta.existFileConfirmed
         delete meta.keepOtherFormats
-        delete meta.lockedSourceApiId
         delete meta.activeAttemptSourceId
         delete meta.originalTrackIdentity
         // 先标完成（仍保留 replacePath），失败时可回滚；成功后再清理原文件标记
@@ -3024,7 +3104,7 @@ async function downloadTask(task, settings, abortSignal = null) {
           console.warn(`[下载] ${task.name} ${quality}@${source} 音源尝试(${lockedId || explicitLockedSourceId})第 ${attempt}/${SAME_QUALITY_ATTEMPTS} 次失败: ${e.message}`)
           if (!retryableEarly || skipNow || attempt >= SAME_QUALITY_ATTEMPTS) break
         } else {
-          if (retryableEarly && meta.sourceApiId && e?.code !== 'RANGE_RESET') {
+          if (retryableEarly && meta.sourceApiId && e?.code !== 'RANGE_RESET' && e?.code !== 'STREAM_TRUNCATED') {
             const alreadySkipped = (meta.skipSourceIds || []).includes(meta.sourceApiId)
             if (!alreadySkipped) skipCurrentDownloadSource(meta, task.id, source)
           }
@@ -3130,7 +3210,7 @@ async function downloadTask(task, settings, abortSignal = null) {
       let stepIndex = 0
       const exhaustedCrossPlatforms = new Set()
 
-      if (resumingCrossPlatform) {
+      if (resumingCrossPlatform && allowCrossPlatform) {
         const resumeSupporting = activeIds.filter((id) =>
           sourceSupportsPlatformForDownload(task.user_id, id, currentPlatform),
         )
@@ -3192,7 +3272,7 @@ async function downloadTask(task, settings, abortSignal = null) {
       )
       const phase1Sources = supportedOrig.length ? supportedOrig : orderedOrig
 
-      if (resumingCrossPlatform) {
+      if (resumingCrossPlatform && allowCrossPlatform) {
         restoreTrackIdentity(task, meta, originalIdentitySnap)
         delete meta.originalTrackIdentity
         getDB().prepare('UPDATE download_tasks SET source = ?, meta = ? WHERE id = ?')
@@ -3338,7 +3418,6 @@ async function downloadTask(task, settings, abortSignal = null) {
       getDB().prepare('UPDATE download_tasks SET source = ? WHERE id = ?').run(task.source, task.id)
     }
     delete meta.activeAttemptSourceId
-    delete meta.lockedSourceApiId
     const finalError = (activeIds.length > 0 && isNoActiveSourceError(lastError) && lastMeaningfulError)
       ? lastMeaningfulError
       : lastError
@@ -3387,7 +3466,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         || meta.autoCascade
         || latestMeta.autoCascade
       if (shouldCascade) {
-        applyQualityDowngrade({ ...task, quality }, nextQuality, {
+        applyQualityDowngrade({ ...task, quality, meta: JSON.stringify(meta) }, nextQuality, {
           autoCascade: policy !== 'floor',
           reason,
         })
