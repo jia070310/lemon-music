@@ -123,6 +123,50 @@ export function isNoActiveSourceError(error) {
   return /没有激活的音源|没有可用的音源|NO_ACTIVE_SOURCE/i.test(text)
 }
 
+/**
+ * 聚合/上游音源在单次取链内已明确穷尽全部内部后端或宣告无可用源：
+ * 对该音源同平台无须再跑 1/3 → 2/3 → 3/3 原位死重试，应立即记负反馈并切换下一音源/平台。
+ */
+export function isSourceExhaustedError(error) {
+  const message = error?.message || String(error || '')
+  const code = error?.code || ''
+  if (code === 'SOURCE_EXHAUSTED' || code === 'ENCRYPTED_AUDIO_URL') return true
+  return /所有后端均失败|全部后端.*失败|所有上游.*失败|没有可用的音源|没有可用的插件音源|音源均不可用|全部音源.*失败|无可用后端|所有接口均失败/i.test(message)
+}
+
+/**
+ * 对上游音源返回的 http(s) 下载 URL 做幂等安全编码：
+ * - 仅转义未转义的非 ASCII（中文/韩文/日文/emoji）与空白/RFC 非法 ASCII 字符；
+ * - 绝不对已存在的 %XX 签名参数做二次 %25 编码，也不破坏 ? & = / : 等分隔符；
+ * - 非 http(s) 协议原样返回，保持下游协议与 SSRF 校验语义不变。
+ */
+export function encodeDownloadUrlSafe(rawUrl) {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return trimmed
+  const match = trimmed.match(/^(https?:\/\/[^/?#]+)([\s\S]*)$/i)
+  if (!match) return trimmed
+  let originPart = match[1]
+  const suffix = match[2] || ''
+  if (/[^\u0000-\u007f]/.test(originPart)) {
+    try {
+      originPart = new URL(originPart).origin
+    } catch {
+      // 保持原样交由下游校验拒接
+    }
+  }
+  const encodedSuffix = suffix.replace(
+    /[\u0000-\u0020\u007f"<>\\^`{|}]|[^\u0000-\u007f]/gu,
+    (ch) => {
+      try {
+        return encodeURIComponent(ch)
+      } catch {
+        return ''
+      }
+    },
+  )
+  return originPart + encodedSuffix
+}
+
 export function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }

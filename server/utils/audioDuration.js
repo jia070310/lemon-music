@@ -4,6 +4,7 @@
  */
 import needle from 'needle'
 import { buildMusicCdnHeaders } from './musicCdnHeaders.js'
+import { encodeDownloadUrlSafe } from './downloadQuality.js'
 
 export function parseDurationSeconds(value) {
   if (value == null || value === '') return 0
@@ -122,10 +123,11 @@ export async function probeRemoteAudioDurationSeconds(url, {
   headers: extraHeaders = {},
 } = {}) {
   if (!url || typeof url !== 'string') return 0
-  if (!/^https?:\/\//i.test(url)) return 0
+  const safeUrl = encodeDownloadUrlSafe(url)
+  if (!/^https?:\/\//i.test(safeUrl)) return 0
 
   try {
-    const resp = await needle('get', url, null, {
+    const resp = await needle('get', safeUrl, null, {
       headers: buildMusicCdnHeaders(source, {
         Range: `bytes=0-${Math.max(64 * 1024, maxBytes) - 1}`,
         ...extraHeaders,
@@ -149,7 +151,7 @@ export async function probeRemoteAudioDurationSeconds(url, {
 
     const { parseBuffer } = await import('music-metadata')
     const metadata = await parseBuffer(buf, {
-      mimeType: guessMimeFromUrl(url, resp.headers?.['content-type'], quality),
+      mimeType: guessMimeFromUrl(safeUrl, resp.headers?.['content-type'], quality),
       size: buf.length,
       duration: true,
     })

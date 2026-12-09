@@ -19,6 +19,11 @@ const SHORT_COOLDOWN_CONSECUTIVE_THRESHOLD = 2
 export const SHORT_COOLDOWN_TTL_MS = 10 * 60 * 1000
 const MAX_SHORT_COOLDOWN_ENTRIES = 500
 
+/** 下载期短期健康评分参数（纯内存有界滑动窗口，不写 DB、不永久拉黑） */
+export const DOWNLOAD_HEALTH_TTL_MS = 12 * 60 * 1000
+const MAX_DOWNLOAD_HEALTH_ENTRIES = 1000
+const MAX_DOWNLOAD_HEALTH_EVENTS = 12
+
 /**
  * @type {Map<string, {
  *   sourceId: string,
@@ -29,6 +34,20 @@ const MAX_SHORT_COOLDOWN_ENTRIES = 500
  * }>}
  */
 const shortCooldownMap = new Map()
+
+/**
+ * @type {Map<string, {
+ *   sourceId: string,
+ *   platform: string,
+ *   bucket: 'lossless' | 'lossy',
+ *   events: Array<{ ok: boolean, weight: number, reason: string, at: number }>,
+ *   consecutiveFailures: number,
+ *   lastSuccessAt: number,
+ *   lastFailureAt: number,
+ *   updatedAt: number,
+ * }>}
+ */
+const downloadHealthMap = new Map()
 
 const PLATFORM_LABELS = {
   kw: '酷我',
@@ -183,6 +202,206 @@ export function clearSourceShortCooldown(sourceId, platform = '') {
       shortCooldownMap.delete(key)
       removed += 1
     }
+  }
+  return removed
+}
+
+function downloadHealthBucket(lossless) {
+  return lossless ? 'lossless' : 'lossy'
+}
+
+function downloadHealthKey(sourceId, platform, lossless) {
+  return `${sourceId}|${platform}|${downloadHealthBucket(lossless)}`
+}
+
+function resolveDownloadHealthTtlMs(ttlMs) {
+  if (ttlMs != null && Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0) {
+    return Number(ttlMs)
+  }
+  return DOWNLOAD_HEALTH_TTL_MS
+}
+
+function downloadFailureWeight(reason) {
+  switch (String(reason || '').toLowerCase()) {
+    case 'exhausted':
+      return -6
+    case 'fake_lossless':
+    case 'wrong_audio':
+    case 'preview_clip':
+      return -5
+    case 'timeout':
+    case 'http_error':
+      return -3
+    default:
+      return -3
+  }
+}
+
+function pruneDownloadHealthEntry(entry, nowMs, ttlMs) {
+  if (!entry || !Array.isArray(entry.events)) return null
+  const cutoff = nowMs - ttlMs
+  const kept = entry.events.filter((ev) => ev && ev.at > cutoff)
+  if (!kept.length) return null
+  let consecutiveFailures = 0
+  for (let i = kept.length - 1; i >= 0; i -= 1) {
+    if (kept[i].ok) break
+    consecutiveFailures += 1
+  }
+  let lastSuccessAt = 0
+  let lastFailureAt = 0
+  for (const ev of kept) {
+    if (ev.ok && ev.at > lastSuccessAt) lastSuccessAt = ev.at
+    if (!ev.ok && ev.at > lastFailureAt) lastFailureAt = ev.at
+  }
+  return {
+    ...entry,
+    events: kept,
+    consecutiveFailures,
+    lastSuccessAt,
+    lastFailureAt,
+    updatedAt: kept[kept.length - 1].at,
+  }
+}
+
+function pruneDownloadHealthMap(nowMs, ttlMs) {
+  for (const [key, entry] of downloadHealthMap.entries()) {
+    const valid = pruneDownloadHealthEntry(entry, nowMs, ttlMs)
+    if (!valid) {
+      downloadHealthMap.delete(key)
+    } else if (valid.events.length !== entry.events.length) {
+      downloadHealthMap.set(key, valid)
+    }
+  }
+  while (downloadHealthMap.size > MAX_DOWNLOAD_HEALTH_ENTRIES) {
+    const oldestKey = downloadHealthMap.keys().next().value
+    if (!oldestKey) break
+    downloadHealthMap.delete(oldestKey)
+  }
+}
+
+/**
+ * 记录下载期单次音源+平台+音质桶反馈（纯内存短期滑动窗口，不写 DB、不永久拉黑）。
+ */
+export function recordDownloadSourceFeedback(sourceId, platform = '', {
+  lossless = false,
+  ok = false,
+  reason = '',
+  now,
+  ttlMs,
+} = {}) {
+  const id = String(sourceId || '').trim()
+  const plat = normalizePlatform(platform)
+  if (!id || !plat) return null
+  const nowMs = resolveNowMs(now)
+  const windowMs = resolveDownloadHealthTtlMs(ttlMs)
+  const key = downloadHealthKey(id, plat, lossless)
+  const prev = pruneDownloadHealthEntry(downloadHealthMap.get(key), nowMs, windowMs)
+  const bucket = downloadHealthBucket(lossless)
+  const weight = ok ? (lossless ? 4 : 3) : downloadFailureWeight(reason)
+  const events = prev ? [...prev.events] : []
+  events.push({
+    ok: Boolean(ok),
+    weight,
+    reason: String(reason || (ok ? 'ok' : 'error')).slice(0, 32),
+    at: nowMs,
+  })
+  while (events.length > MAX_DOWNLOAD_HEALTH_EVENTS) events.shift()
+
+  const next = pruneDownloadHealthEntry({
+    sourceId: id,
+    platform: plat,
+    bucket,
+    events,
+    consecutiveFailures: 0,
+    lastSuccessAt: 0,
+    lastFailureAt: 0,
+    updatedAt: nowMs,
+  }, nowMs, windowMs)
+
+  if (downloadHealthMap.has(key)) downloadHealthMap.delete(key)
+  if (next) downloadHealthMap.set(key, next)
+  pruneDownloadHealthMap(nowMs, windowMs)
+  return getDownloadSourceScore(id, plat, { lossless, now: nowMs, ttlMs: windowMs })
+}
+
+/**
+ * 查询下载期音源短期健康评分（正分提权、负分降权；窗口过期后自动归零恢复）。
+ */
+export function getDownloadSourceScore(sourceId, platform = '', {
+  lossless = false,
+  now,
+  ttlMs,
+} = {}) {
+  const id = String(sourceId || '').trim()
+  const plat = normalizePlatform(platform)
+  if (!id || !plat) {
+    return {
+      score: 0,
+      okCount: 0,
+      failCount: 0,
+      consecutiveFailures: 0,
+      lastSuccessAt: 0,
+      lastFailureAt: 0,
+    }
+  }
+  const nowMs = resolveNowMs(now)
+  const windowMs = resolveDownloadHealthTtlMs(ttlMs)
+  const key = downloadHealthKey(id, plat, lossless)
+  const raw = downloadHealthMap.get(key)
+  const valid = pruneDownloadHealthEntry(raw, nowMs, windowMs)
+  if (!valid) {
+    if (raw) downloadHealthMap.delete(key)
+  } else if (valid.events.length !== raw.events.length) {
+    downloadHealthMap.set(key, valid)
+  }
+
+  let score = 0
+  let okCount = 0
+  let failCount = 0
+  if (valid) {
+    for (const ev of valid.events) {
+      const age = Math.max(0, nowMs - ev.at)
+      // 线性时间衰减：越近的反馈权重越高（最新 1.0 → 窗口尾 0.5）
+      const factor = Math.max(0.5, 1 - 0.5 * (age / windowMs))
+      score += ev.weight * factor
+      if (ev.ok) okCount += 1
+      else failCount += 1
+    }
+    if (valid.consecutiveFailures >= 2) {
+      score -= Math.min(12, valid.consecutiveFailures * 2)
+    }
+  }
+
+  // 叠加试听极短音频短冷却信号（降权但不硬屏蔽）
+  const cd = getSourceShortCooldown(id, plat, { now: nowMs })
+  if (cd.active) {
+    score -= 20
+  }
+
+  return {
+    score: Math.round(score * 100) / 100,
+    okCount,
+    failCount,
+    consecutiveFailures: valid?.consecutiveFailures || 0,
+    lastSuccessAt: valid?.lastSuccessAt || 0,
+    lastFailureAt: valid?.lastFailureAt || 0,
+  }
+}
+
+export function clearDownloadSourceHealth(sourceId = '', platform = '') {
+  const id = String(sourceId || '').trim()
+  const plat = normalizePlatform(platform)
+  if (!id && !plat) {
+    const n = downloadHealthMap.size
+    downloadHealthMap.clear()
+    return n
+  }
+  let removed = 0
+  for (const [key, entry] of downloadHealthMap.entries()) {
+    if (id && entry.sourceId !== id) continue
+    if (plat && entry.platform !== plat) continue
+    downloadHealthMap.delete(key)
+    removed += 1
   }
   return removed
 }
@@ -428,6 +647,7 @@ export function clearSourceHealth(sourceId) {
   delete map[id]
   writeAll(map)
   clearSourceShortCooldown(id)
+  clearDownloadSourceHealth(id)
 }
 
 export function sourceHealthPublicView(entry, sourceId = '', opts = {}) {

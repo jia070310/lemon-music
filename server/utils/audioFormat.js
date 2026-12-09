@@ -300,9 +300,9 @@ export function assertLosslessFile(filePath, quality) {
 }
 
 /**
- * 响应头粗检：只拦明显不是音频的错误页。
- * 国内 CDN 常把真实 FLAC 标成 audio/mpeg / octet-stream，不能据此判假无损；
- * 真假无损一律等落盘后用 assertLosslessFile 看文件头。
+ * 响应头粗检：拦截明显不是音频的错误页与明确非无损容器 MIME（OGG/AAC）。
+ * 注：部分国内 CDN 会把真实 FLAC 标成 audio/mpeg / octet-stream，
+ * 因此 audio/mpeg 交由首包魔数 inspectLosslessFirstChunk() 联合判定，避免误杀真 FLAC。
  */
 export function assertLosslessContentType(contentType, quality) {
   if (!isLosslessQuality(quality)) return
@@ -311,6 +311,125 @@ export function assertLosslessContentType(contentType, quality) {
   if (/^(text\/|application\/(json|xml|javascript)|image\/)/.test(ct)) {
     throw createFakeLosslessError(`Content-Type=${ct}（像是错误页而非音频）`)
   }
+  if (/^(audio\/(ogg|aac|x-aac)|application\/ogg)$/.test(ct)) {
+    throw createFakeLosslessError(`Content-Type=${ct}（明确为有损音频，不是无损）`)
+  }
+}
+
+/**
+ * 流式首包（offset === 0）无损早停校验：
+ * - 仅对需要真无损容器的档位生效（atmos / atmos_plus / 320k / 128k 直接放行）
+ * - fLaC / RIFF..WAVE / MAC  / FRM8 / DSD  直接放行
+ * - ftyp（MP4/M4A）：保守放行交由落盘后 assertLosslessFile() 兜底，避免误杀真 ALAC / 杜比
+ * - ID3（非后跟 fLaC）、MPEG/ADTS 帧同步、OggS、HTML/JSON 文本错误页，或明确有损 Content-Type 且首包非无损魔数 → 立即抛 FAKE_LOSSLESS
+ * @param {Buffer} buf
+ * @param {string} quality
+ * @param {string} [contentType]
+ * @returns {{ decision: 'pass' | 'need_more' | 'reject', error?: Error, container?: string }}
+ */
+export function inspectLosslessFirstChunk(buf, quality, contentType = '') {
+  if (!isLosslessQuality(quality)) return { decision: 'pass' }
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.alloc(0)
+  const ct = String(contentType || '').toLowerCase().split(';')[0].trim()
+
+  if (ct && /^(text\/|application\/(json|xml|javascript)|image\/)/.test(ct)) {
+    return {
+      decision: 'reject',
+      error: createFakeLosslessError(`Content-Type=${ct}（像是错误页而非音频）`),
+    }
+  }
+  if (ct && /^(audio\/(ogg|aac|x-aac)|application\/ogg)$/.test(ct)) {
+    return {
+      decision: 'reject',
+      error: createFakeLosslessError(`Content-Type=${ct}（明确为有损音频，不是无损）`),
+    }
+  }
+  if (b.length < 4) return { decision: 'need_more' }
+
+  const head4 = b.subarray(0, 4).toString('ascii')
+
+  // 明确真无损容器魔数：即使国内 CDN 错标 Content-Type: audio/mpeg 也立即放行
+  if (head4 === 'fLaC') return { decision: 'pass', container: 'flac' }
+  if (head4 === 'MAC ') return { decision: 'pass', container: 'ape' }
+  if (head4 === 'FRM8' || head4 === 'DSD ') return { decision: 'pass', container: 'dsd' }
+  if (head4 === 'RIFF') {
+    if (b.length < 12) return { decision: 'need_more' }
+    if (b.subarray(8, 12).toString('ascii') === 'WAVE') {
+      return { decision: 'pass', container: 'wav' }
+    }
+  }
+
+  // ISO BMFF (M4A/MP4)：前 64 字节无法可靠区分 ALAC/杜比 与 AAC，保守放行交由落盘后 assertLosslessFile 兜底
+  if (b.length >= 8 && b.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return { decision: 'pass', container: 'm4a' }
+  }
+  if (b.length < 8 && b[0] === 0x00 && b[1] === 0x00) {
+    return { decision: 'need_more' }
+  }
+
+  if (head4 === 'OggS') {
+    return {
+      decision: 'reject',
+      container: 'ogg',
+      error: createFakeLosslessError('首包为 OGG 有损容器，不是无损音频'),
+    }
+  }
+
+  // ID3v2 头：若跳过小标签后紧跟 fLaC 则放行，否则判定为 MP3 假无损
+  if (b.subarray(0, 3).toString('ascii') === 'ID3') {
+    if (b.length < 10) return { decision: 'need_more' }
+    const tagSize = ((b[6] & 0x7f) << 21)
+      | ((b[7] & 0x7f) << 14)
+      | ((b[8] & 0x7f) << 7)
+      | (b[9] & 0x7f)
+    const next = 10 + tagSize
+    if (next >= 0 && next <= 252) {
+      if (b.length < next + 4) return { decision: 'need_more' }
+      if (b.subarray(next, next + 4).toString('ascii') === 'fLaC') {
+        return { decision: 'pass', container: 'flac' }
+      }
+    }
+    return {
+      decision: 'reject',
+      container: 'mp3',
+      error: createFakeLosslessError('首包为 MP3/ID3，不是无损音频'),
+    }
+  }
+
+  // MPEG / ADTS 帧同步（MP3 / AAC）
+  if (b[0] === 0xff && (b[1] & 0xe0) === 0xe0) {
+    return {
+      decision: 'reject',
+      container: 'mp3',
+      error: createFakeLosslessError('首包为 MP3/AAC 帧，不是无损音频'),
+    }
+  }
+
+  // HTML / XML / JSON 错误文本响应
+  const headText = b.subarray(0, Math.min(b.length, 32)).toString('utf8').trimStart().toLowerCase()
+  if (
+    headText.startsWith('<!doctype')
+    || headText.startsWith('<html')
+    || headText.startsWith('<?xml')
+    || (headText.startsWith('{') && headText.includes('"'))
+  ) {
+    return {
+      decision: 'reject',
+      error: createFakeLosslessError('首包为非音频错误文本，不是无损音频'),
+    }
+  }
+
+  if (b.length < 16) return { decision: 'need_more' }
+
+  // 明确有损 Content-Type 且首包非无损容器魔数
+  if (ct && /^(audio\/(mpeg|mp3|ogg|aac|x-aac)|application\/ogg)$/.test(ct)) {
+    return {
+      decision: 'reject',
+      error: createFakeLosslessError(`Content-Type=${ct} 且首包非无损容器`),
+    }
+  }
+
+  return { decision: 'pass' }
 }
 
 /** 容器类型 → 建议扩展名（含点） */
