@@ -733,7 +733,7 @@ export async function matchQualityUpgradeTracks({
     matched.push({
       filePath,
       title,
-      artist,
+      artist: matchArtist || artist,
       localQuality,
       localLabel,
       targetQuality: bestTarget,

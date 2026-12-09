@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import http from 'node:http'
 import { initDB, getDB } from '../db.js'
 import { createUser } from './auth.js'
+import { setGlobalSettings } from './userSettings.js'
 import { setGlobalDefaultSourceIds } from './activeSources.js'
 import { loadSource, unloadSource } from '../sourceManager.js'
 import { bindOnlineMedia, unbindOnlineMedia } from '../plugin/onlineMediaRegistry.js'
@@ -17,6 +19,7 @@ import {
 import {
   trackNameArtistScore,
   findCrossPlatformMatch,
+  findNextCrossPlatformMatch,
 } from './crossPlatformMatch.js'
 import {
   isPathInPlaceholderDir,
@@ -24,27 +27,72 @@ import {
   cleanupEmptyPlaceholderDirs,
 } from './downloadPath.js'
 import { allocateCoexistFilePath } from './downloadExist.js'
+import { continuePlaylistDownloadJob } from './playlistDownloadJob.js'
+import {
+  initDownloadQueue,
+  shutdownDownloadQueue,
+  enqueueDownloadTasks,
+} from '../routes/download.js'
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lemon-lh09-test-'))
 const configDir = path.join(tmpRoot, 'config')
 const musicRoot = path.join(tmpRoot, 'music')
 const outsideDir = path.join(tmpRoot, 'outside')
+const prevConfigPath = process.env.CONFIG_PATH
+process.env.CONFIG_PATH = configDir
 
 let testUser
 let searchCalls = []
 let mockSearchResults = {}
+let mockPlatformSearchResults = {}
+let mediaServer
+let mediaBaseUrl = ''
+let lyricBarrierCount = 0
+let lyricBarrierRelease = null
+let lyricBarrierPromise = null
 
-function buildMockSourceScript() {
+function makeFakeMp3Payload(totalBytes = 32768) {
+  const buf = Buffer.alloc(totalBytes, 0x55)
+  buf.write('ID3', 0, 'ascii')
+  buf[3] = 3
+  buf[10] = 0xff
+  buf[11] = 0xfb
+  buf[12] = 0x90
+  buf[13] = 0x00
+  return buf
+}
+
+const fakeMp3 = makeFakeMp3Payload(32768)
+
+async function waitFor(predicate, timeoutMs = 8000, intervalMs = 25) {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const val = await predicate()
+    if (val) return val
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`)
+}
+
+function buildMockSourceScript(baseUrl) {
   return `
     /*!
      * @name MockUpgradeSource
      * @version 1.0.0
      */
     const { EVENT_NAMES, on, send } = globalThis.lx
-    on(EVENT_NAMES.request, () => Promise.resolve('https://cdn.example.com/mock.flac'))
+    on(EVENT_NAMES.request, ({ source, action, info }) => {
+      if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+      const sid = String(info?.musicInfo?.songId || info?.musicInfo?.songmid || '')
+      if (source === 'tx' && sid.startsWith('fail_tx_')) {
+        return Promise.reject(new Error('HTTP 404 tx unavailable'))
+      }
+      return Promise.resolve('${baseUrl}/audio/' + source + '/' + (sid || 'mock') + '.mp3')
+    })
     send(EVENT_NAMES.inited, {
       sources: {
         tx: { name: 'QQ音乐', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] },
+        wy: { name: '网易云音乐', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] },
       },
     })
   `
@@ -56,20 +104,63 @@ test.before(async () => {
   initDB(configDir)
   testUser = createUser({ username: 'lh09_tester', password: 'password123', role: 'admin' })
 
-  const script = buildMockSourceScript()
+  await new Promise((resolve) => {
+    mediaServer = http.createServer((req, res) => {
+      if (req.url.startsWith('/audio/')) {
+        res.writeHead(200, {
+          'Content-Type': 'audio/mpeg',
+          'Content-Length': String(fakeMp3.length),
+          'Accept-Ranges': 'bytes',
+        })
+        res.end(fakeMp3)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    mediaServer.listen(0, '127.0.0.1', () => {
+      const addr = mediaServer.address()
+      mediaBaseUrl = `http://127.0.0.1:${addr.port}`
+      resolve()
+    })
+  })
+
+  const script = buildMockSourceScript(mediaBaseUrl)
+  const sourcesJson = JSON.stringify({
+    tx: { name: 'QQ音乐', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] },
+    wy: { name: '网易云音乐', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] },
+  })
   getDB().prepare(`
     INSERT OR REPLACE INTO user_apis (id, name, description, script, author, version, homepage, sources)
-    VALUES ('src_lh09', 'MockUpgradeSource', '', ?, 'tester', '1.0.0', '', '{}')
-  `).run(script)
+    VALUES ('src_lh09', 'MockUpgradeSource', '', ?, 'tester', '1.0.0', '', ?)
+  `).run(script, sourcesJson)
   setGlobalDefaultSourceIds(['src_lh09'])
   await loadSource('src_lh09', script)
 
   bindOnlineMedia({
     AVAILABLE_SOURCES: {
       tx: { name: 'QQ音乐', key: 'tx' },
+      wy: { name: '网易云音乐', key: 'wy' },
     },
-    searchMusic: async (keyword, platform) => {
-      searchCalls.push({ keyword, platform })
+    getLyric: async () => {
+      if (lyricBarrierPromise) {
+        lyricBarrierCount += 1
+        if (lyricBarrierCount >= 2 && lyricBarrierRelease) {
+          lyricBarrierRelease()
+        }
+        await lyricBarrierPromise
+      }
+      return { lyric: '[00:00.00]mock lyric' }
+    },
+    searchMusic: async (keyword, platform, page, limit, opts = {}) => {
+      searchCalls.push({ keyword, platform, allowedSourceIds: opts?.allowedSourceIds || null })
+      const byPlat = mockPlatformSearchResults[platform]
+      if (byPlat) {
+        for (const [needle, list] of Object.entries(byPlat)) {
+          if (keyword.includes(needle)) return { list, total: list.length }
+        }
+        return { list: [], total: 0 }
+      }
       for (const [needle, list] of Object.entries(mockSearchResults)) {
         if (keyword.includes(needle)) return { list, total: list.length }
       }
@@ -78,9 +169,15 @@ test.before(async () => {
   })
 })
 
-test.after(() => {
+test.after(async () => {
+  shutdownDownloadQueue()
   unloadSource()
   unbindOnlineMedia()
+  if (mediaServer) {
+    await new Promise((resolve) => mediaServer.close(resolve))
+  }
+  if (prevConfigPath === undefined) delete process.env.CONFIG_PATH
+  else process.env.CONFIG_PATH = prevConfigPath
   fs.rmSync(tmpRoot, { recursive: true, force: true })
 })
 
@@ -431,4 +528,235 @@ test('LH-09 #3: 占位目录升级自动归位（剥离音质升级目录、防�
   assert.equal(removedLink.length, 0)
   assert.equal(fs.existsSync(outsideDir), true)
   fs.unlinkSync(linkHolder)
+})
+
+test('LH-09 #4 (HOST-LH09-001 & P2): 下载期跨平台补源强制歌手一致防串歌 + matched 保留提取歌手 + 队列未就绪防误改状态', async () => {
+  const db = getDB()
+
+  // P2-3b: 下载队列尚未初始化时 continuePlaylistDownloadJob 前置抛错且不篡改 paused 状态
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS playlist_download_jobs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      playlist_id TEXT DEFAULT '',
+      playlist_name TEXT DEFAULT '',
+      batch_size INTEGER NOT NULL DEFAULT 10,
+      interval_hours REAL NOT NULL DEFAULT 24,
+      cursor INTEGER NOT NULL DEFAULT 0,
+      total INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      next_run_at INTEGER NOT NULL DEFAULT 0,
+      save_list_folder INTEGER NOT NULL DEFAULT 0,
+      preferred_quality TEXT DEFAULT '',
+      strategy TEXT DEFAULT 'cascade',
+      floor_quality TEXT DEFAULT '',
+      tasks_json TEXT NOT NULL DEFAULT '[]',
+      created_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0
+    )
+  `)
+  db.prepare(`
+    INSERT OR REPLACE INTO playlist_download_jobs
+      (id, user_id, playlist_name, cursor, total, status, tasks_json, created_at, updated_at)
+    VALUES ('pldl_not_ready', ?, '测试歌单', 0, 1, 'paused', '[{"name":"晴天"}]', 1, 1)
+  `).run(testUser.id)
+  assert.throws(
+    () => continuePlaylistDownloadJob(testUser.id, 'pldl_not_ready'),
+    /下载队列未就绪/,
+  )
+  const jobAfter = db.prepare("SELECT status FROM playlist_download_jobs WHERE id = 'pldl_not_ready'").get()
+  assert.equal(jobAfter.status, 'paused')
+
+  // P2-3a: 标签歌手为 Unknown Artist 但文件名含真实歌手、且 onlineItem.singer 为空时，matched 保留文件名提取的真实歌手
+  mockPlatformSearchResults = {}
+  mockSearchResults = {
+    点绛唇: [
+      { id: 'tx_c1', songmid: 'tx_c1', name: '点绛唇', singer: '陈珊妮', source: 'tx', types: [{ type: 'flac' }] },
+    ],
+  }
+  const matchRes = await matchQualityUpgradeTracks({
+    tracks: [
+      {
+        filePath: path.join(musicRoot, 'U/Unknown Artist/Unknown Album/陈珊妮 - 点绛唇.m4a'),
+        title: '点绛唇',
+        artist: 'Unknown Artist',
+        localQuality: '320k',
+      },
+    ],
+    preferredQuality: 'flac',
+    userId: testUser.id,
+  })
+  assert.equal(matchRes.matched.length, 1)
+  assert.equal(matchRes.matched[0].artist, '陈珊妮')
+
+  // HOST-LH09-001 (A): findNextCrossPlatformMatch 透传 requireArtistMatch 与 allowedSourceIds
+  searchCalls = []
+  mockPlatformSearchResults = {
+    wy: {
+      孤独本是常态: [
+        { id: 'wy_wrong', songmid: 'wy_wrong', name: '孤独本是常态（伤感版）', singer: '龙地瓜', source: 'wy', types: [{ type: '320k' }] },
+      ],
+    },
+  }
+  const blockedCross = await findNextCrossPlatformMatch({
+    name: '孤独本是常态',
+    singer: '屁悦',
+    userId: testUser.id,
+    excludePlatforms: ['tx'],
+    sourceId: 'src_lh09',
+    requireArtistMatch: true,
+  })
+  assert.equal(blockedCross, null)
+  assert.ok(searchCalls.some((c) => c.platform === 'wy' && Array.isArray(c.allowedSourceIds) && c.allowedSourceIds.includes('src_lh09')))
+
+  // HOST-LH09-001 (B): 真实下载链路音质升级：tx 失败切 wy，若 wy 仅返回「龙地瓜」必须拦截绝不覆盖原文件
+  setGlobalSettings({
+    'download.savePath': musicRoot,
+    'download.savePathGroupBy': 'initial-artist-album',
+    'download.isEmbedPic': 'false',
+    'download.isEmbedLyric': 'false',
+    'download.isDownloadLrc': 'false',
+    'download.isUseOtherSource': 'true',
+    'download.maxConcurrent': '2',
+    'paths.music': JSON.stringify([musicRoot]),
+  })
+  db.prepare('DELETE FROM download_tasks').run()
+  initDownloadQueue({ deferPump: false })
+
+  const origFile1 = path.join(musicRoot, 'P', '屁悦', '我忘了你', '屁悦 - 孤独本是常态.mp3')
+  fs.mkdirSync(path.dirname(origFile1), { recursive: true })
+  fs.writeFileSync(origFile1, 'ORIGINAL-PIYUE-TRACK-DATA')
+
+  const enqBlocked = enqueueDownloadTasks(testUser.id, [
+    {
+      name: '孤独本是常态',
+      singer: '屁悦',
+      album: '我忘了你',
+      source: 'tx',
+      quality: '320k',
+      songId: 'fail_tx_1',
+      replacePath: origFile1,
+      qualityPolicy: 'none',
+      types: [{ type: '320k' }],
+    },
+  ])
+  const taskBlockedId = enqBlocked.added[0]
+  await waitFor(() => {
+    const r = db.prepare('SELECT status FROM download_tasks WHERE id = ?').get(taskBlockedId)
+    return r && r.status !== 'waiting' && r.status !== 'downloading'
+  }, 6000)
+  const taskBlockedRow = db.prepare('SELECT status, source FROM download_tasks WHERE id = ?').get(taskBlockedId)
+  assert.notEqual(taskBlockedRow.status, 'completed', 'unrelated artist cover must not complete upgrade')
+  assert.equal(taskBlockedRow.source, 'tx', 'must not switch platform to unrelated artist')
+  assert.equal(fs.readFileSync(origFile1, 'utf8'), 'ORIGINAL-PIYUE-TRACK-DATA', 'original file must remain untouched')
+
+  // HOST-LH09-001 (C): 当 wy 返回同歌手「屁悦」时，允许跨平台补源成功升级
+  mockPlatformSearchResults = {
+    wy: {
+      孤独本是常态: [
+        { id: 'wy_wrong', songmid: 'wy_wrong', name: '孤独本是常态（伤感版）', singer: '龙地瓜', source: 'wy', types: [{ type: '320k' }] },
+        { id: 'wy_right', songmid: 'wy_right', name: '孤独本是常态', singer: '屁悦', album: '我忘了你', source: 'wy', types: [{ type: '320k' }] },
+      ],
+    },
+  }
+  const origFile2 = path.join(musicRoot, 'P', '屁悦', '我忘了你', '屁悦 - 孤独本是常态2.mp3')
+  fs.writeFileSync(origFile2, 'ORIGINAL-PIYUE-TRACK-2')
+  const enqOk = enqueueDownloadTasks(testUser.id, [
+    {
+      name: '孤独本是常态',
+      singer: '屁悦',
+      album: '我忘了你',
+      source: 'tx',
+      quality: '320k',
+      songId: 'fail_tx_2',
+      replacePath: origFile2,
+      qualityPolicy: 'none',
+      types: [{ type: '320k' }],
+    },
+  ])
+  const taskOkId = enqOk.added[0]
+  await waitFor(() => {
+    const r = db.prepare('SELECT status FROM download_tasks WHERE id = ?').get(taskOkId)
+    return r?.status === 'completed'
+  }, 6000)
+  const taskOkRow = db.prepare('SELECT status, source, file_path FROM download_tasks WHERE id = ?').get(taskOkId)
+  assert.equal(taskOkRow.status, 'completed')
+  assert.equal(taskOkRow.source, 'wy')
+  assert.ok(taskOkRow.file_path && fs.existsSync(taskOkRow.file_path))
+  assert.ok(fs.statSync(taskOkRow.file_path).size >= fakeMp3.length)
+})
+
+test('LH-09 #5 (P2 TOCTOU): 两条并发占位目录归位指向同一目标文件名，写标签期间同步防覆盖校验保护互不覆盖', async () => {
+  const db = getDB()
+  db.prepare('DELETE FROM download_tasks').run()
+  mockPlatformSearchResults = {}
+
+  // 使用 2-party barrier 确保两条并发任务同时卡在 await writeMetaIfNeeded() 内部，100% 复现发布前 TOCTOU 窗口
+  lyricBarrierCount = 0
+  lyricBarrierPromise = new Promise((resolve) => {
+    lyricBarrierRelease = resolve
+  })
+
+  setGlobalSettings({
+    'download.savePath': musicRoot,
+    'download.savePathGroupBy': 'initial-artist-album',
+    'download.isEmbedPic': 'false',
+    'download.isEmbedLyric': 'true',
+    'download.isDownloadLrc': 'false',
+    'download.isUseOtherSource': 'false',
+    'download.maxConcurrent': '2',
+    'paths.music': JSON.stringify([musicRoot]),
+  })
+  initDownloadQueue({ deferPump: false })
+
+  const ph1 = path.join(musicRoot, 'U', 'Unknown Artist', 'Unknown Album', '陈珊妮 - 点绛唇.m4a')
+  const ph2 = path.join(musicRoot, 'U', 'Unknown', '未知专辑', '陈珊妮 - 点绛唇.m4a')
+  fs.mkdirSync(path.dirname(ph1), { recursive: true })
+  fs.mkdirSync(path.dirname(ph2), { recursive: true })
+  fs.writeFileSync(ph1, 'placeholder-src-1')
+  fs.writeFileSync(ph2, 'placeholder-src-2')
+
+  // 确保规范目标目录初始为空
+  const targetDir = path.join(musicRoot, 'C', '陈珊妮', '并发归位测试专辑')
+  fs.rmSync(targetDir, { recursive: true, force: true })
+
+  const enq = enqueueDownloadTasks(testUser.id, [
+    {
+      name: '点绛唇',
+      singer: '陈珊妮',
+      album: '并发归位测试专辑',
+      source: 'tx',
+      quality: '320k',
+      songId: 'ok_toctou_1',
+      replacePath: ph1,
+      listName: '音质升级',
+    },
+    {
+      name: '点绛唇',
+      singer: '陈珊妮',
+      album: '并发归位测试专辑',
+      source: 'tx',
+      quality: '320k',
+      songId: 'ok_toctou_2',
+      replacePath: ph2,
+      listName: '音质升级',
+    },
+  ])
+  assert.equal(enq.added.length, 2)
+
+  await waitFor(() => {
+    const done = db.prepare("SELECT COUNT(*) AS c FROM download_tasks WHERE status = 'completed'").get().c
+    return done === 2
+  }, 8000)
+  lyricBarrierPromise = null
+  lyricBarrierRelease = null
+
+  assert.equal(lyricBarrierCount, 2, 'both concurrent tasks must have reached writeMetaIfNeeded barrier')
+  const rows = db.prepare('SELECT id, file_path FROM download_tasks ORDER BY id').all()
+  assert.equal(rows.length, 2)
+  assert.notEqual(rows[0].file_path, rows[1].file_path, 'concurrent placeholder relocations must not overwrite each other')
+  assert.equal(fs.existsSync(rows[0].file_path), true)
+  assert.equal(fs.existsSync(rows[1].file_path), true)
+  assert.equal(fs.existsSync(ph1), false)
+  assert.equal(fs.existsSync(ph2), false)
 })

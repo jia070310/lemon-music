@@ -52,7 +52,9 @@ let mediaServer
 let mediaBaseUrl = ''
 let testUser
 let rangeRequestsSeen = []
+let range416RequestsSeen = []
 let openSlowResponses = new Set()
+let lyricGateState = { active: false, arrived: false, promise: null, release: null }
 
 function buildMockSourceScript(baseUrl) {
   return `
@@ -66,6 +68,14 @@ function buildMockSourceScript(baseUrl) {
         const sid = String(info?.musicInfo?.songId || info?.musicInfo?.songmid || 'fast')
         if (sid.startsWith('slow_')) {
           return Promise.resolve('${baseUrl}/slow/' + sid + '.mp3')
+        }
+        if (sid.startsWith('hang_url_')) {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve('${baseUrl}/fast/' + sid + '.mp3'), 260)
+          })
+        }
+        if (sid.startsWith('range416_')) {
+          return Promise.resolve('${baseUrl}/range416/' + sid + '.mp3')
         }
         return Promise.resolve('${baseUrl}/fast/' + sid + '.mp3')
       }
@@ -141,6 +151,28 @@ test.before(async () => {
         req.on('close', () => openSlowResponses.delete(res))
         return
       }
+      if (req.url.startsWith('/range416/')) {
+        const range = String(req.headers.range || '')
+        range416RequestsSeen.push(range || 'NO_RANGE')
+        if (range) {
+          const m = /^bytes=(\d+)-/.exec(range)
+          const start = m ? Number(m[1]) : 0
+          if (start >= fullPayload.length) {
+            res.writeHead(416, {
+              'Content-Range': `bytes */${fullPayload.length}`,
+            })
+            res.end()
+            return
+          }
+        }
+        res.writeHead(200, {
+          'Content-Type': 'audio/mpeg',
+          'Content-Length': String(fullPayload.length),
+          'Accept-Ranges': 'bytes',
+        })
+        res.end(fullPayload)
+        return
+      }
       res.writeHead(404)
       res.end('not found')
     })
@@ -154,6 +186,13 @@ test.before(async () => {
   bindOnlineMedia({
     AVAILABLE_SOURCES: {
       tx: { name: 'QQ音乐', key: 'tx' },
+    },
+    getLyric: async () => {
+      if (lyricGateState.active && lyricGateState.promise) {
+        lyricGateState.arrived = true
+        await lyricGateState.promise
+      }
+      return { lyric: '[00:00.00]mock lyric' }
     },
   })
 
@@ -313,5 +352,153 @@ test('LH-10 #3: 优雅停机中止进行中下载、保留 .part 断点并复位
   assert.ok(
     rangeRequestsSeen.some((r) => r.startsWith(`bytes=${partBytes}-`)),
     `expected HTTP Range resume from bytes=${partBytes}-, saw: ${JSON.stringify(rangeRequestsSeen)}`,
+  )
+})
+
+test('LH-10 #4 (HOST-LH10-001): 取链挂起与写标签挂起期间优雅停机，不删 .part、不删原文件、不发布、不覆写为 completed', async () => {
+  const db = getDB()
+  const apiRow = db.prepare("SELECT id, script FROM user_apis WHERE id = 'src_lh10'").get()
+  await loadSource(apiRow.id, apiRow.script)
+
+  // (A) 取链挂起（resolveDownloadUrl pending）期间触发停机
+  db.prepare('DELETE FROM download_tasks').run()
+  setGlobalSettings({
+    'download.savePath': downloadDir,
+    'download.savePathGroupBy': 'none',
+    'download.isEmbedPic': 'false',
+    'download.isEmbedLyric': 'false',
+    'download.isDownloadLrc': 'false',
+    'download.isUseOtherSource': 'false',
+    'download.maxConcurrent': '2',
+  })
+  initDownloadQueue({ deferPump: true, bootTimeoutMs: 5000 })
+
+  const { added: hangAdded } = enqueueDownloadTasks(
+    testUser.id,
+    [{ name: '取链挂起停机曲', singer: '测试歌手', source: 'tx', quality: '320k', songId: 'hang_url_1', forceRedownload: true }],
+  )
+  const hangTaskId = hangAdded[0]
+  const hangPartFile = path.join(configDir, 'cache', 'download-staging', hangTaskId, 'download.part')
+  fs.mkdirSync(path.dirname(hangPartFile), { recursive: true })
+  fs.writeFileSync(hangPartFile, Buffer.alloc(8192, 0x33))
+
+  markDownloadQueueBootReady({ reason: 'test-hang-url' })
+  await waitFor(() => {
+    const r = db.prepare('SELECT status FROM download_tasks WHERE id = ?').get(hangTaskId)
+    return r?.status === 'downloading'
+  }, 3000)
+
+  // 在 resolveDownloadUrl 挂起（260ms）期间触发停机
+  const shutA = shutdownDownloadQueue()
+  assert.ok(shutA.abortedCount >= 1)
+  assert.ok(shutA.resetCount >= 1)
+
+  // 等待取链 Promise 返回后验证：绝不继续删 .part、绝不发布或改写 completed
+  await new Promise((r) => setTimeout(r, 420))
+  const rowAfterA = db.prepare('SELECT status, error, file_path FROM download_tasks WHERE id = ?').get(hangTaskId)
+  assert.equal(rowAfterA.status, 'waiting', 'task aborted during resolveDownloadUrl must stay waiting')
+  assert.equal(Boolean(rowAfterA.error), false)
+  assert.equal(fs.existsSync(hangPartFile), true, 'existing .part must not be deleted after shutdown during resolveDownloadUrl')
+  assert.equal(fs.statSync(hangPartFile).size, 8192)
+  assert.equal(fs.existsSync(path.join(downloadDir, '取链挂起停机曲 - 测试歌手.mp3')), false)
+
+  // (B) 写标签挂起（writeMetaIfNeeded pending）期间触发停机
+  db.prepare('DELETE FROM download_tasks').run()
+  let releaseLyric = null
+  const lyricPromise = new Promise((resolve) => { releaseLyric = resolve })
+  lyricGateState = { active: true, arrived: false, promise: lyricPromise, release: releaseLyric }
+  setGlobalSettings({
+    'download.savePath': downloadDir,
+    'download.savePathGroupBy': 'none',
+    'download.isEmbedPic': 'false',
+    'download.isEmbedLyric': 'true',
+    'download.isDownloadLrc': 'false',
+    'download.isUseOtherSource': 'false',
+    'download.maxConcurrent': '2',
+    'paths.music': JSON.stringify([downloadDir]),
+  })
+  const origUpgradeFile = path.join(downloadDir, '写标签挂起原曲.m4a')
+  fs.writeFileSync(origUpgradeFile, 'ORIGINAL-BEFORE-WRITEMETA-SHUTDOWN')
+
+  initDownloadQueue({ deferPump: false })
+  const { added: metaAdded } = enqueueDownloadTasks(
+    testUser.id,
+    [{
+      name: '写标签挂起停机曲',
+      singer: '测试歌手',
+      source: 'tx',
+      quality: '320k',
+      songId: 'fast_meta_1',
+      replacePath: origUpgradeFile,
+    }],
+  )
+  const metaTaskId = metaAdded[0]
+
+  // 等待进入 writeMetaIfNeeded 的歌词拉取异步等待
+  await waitFor(() => lyricGateState.arrived === true, 5000)
+
+  // 在 writeMetaIfNeeded 挂起期间执行停机，随后释放歌词 Promise 模拟异步返回
+  const shutB = shutdownDownloadQueue()
+  assert.ok(shutB.abortedCount >= 1)
+  assert.ok(shutB.resetCount >= 1)
+  if (typeof lyricGateState.release === 'function') lyricGateState.release()
+  lyricGateState.active = false
+
+  await new Promise((r) => setTimeout(r, 260))
+  const rowAfterB = db.prepare('SELECT status, error, file_path FROM download_tasks WHERE id = ?').get(metaTaskId)
+  assert.equal(rowAfterB.status, 'waiting', 'task aborted during writeMetaIfNeeded must not be overwritten to completed')
+  assert.equal(Boolean(rowAfterB.error), false)
+  assert.equal(fs.existsSync(origUpgradeFile), true, 'original replacePath must remain intact when aborted during writeMetaIfNeeded')
+  assert.equal(fs.readFileSync(origUpgradeFile, 'utf8'), 'ORIGINAL-BEFORE-WRITEMETA-SHUTDOWN')
+  assert.equal(fs.existsSync(path.join(downloadDir, '写标签挂起原曲.mp3')), false, 'must not publish staged file after shutdown')
+})
+
+test('LH-10 #5 (P2 HTTP 416): 过期/满尺寸 .part 收到 HTTP 416 后自动清理半成品并从 0 干净重下完成', async () => {
+  const db = getDB()
+  db.prepare('DELETE FROM download_tasks').run()
+  range416RequestsSeen = []
+
+  setGlobalSettings({
+    'download.savePath': downloadDir,
+    'download.savePathGroupBy': 'none',
+    'download.isEmbedPic': 'false',
+    'download.isEmbedLyric': 'false',
+    'download.isDownloadLrc': 'false',
+    'download.isUseOtherSource': 'false',
+    'download.maxConcurrent': '2',
+  })
+
+  const apiRow = db.prepare("SELECT id, script FROM user_apis WHERE id = 'src_lh10'").get()
+  await loadSource(apiRow.id, apiRow.script)
+  initDownloadQueue({ deferPump: true, bootTimeoutMs: 5000 })
+
+  const { added } = enqueueDownloadTasks(
+    testUser.id,
+    [{ name: '续传416重置曲', singer: '测试歌手', source: 'tx', quality: '320k', songId: 'range416_1' }],
+  )
+  const taskId = added[0]
+  // 预置一个超出实际文件大小的过期 .part，迫使首次请求触发 HTTP 416
+  const partFile = path.join(configDir, 'cache', 'download-staging', taskId, 'download.part')
+  fs.mkdirSync(path.dirname(partFile), { recursive: true })
+  fs.writeFileSync(partFile, Buffer.alloc(fullPayload.length + 4096, 0x44))
+
+  markDownloadQueueBootReady({ reason: 'test-416' })
+  await waitFor(() => {
+    const r = db.prepare('SELECT status, file_path FROM download_tasks WHERE id = ?').get(taskId)
+    return r?.status === 'completed'
+  }, 8000)
+
+  const doneRow = db.prepare('SELECT status, file_path, error FROM download_tasks WHERE id = ?').get(taskId)
+  assert.equal(doneRow.status, 'completed')
+  assert.equal(Boolean(doneRow.error), false)
+  assert.ok(doneRow.file_path && fs.existsSync(doneRow.file_path))
+  assert.ok(fs.statSync(doneRow.file_path).size >= fullPayload.length)
+  assert.ok(
+    range416RequestsSeen.some((r) => r.startsWith(`bytes=${fullPayload.length + 4096}-`)),
+    `expected initial Range request triggering 416, saw: ${JSON.stringify(range416RequestsSeen)}`,
+  )
+  assert.ok(
+    range416RequestsSeen.includes('NO_RANGE'),
+    `expected clean retry without Range after 416 reset, saw: ${JSON.stringify(range416RequestsSeen)}`,
   )
 })

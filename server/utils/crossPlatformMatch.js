@@ -197,12 +197,26 @@ export async function findNextCrossPlatformMatch({
   userId = null,
   excludePlatforms = [],
   sourceId = null,
+  allowedSourceIds = null,
+  requireArtistMatch = false,
+  diagnostics = null,
 } = {}) {
   const platforms = sourceId
     ? listPlatformsForSource(userId, sourceId, excludePlatforms)
     : listOnlinePlatforms(userId, excludePlatforms)
+  const effectiveAllowedSourceIds = Array.isArray(allowedSourceIds) && allowedSourceIds.length
+    ? allowedSourceIds
+    : (sourceId ? [sourceId] : null)
   for (const platform of platforms) {
-    const hit = await findCrossPlatformMatch({ name, singer, artist, platform })
+    const hit = await findCrossPlatformMatch({
+      name,
+      singer,
+      artist,
+      platform,
+      allowedSourceIds: effectiveAllowedSourceIds,
+      requireArtistMatch,
+      diagnostics,
+    })
     if (hit) return hit
   }
   return null

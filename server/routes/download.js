@@ -1134,20 +1134,27 @@ function applyCrossPlatformDownloadHit(task, meta, hit, quality) {
   return true
 }
 
-async function tryCrossPlatformSameQuality(task, meta, quality, settings) {
+async function tryCrossPlatformSameQuality(task, meta, quality, settings, abort = null) {
   if (!isCrossPlatformSupplementEnabled(settings)) return false
+  if (downloadQueueShuttingDown || abort?.signal?.aborted) return false
   const from = String(meta.source || task.source || '').trim()
   rememberTriedPlatform(meta, from)
   const exclude = [...(meta.skipPlatforms || [])]
   const lockedId = String(meta.lockedSourceApiId || '').trim() || null
-  // 锁源时只在该音源支持的平台里继续找，避免跳到其它脚本
+  const knownSinger = String(task.singer || meta.albumArtist || '').trim()
+  const hasKnownArtist = Boolean(knownSinger && !isPlaceholderName(knownSinger))
+  const requireArtistMatch = Boolean(meta.replacePath) || hasKnownArtist
+  // 锁源时只在该音源支持的平台里继续找，避免跳到其它脚本；存在明确歌手（含音质升级任务）时强制歌手一致防串歌
   const hit = await findNextCrossPlatformMatch({
     name: task.name,
-    singer: task.singer,
+    singer: hasKnownArtist ? knownSinger : task.singer,
     userId: task.user_id,
     excludePlatforms: exclude,
     sourceId: lockedId,
+    allowedSourceIds: lockedId ? [lockedId] : null,
+    requireArtistMatch,
   })
+  if (downloadQueueShuttingDown || abort?.signal?.aborted) return false
   if (!hit) {
     meta.crossPlatformExhausted = true
     saveTaskMeta(task.id, meta)
@@ -1161,6 +1168,9 @@ function downloadRetryTip(attempt, lastError, partBytes = 0) {
   const n = `${attempt}/${SAME_QUALITY_ATTEMPTS}`
   const msg = String(lastError?.message || '')
   const code = lastError?.code || ''
+  if (code === 'RANGE_RESET') {
+    return `断点偏移失效，正在重新下载（${n}）…`
+  }
   if (code === 'FAKE_LOSSLESS' || /假无损|不是有效 FLAC|不是 FLAC/i.test(msg)) {
     return `文件校验失败（假无损），换源重试（${n}）…`
   }
@@ -1182,6 +1192,7 @@ function downloadRetryTip(attempt, lastError, partBytes = 0) {
 function shouldSkipSourceAfterError(error) {
   const message = error?.message || String(error || '')
   const code = error?.code || ''
+  if (code === 'RANGE_RESET') return false
   if (code === 'FAKE_LOSSLESS' || code === 'PREVIEW_CLIP') return true
   if (/假无损|试听片段|时长不完整|HTTP\s*40[134]|拒绝访问|下载响应异常/i.test(message)) return true
   return false
@@ -1335,7 +1346,20 @@ const DOWNLOAD_RESPONSE_TIMEOUT_MS = 90000
 const DOWNLOAD_IDLE_TIMEOUT_MS = 3 * 60 * 1000
 
 async function streamToFile(url, partPath, taskId, abort, quality = '', source = '') {
+  const createAbortError = () => {
+    const err = new Error('下载已中止')
+    err.name = 'AbortError'
+    return err
+  }
+
+  if (abort?.signal?.aborted || downloadQueueShuttingDown) {
+    throw createAbortError()
+  }
+
   const { default: needlePkg } = await import('needle')
+  if (abort?.signal?.aborted || downloadQueueShuttingDown) {
+    throw createAbortError()
+  }
 
   let existing = 0
   try {
@@ -1387,12 +1411,6 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
   if (existing <= 0) openWriter(false)
   else openWriter(true)
 
-  const createAbortError = () => {
-    const err = new Error('下载已中止')
-    err.name = 'AbortError'
-    return err
-  }
-
   let onAbort = () => {
     try { stream.destroy() } catch {}
     try { writer?.destroy() } catch {}
@@ -1400,7 +1418,15 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
 
   stream.on('header', (code, respHeaders) => {
     if (code && code >= 400) {
-      stream.emit('err', new Error(`下载响应异常 HTTP ${code}`))
+      const err = new Error(`下载响应异常 HTTP ${code}`)
+      if (code === 416 && existing > 0) {
+        // 过期或满尺寸 .part 触发 416：清理半成品以便下一轮从 0 干净重下
+        try { writer?.destroy() } catch {}
+        writer = null
+        safeUnlink(partPath)
+        err.code = 'RANGE_RESET'
+      }
+      stream.emit('err', err)
       return
     }
     try {
@@ -1453,15 +1479,16 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
       }
 
       onAbort = () => {
+        // 先锁死 settled = true 并以 AbortError 拒绝，再销毁流，防止 destroy() 同步触发无错 done
+        finish(createAbortError())
         try { stream.destroy() } catch {}
         try { writer?.destroy() } catch {}
-        finish(createAbortError())
+      }
+      if (abort?.signal?.aborted || downloadQueueShuttingDown) {
+        onAbort()
+        return
       }
       if (abort?.signal) {
-        if (abort.signal.aborted) {
-          onAbort()
-          return
-        }
         abort.signal.addEventListener('abort', onAbort, { once: true })
       }
 
@@ -1548,7 +1575,7 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
     try { writer?.destroy() } catch {}
     try { stream.destroy() } catch {}
     // 可重试的网络错误与主动中止（暂停/优雅停机）均保留 .part，下次同路径可 Range 续传
-    const aborted = e?.name === 'AbortError' || Boolean(abort?.signal?.aborted)
+    const aborted = e?.name === 'AbortError' || Boolean(abort?.signal?.aborted) || downloadQueueShuttingDown
     if (!aborted && !isRetryableDownloadError(e)) safeUnlink(partPath)
     throw e
   } finally {
@@ -2299,6 +2326,7 @@ function restoreTrackIdentity(task, meta, snap) {
 async function downloadTask(task, settings, abortSignal = null) {
   const abort = abortSignal || new AbortController()
   activeDownloads.set(task.id, { abort })
+  const isTaskAborted = () => downloadQueueShuttingDown || abort.signal.aborted
 
   const meta = parseTaskMeta(task)
   if (!String(task.singer || '').trim() && meta.albumArtist) {
@@ -2326,6 +2354,7 @@ async function downloadTask(task, settings, abortSignal = null) {
   if (isPlaceholderName(task.album)) task.album = ''
   if (isPlaceholderName(meta.album)) meta.album = ''
   await ensureTaskAlbumForGrouping(task, meta, settings)
+  if (isTaskAborted()) return
   const quality = task.quality || '320k'
   let lastError = null
   let lastAttemptPath = ''
@@ -2336,6 +2365,7 @@ async function downloadTask(task, settings, abortSignal = null) {
   try {
     // 取链前先按「主文件名」检测本地同名（扩展名不同也算），避免无效请求
     if (await handleExistingSameNameFile(task, meta, settings)) return
+    if (isTaskAborted()) return
 
     // 顺序：当前音源穷尽各平台 → 再换下一个激活音源 → 再穷尽其平台
     for (let si = 0; si < sourceOrder.length; si++) {
@@ -2415,10 +2445,14 @@ async function downloadTask(task, settings, abortSignal = null) {
                 progress: partBytes > 0 && totalSize > 0 ? partBytes / totalSize : 0,
                 error: '',
               })
-              if (attempt > 1) await sleep(downloadRetryDelayMs(attempt - 1, lastError, RETRY_DELAY_MS))
+              if (attempt > 1) {
+                await sleep(downloadRetryDelayMs(attempt - 1, lastError, RETRY_DELAY_MS))
+                if (isTaskAborted()) return
+              }
             }
 
             const { url, sourceInfo } = await resolveDownloadUrl(source, quality, musicInfo, settings, meta, task.user_id)
+            if (isTaskAborted()) return
             if (sourceInfo?.sourceId && sourceInfo.sourceId !== meta.sourceApiId) {
               meta.sourceApiId = sourceInfo.sourceId
               if (sourceInfo.switched) {
@@ -2496,6 +2530,7 @@ async function downloadTask(task, settings, abortSignal = null) {
               const sameNameAgain = findExistingSameNameFiles(task, settings)
               if (sameNameAgain.length) {
                 if (await handleExistingSameNameFile(task, meta, settings)) return
+                if (isTaskAborted()) return
               }
             }
 
@@ -2509,6 +2544,7 @@ async function downloadTask(task, settings, abortSignal = null) {
             )
 
             const remoteSec = await probeRemoteAudioDurationSeconds(url, { source, quality })
+            if (isTaskAborted()) return
             const preErr = assertNotPreviewClip(remoteSec, expectedSec, { forDownload: true })
             if (preErr) {
               if (!meta.lockedSourceApiId) skipCurrentDownloadSource(meta, task.id, source)
@@ -2516,10 +2552,12 @@ async function downloadTask(task, settings, abortSignal = null) {
             }
 
             await streamToFile(url, partPath, task.id, abort, quality, source)
+            if (isTaskAborted()) return
             finalizePartFile(partPath, stagedPath)
 
             {
               const actualSec = await probeFileDurationSeconds(stagedPath)
+              if (isTaskAborted()) return
               const checkSec = actualSec > 0 ? actualSec : remoteSec
               const postErr = assertNotPreviewClip(checkSec, expectedSec, { forDownload: true })
               if (postErr) {
@@ -2581,7 +2619,18 @@ async function downloadTask(task, settings, abortSignal = null) {
             }
 
             // 先写标签到暂存文件，再挪动原文件，缩短「原文件已离开原位」的窗口
-            await writeMetaIfNeeded(task, meta, stagedPath, ext, settings)
+            await writeMetaIfNeeded(task, meta, stagedPath, ext, settings, abort)
+            if (isTaskAborted()) return
+
+            // 发布前同步防覆盖校验（闭合 await writeMetaIfNeeded 期间并发占位归位/并存的 TOCTOU 窗口）
+            if (relocatedFromPlaceholder && protectReplacePath
+              && path.resolve(filePath) !== path.resolve(protectReplacePath)
+              && fs.existsSync(filePath)) {
+              filePath = allocateCoexistFilePath(filePath, quality)
+            } else if ((keepOtherFormats || meta.existFileConfirmed || meta.keepOtherFormats) && !replacePath
+              && fs.existsSync(filePath)) {
+              filePath = allocateCoexistFilePath(filePath, quality)
+            }
 
             // 发布前挪走原文件：保留→归档；同路径覆盖→临时备份。失败可回滚。
             if (replacePath && fs.existsSync(replacePath)) {
@@ -2687,7 +2736,7 @@ async function downloadTask(task, settings, abortSignal = null) {
               console.warn(`[下载] ${task.name} ${quality}@${source} 音源锁定第 ${attempt}/${SAME_QUALITY_ATTEMPTS} 次失败: ${e.message}`)
               if (!retryable || shouldSkipSourceAfterError(e) || attempt >= SAME_QUALITY_ATTEMPTS) break
             } else {
-              if (retryable && meta.sourceApiId) {
+              if (retryable && meta.sourceApiId && e?.code !== 'RANGE_RESET') {
                 const alreadySkipped = (meta.skipSourceIds || []).includes(meta.sourceApiId)
                 if (!alreadySkipped) skipCurrentDownloadSource(meta, task.id, source)
               }
@@ -2708,7 +2757,8 @@ async function downloadTask(task, settings, abortSignal = null) {
             error: '',
             tip: '正在跨平台补源…',
           })
-          const switched = await tryCrossPlatformSameQuality(task, meta, quality, settings)
+          const switched = await tryCrossPlatformSameQuality(task, meta, quality, settings, abort)
+          if (isTaskAborted()) return
           if (switched) {
             lastError = null
             continue
@@ -2801,7 +2851,9 @@ async function downloadTask(task, settings, abortSignal = null) {
   }
 }
 
-async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
+async function writeMetaIfNeeded(task, meta, filePath, ext, settings, abort = null) {
+  const aborted = () => downloadQueueShuttingDown || Boolean(abort?.signal?.aborted)
+  if (aborted()) return
   const on = (key) => settings[key] === 'true' || settings[key] === true
   const wantEmbedPic = on('download.isEmbedPic')
   const wantEmbedLyric = on('download.isEmbedLyric')
@@ -2834,6 +2886,7 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
     } catch (e) {
       console.warn('获取封面失败:', task.name, e.message)
     }
+    if (aborted()) return
   }
 
   let lrcResult = null
@@ -2855,6 +2908,7 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
     } catch (e) {
       console.warn('获取歌词失败:', task.name, e.message)
     }
+    if (aborted()) return
   }
 
   if (wantBasicTags || (canEmbed && (wantEmbedPic || wantEmbedLyric))) {
@@ -2865,6 +2919,7 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
     let comment = ''
     try {
       const enriched = await resolveDownloadEmbedMeta(task, meta)
+      if (aborted()) return
       albumArtist = enriched.albumArtist || albumArtist
       album = enriched.album || album
       year = enriched.year || ''
@@ -2879,6 +2934,7 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
       console.warn('补全专辑标签失败:', task.name, e.message)
     }
 
+    if (aborted()) return
     const metaData = {
       title: task.name || '',
       artist,
@@ -2899,10 +2955,12 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
     } catch (e) {
       console.error('写入内嵌标签失败:', task.name, e.message)
     }
+    if (aborted()) return
   }
 
   // 开启「下载歌词文件」时，在下载目录写入同名 .lrc（与音频格式无关）
   if (wantLrcFile && (lrcResult?.lyric || lrcResult?.ylyric)) {
+    if (aborted()) return
     try {
       await saveLrcFile(filePath, lrcResult, settings)
     } catch (e) {
