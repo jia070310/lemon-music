@@ -1411,11 +1411,15 @@ function parseContentRangeHeader(rawHeader) {
   const end = Number(match[2])
   const hasTotal = match[3] !== '*'
   const total = hasTotal ? Number(match[3]) : 0
-  const valid = Number.isSafeInteger(start)
+  // 206 必须声明明确的完整总长（拒绝 bytes start-end/*），否则无法确认当前分片已到达文件真实末尾
+  const valid = hasTotal
+    && Number.isSafeInteger(start)
     && Number.isSafeInteger(end)
+    && Number.isSafeInteger(total)
     && start >= 0
     && end >= start
-    && (!hasTotal || (Number.isSafeInteger(total) && total > 0 && end < total))
+    && total > 0
+    && end < total
   return {
     raw: cr,
     valid,
@@ -1683,7 +1687,7 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
             tip = '当前链接不支持续传，已重新下载'
           } else if (existing > 0 && status === 206) {
             const cr = parseContentRangeHeader(respHeaders?.['content-range'])
-            if (!cr.valid || cr.start !== existing || (contentLength !== null && contentLength !== cr.length)) {
+            if (!cr.valid || !cr.hasTotal || cr.start !== existing || (contentLength !== null && contentLength !== cr.length)) {
               const err = new Error(`断点续传范围不匹配（期望起点 ${existing}，响应 Content-Range=${cr.raw || '缺失'}）`)
               err.code = 'RANGE_RESET'
               abortStreamEarly(err)
@@ -1692,21 +1696,21 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
             firstChunkChecked = true
             openWriter(true)
             expectedBodyBytes = cr.length
-            total = cr.hasTotal ? cr.total : (existing + cr.length)
-            expectedFinalSize = total
+            total = cr.total
+            expectedFinalSize = cr.total
             tip = '断点续传中…'
           } else {
             if (status === 206) {
               const cr = parseContentRangeHeader(respHeaders?.['content-range'])
-              if (!cr.valid || cr.start !== 0 || (contentLength !== null && contentLength !== cr.length)) {
-                const err = new Error(`响应 Content-Range 非法（期望起点 0，响应 Content-Range=${cr.raw || '缺失'}）`)
+              if (!cr.valid || !cr.hasTotal || cr.start !== 0 || (contentLength !== null && contentLength !== cr.length)) {
+                const err = new Error(`响应 Content-Range 非法（期望起点 0 且含明确总长，响应 Content-Range=${cr.raw || '缺失'}）`)
                 err.code = 'RANGE_RESET'
                 abortStreamEarly(err)
                 return
               }
               expectedBodyBytes = cr.length
-              total = cr.hasTotal ? cr.total : cr.length
-              expectedFinalSize = total
+              total = cr.total
+              expectedFinalSize = cr.total
             } else {
               total = contentLength ?? 0
               expectedBodyBytes = contentLength ?? 0

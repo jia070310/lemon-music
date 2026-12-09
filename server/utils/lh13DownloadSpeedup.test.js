@@ -1277,7 +1277,8 @@ test('LH-13 #7 (HOST-LH13-004 ~ #006): 206 上界与收流截断/部分尾段校
           + `Content-Length: ${fullBuf.length}\r\n`
           + 'Connection: close\r\n\r\n',
         )
-        socket.end(partial)
+        socket.write(partial)
+        setTimeout(() => socket.end(), 25)
         return
       }
 
@@ -1316,6 +1317,24 @@ test('LH-13 #7 (HOST-LH13-004 ~ #006): 206 上界与收流截断/部分尾段校
         'Content-Length': '100',
       })
       res.end(fullBuf.subarray(64, 164))
+      return
+    }
+    if (reqUrl === '/206-unknown-total.flac') {
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Range': 'bytes 64-191/*',
+        'Content-Length': '128',
+      })
+      res.end(fullBuf.subarray(64, 192))
+      return
+    }
+    if (reqUrl === '/206-from0-unknown-total.flac') {
+      res.writeHead(206, {
+        'Content-Type': 'audio/flac',
+        'Content-Range': 'bytes 0-191/*',
+        'Content-Length': '192',
+      })
+      res.end(fullBuf.subarray(0, 192))
       return
     }
     if (reqUrl === '/206-from0-oob.flac') {
@@ -1378,8 +1397,8 @@ test('LH-13 #7 (HOST-LH13-004 ~ #006): 206 上界与收流截断/部分尾段校
     assert.equal(isRetryableDownloadError(Object.assign(new Error('truncated'), { code: 'STREAM_TRUNCATED' })), true)
     assert.equal(shouldSkipSourceAfterError(Object.assign(new Error('truncated'), { code: 'STREAM_TRUNCATED' })), false)
 
-    // A1) rangeEnd >= rangeTotal、rangeTotal === 0、Content-Length 与范围长度不符均抛 RANGE_RESET 并清 .part
-    for (const badPath of ['/206-end-eq-total.flac', '/206-zero-total.flac', '/206-cl-mismatch.flac']) {
+    // A1) rangeEnd >= rangeTotal、rangeTotal === 0、Content-Length 不符、未知总长 bytes start-end/* 均抛 RANGE_RESET 并清 .part
+    for (const badPath of ['/206-end-eq-total.flac', '/206-zero-total.flac', '/206-cl-mismatch.flac', '/206-unknown-total.flac']) {
       const p = path.join(tmpRoot, `bad-${badPath.slice(1)}.part`)
       fs.writeFileSync(p, fullBuf.subarray(0, 64))
       await assert.rejects(
@@ -1389,8 +1408,8 @@ test('LH-13 #7 (HOST-LH13-004 ~ #006): 206 上界与收流截断/部分尾段校
       assert.equal(fs.existsSync(p), false, `${badPath} must unlink .part`)
     }
 
-    // A2) existing === 0 收到 206：越界或缺失 Content-Range 拒接；合法完整 206 放行且逐字节一致
-    for (const bad0 of ['/206-from0-oob.flac', '/206-from0-missing-cr.flac']) {
+    // A2) existing === 0 收到 206：越界、缺失 Content-Range 或未知总长 bytes 0-end/* 均拒接；合法完整 206 放行且逐字节一致
+    for (const bad0 of ['/206-from0-oob.flac', '/206-from0-missing-cr.flac', '/206-from0-unknown-total.flac']) {
       const p = path.join(tmpRoot, `bad0-${bad0.slice(1)}.part`)
       await assert.rejects(
         () => streamToFile(`${rangeBase}${bad0}`, p, 't-206-bad0', new AbortController(), 'flac', 'tx', { assertUrlFn: allowBoth }),
