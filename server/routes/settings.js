@@ -10,6 +10,7 @@ import {
   setGlobalSettings,
   setUserSettings,
 } from '../utils/userSettings.js'
+import { getStoredActiveSourceIds, getUserSourcePolicy } from '../utils/activeSources.js'
 import { requireAdmin } from '../middleware/auth.js'
 import {
   getFfmpegRuntimeStatus,
@@ -85,6 +86,9 @@ export function sanitizeSettings(settings) {
 
 settingsRouter.get('/', (req, res) => {
   const settings = sanitizeSettings(getMergedSettings(req.user.id))
+  const effectiveSourceIds = getStoredActiveSourceIds(req.user.id)
+  settings['source.policy'] = getUserSourcePolicy(req.user.id)
+  settings['source.active'] = effectiveSourceIds.length ? JSON.stringify(effectiveSourceIds) : '[]'
   res.json({
     ...settings,
     _meta: {
@@ -124,6 +128,13 @@ settingsRouter.put('/', (req, res) => {
       globalEntries[key] = value
     } else if (isAdminOnlyUserSettingKey(key)) {
       if (req.user.role !== 'admin') {
+        denied.push(key)
+        continue
+      }
+      userEntries[key] = value
+    } else if (key === 'source.active') {
+      // 音源激活列表必须通过 /api/source/* 专用接口维护，防止绕过策略护栏与沙箱同步
+      if (getUserSourcePolicy(req.user.id) === 'disabled' || req.user.role !== 'admin') {
         denied.push(key)
         continue
       }

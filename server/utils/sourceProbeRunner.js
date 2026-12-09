@@ -10,7 +10,7 @@ import {
   hasPluginSource,
 } from '../sourceManager.js'
 import { buildMusicInfo } from './musicInfo.js'
-import { getUnionActiveSourceIds } from './activeSources.js'
+import { getUnionActiveSourceIds, listUserIdsUsingSource } from './activeSources.js'
 import { getDB } from '../db.js'
 import { isValidPlatformKey, PLATFORM_LABELS, CORE_PLATFORM_ORDER } from './platformCatalog.js'
 import {
@@ -73,18 +73,7 @@ function rotateKeywords() {
 }
 
 function listUsersWithSource(sourceId) {
-  const sid = String(sourceId || '')
-  const rows = getDB().prepare(
-    `SELECT user_id, value FROM user_settings WHERE key = 'source.active'`,
-  ).all()
-  const out = []
-  for (const row of rows) {
-    try {
-      const ids = JSON.parse(row.value || '[]')
-      if (Array.isArray(ids) && ids.map(String).includes(sid)) out.push(row.user_id)
-    } catch {}
-  }
-  return out
+  return listUserIdsUsingSource(sourceId)
 }
 
 function collectProbeTargets() {

@@ -218,6 +218,17 @@ export const api = {
   },
   source: {
     list: () => request('/source/list'),
+    listWithMeta: () => request('/source/list?withMeta=1'),
+    getDefaultActive: () => request('/source/default-active'),
+    setDefaultActive: (payload) => request('/source/default-active', {
+      method: 'PUT',
+      body: payload,
+      timeout: 60000,
+    }),
+    resetToDefault: () => request('/source/reset-default', {
+      method: 'POST',
+      timeout: 30000,
+    }),
     importScript: (script, { confirmTrusted = false } = {}) => request('/source/import', {
       method: 'POST',
       body: { script, confirmTrusted: Boolean(confirmTrusted) },
@@ -1005,5 +1016,10 @@ export const api = {
     resetUserPassword: (id, password) =>
       request(`/auth/users/${encodeURIComponent(id)}/reset-password`, { method: 'POST', body: { password } }),
     updateUser: (id, data) => request(`/auth/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: data }),
+    updateUserSourcePolicy: (id, data) => request(`/auth/users/${encodeURIComponent(id)}/source-policy`, {
+      method: 'PUT',
+      body: data,
+      timeout: 60000,
+    }),
   },
 }

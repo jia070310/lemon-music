@@ -14,13 +14,23 @@ import {
   clearSourceUpdateAlert,
 } from '../sourceManager.js'
 import {
+  getGlobalActiveSourceIds,
   getStoredActiveSourceIds,
+  getUnionActiveSourceIds,
+  getUserSourceAccessSummary,
+  getUserSourcePolicy,
   addActiveSourceId,
   removeActiveSourceId,
   removeActiveSourceIdFromAllUsers,
+  resetUserActiveSourcesToDefault,
+  setGlobalDefaultSourceIds,
   isSourceActiveForAnyUser,
   saveActiveSourceIds,
 } from '../utils/activeSources.js'
+import {
+  validateExistingSourceIds,
+  syncSourceSandboxes,
+} from '../utils/sourcePolicySync.js'
 import { getSourceFault, clearSourceFault, recordSourceFault } from '../sourceFault.js'
 import {
   getAllSourceHealth,
@@ -167,23 +177,108 @@ function repairUnnamedSourceNames() {
   }
 }
 
+function assertUserSourceNotDisabled(userId) {
+  if (getUserSourcePolicy(userId) === 'disabled') {
+    const err = new Error('管理员已禁用当前账号的在线音源权限')
+    err.status = 403
+    err.code = 'SOURCE_POLICY_DISABLED'
+    throw err
+  }
+}
+
 sourceRouter.get('/list', (req, res) => {
   // 勿在每次列表时 refreshStoredSourceMeta：会把全部脚本读进内存并同步解析，大音源导入后易把事件循环卡住
   repairUnnamedSourceNames()
-  const activeIds = new Set(getStoredActiveSourceIds(req.user?.id))
+  const summary = getUserSourceAccessSummary(req.user?.id)
+  const activeIds = new Set(summary.effectiveSourceIds)
+  const globalDefaultSet = new Set(summary.globalDefaultIds)
   const healthMap = getAllSourceHealth()
   const probeView = getSourceProbeStatus()
   const rows = getDB().prepare('SELECT id, name, description, author, version, homepage, sources FROM user_apis').all()
-  res.json(rows.map(r => ({
+  const items = rows.map(r => ({
     ...r,
     sources: JSON.parse(r.sources || '{}'),
     active: activeIds.has(r.id),
+    isGlobalDefault: globalDefaultSet.has(r.id),
     health: {
       ...(sourceHealthPublicView(healthMap[r.id], r.id) || {}),
       autoClosedPlatforms: getAutoClosedPlatformsPublic(req.user?.id, r.id),
     },
     probe: probeView.sources?.[r.id] || null,
-  })))
+  }))
+  res.setHeader('X-Lemon-Source-Policy', summary.sourcePolicy)
+  if (req.query?.withMeta === '1' || req.query?.withMeta === 'true') {
+    return res.json({
+      sources: items,
+      sourcePolicy: summary.sourcePolicy,
+      isFollowingDefault: summary.isFollowingDefault,
+      globalDefaultIds: summary.globalDefaultIds,
+      activeIds: summary.effectiveSourceIds,
+    })
+  }
+  res.json(items)
+})
+
+/** 读取全员默认激活源 ID 与当前账号音源策略（不泄露脚本源码或凭据） */
+sourceRouter.get('/default-active', (req, res) => {
+  const summary = getUserSourceAccessSummary(req.user?.id)
+  res.json({
+    ok: true,
+    ids: summary.globalDefaultIds,
+    count: summary.globalDefaultIds.length,
+    sourcePolicy: summary.sourcePolicy,
+    isFollowingDefault: summary.isFollowingDefault,
+    activeIds: summary.effectiveSourceIds,
+  })
+})
+
+/** 管理员更新全员默认激活源（支持直接传 ids 或 copyFromCurrent 一键同步当前激活源） */
+sourceRouter.put('/default-active', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const rawIds = body.copyFromCurrent
+      ? getStoredActiveSourceIds(req.user?.id)
+      : body.ids
+    const validIds = validateExistingSourceIds(rawIds)
+    const prevUnion = getUnionActiveSourceIds()
+    setGlobalDefaultSourceIds(validIds)
+    const { loadErrors } = await syncSourceSandboxes(prevUnion)
+    const summary = getUserSourceAccessSummary(req.user?.id)
+    res.json({
+      ok: true,
+      ids: validIds,
+      count: validIds.length,
+      loadErrors,
+      sourcePolicy: summary.sourcePolicy,
+      isFollowingDefault: summary.isFollowingDefault,
+      activeIds: summary.effectiveSourceIds,
+    })
+  } catch (e) {
+    const status = Number(e.status) || 500
+    res.status(status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+  }
+})
+
+/** 个人一键恢复跟随全局默认激活源（disabled 策略严格拒绝） */
+sourceRouter.post('/reset-default', async (req, res) => {
+  try {
+    assertUserSourceNotDisabled(req.user?.id)
+    const prevUnion = getUnionActiveSourceIds()
+    const activeIds = resetUserActiveSourcesToDefault(req.user.id)
+    const { loadErrors } = await syncSourceSandboxes(prevUnion)
+    res.json({
+      ok: true,
+      sourcePolicy: 'default',
+      isFollowingDefault: true,
+      activeIds,
+      globalDefaultIds: getGlobalActiveSourceIds(),
+      mergedSources: getMergedSources(activeIds),
+      loadErrors,
+    })
+  } catch (e) {
+    const status = Number(e.status) || 500
+    res.status(status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+  }
 })
 
 function assertSourceImportTrusted(req) {
@@ -892,6 +987,11 @@ function deleteUserApi(id) {
 }
 
 sourceRouter.post('/batch/activate', async (req, res) => {
+  try {
+    assertUserSourceNotDisabled(req.user?.id)
+  } catch (e) {
+    return res.status(e.status || 403).json({ error: e.message, code: e.code })
+  }
   const ids = normalizeSourceIds(req.body?.ids)
   if (!ids.length) return res.status(400).json({ error: '请选择要启用的音源' })
   const results = []
@@ -909,6 +1009,7 @@ sourceRouter.post('/batch/activate', async (req, res) => {
       errors.push({ id, error: msg })
     }
   }
+  const summary = getUserSourceAccessSummary(req.user.id)
   res.json({
     ok: results.length > 0,
     imported: results.length,
@@ -916,16 +1017,29 @@ sourceRouter.post('/batch/activate', async (req, res) => {
     results,
     errors,
     activeIds,
+    sourcePolicy: summary.sourcePolicy,
+    isFollowingDefault: summary.isFollowingDefault,
     mergedSources: getMergedSources(activeIds),
   })
 })
 
 sourceRouter.post('/batch/deactivate', (req, res) => {
+  try {
+    assertUserSourceNotDisabled(req.user?.id)
+  } catch (e) {
+    return res.status(e.status || 403).json({ error: e.message, code: e.code })
+  }
   const ids = normalizeSourceIds(req.body?.ids)
   if (!ids.length) return res.status(400).json({ error: '请选择要停用的音源' })
   let activeIds = getStoredActiveSourceIds(req.user.id)
   for (const id of ids) activeIds = deactivateUserApi(id, req.user.id)
-  res.json({ ok: true, activeIds })
+  const summary = getUserSourceAccessSummary(req.user.id)
+  res.json({
+    ok: true,
+    activeIds,
+    sourcePolicy: summary.sourcePolicy,
+    isFollowingDefault: summary.isFollowingDefault,
+  })
 })
 
 sourceRouter.post('/batch/delete', requireAdmin, (req, res) => {
@@ -938,20 +1052,33 @@ sourceRouter.post('/batch/delete', requireAdmin, (req, res) => {
     deleteUserApi(id)
     deleted.push(id)
   }
-  res.json({ ok: true, deleted, activeIds: getStoredActiveSourceIds(req.user.id) })
+  const summary = getUserSourceAccessSummary(req.user.id)
+  res.json({
+    ok: true,
+    deleted,
+    activeIds: summary.effectiveSourceIds,
+    globalDefaultIds: summary.globalDefaultIds,
+  })
 })
 
 sourceRouter.post('/activate/:id', async (req, res) => {
   try {
+    assertUserSourceNotDisabled(req.user?.id)
     const result = await activateUserApi(req.params.id, req.user.id)
+    const summary = getUserSourceAccessSummary(req.user.id)
     res.json({
       ok: true,
       sources: result.sources,
       name: result.name,
       activeIds: result.activeIds,
+      sourcePolicy: summary.sourcePolicy,
+      isFollowingDefault: summary.isFollowingDefault,
       mergedSources: getMergedSources(result.activeIds),
     })
   } catch (e) {
+    if (e.status === 403) {
+      return res.status(403).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+    }
     const { formatUserError } = await import('../utils/userError.js')
     const msg = formatUserError(e, '音源激活失败，请稍后重试')
     const status = e.status === 404 ? 404 : 500
@@ -964,27 +1091,55 @@ sourceRouter.post('/activate/:id', async (req, res) => {
 })
 
 sourceRouter.post('/deactivate/:id', (req, res) => {
+  try {
+    assertUserSourceNotDisabled(req.user?.id)
+  } catch (e) {
+    return res.status(e.status || 403).json({ error: e.message, code: e.code })
+  }
   const ids = deactivateUserApi(req.params.id, req.user.id)
-  res.json({ ok: true, activeIds: ids })
+  const summary = getUserSourceAccessSummary(req.user.id)
+  res.json({
+    ok: true,
+    activeIds: ids,
+    sourcePolicy: summary.sourcePolicy,
+    isFollowingDefault: summary.isFollowingDefault,
+  })
 })
 
 sourceRouter.post('/deactivate', (req, res) => {
+  try {
+    assertUserSourceNotDisabled(req.user?.id)
+  } catch (e) {
+    return res.status(e.status || 403).json({ error: e.message, code: e.code })
+  }
   const prev = getStoredActiveSourceIds(req.user.id)
   saveActiveSourceIds([], req.user.id)
   for (const id of prev) {
     if (!isSourceActiveForAnyUser(id)) unloadSource(id)
   }
-  res.json({ ok: true, activeIds: [] })
+  const summary = getUserSourceAccessSummary(req.user.id)
+  res.json({
+    ok: true,
+    activeIds: [],
+    sourcePolicy: summary.sourcePolicy,
+    isFollowingDefault: summary.isFollowingDefault,
+  })
 })
 
 sourceRouter.get('/active', (req, res) => {
-  const ids = getStoredActiveSourceIds(req.user?.id)
+  const summary = getUserSourceAccessSummary(req.user?.id)
+  const ids = summary.effectiveSourceIds
   const loaded = new Set(getActiveSourceIds())
   const list = getActiveSources()
     .filter((s) => ids.includes(s.id))
     .map((s) => ({ id: s.id, sources: s.sources }))
+  const metaFields = {
+    sourcePolicy: summary.sourcePolicy,
+    isFollowingDefault: summary.isFollowingDefault,
+    globalDefaultIds: summary.globalDefaultIds,
+  }
   if (!list.length) {
-    return res.json({ id: null, ids, sources: {}, list: [] })
+    return res.json({ id: null, ids, sources: {}, list: [], ...metaFields })
   }
   const latest = [...ids].reverse().find((id) => loaded.has(id)) || ids[ids.length - 1] || null
   res.json({
@@ -992,6 +1147,7 @@ sourceRouter.get('/active', (req, res) => {
     ids,
     sources: getMergedSources(ids),
     list,
+    ...metaFields,
   })
 })
 

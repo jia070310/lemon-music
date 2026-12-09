@@ -53,6 +53,7 @@ export const ADMIN_ONLY_USER_SETTING_KEYS = new Set([
   'download.savePathPersonal',
   'download.allowed',
   'subsonic.roles',
+  'source.policy',
 ])
 
 /** 用户个人设置 */

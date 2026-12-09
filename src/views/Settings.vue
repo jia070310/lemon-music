@@ -307,7 +307,7 @@
           <header class="account-zone-head">
             <div>
               <h4 class="account-zone-title">用户管理</h4>
-              <p class="account-zone-desc">创建普通账号或管理员；可指定路径权限，以及是否允许普通用户使用下载功能。</p>
+              <p class="account-zone-desc">创建普通账号或管理员；可指定路径权限、下载权限，以及每个账号的在线音源策略（跟随全局默认 / 独立指定 / 禁用）。</p>
             </div>
           </header>
           <div class="account-block">
@@ -327,7 +327,7 @@
               </label>
               <label class="field-inline">
                 <span>角色</span>
-                <AppSelect v-model="newUser.role" :options="userRoleOptions" min-width="120px" />
+                <AppSelect v-model="newUser.role" :options="userRoleOptions" min-width="120px" @change="onNewUserRoleChange" />
               </label>
               <label class="field-inline">
                 <span>路径权限</span>
@@ -337,19 +337,48 @@
                 <span>允许下载</span>
                 <AppSelect v-model="newUser.allowDownload" :options="allowDownloadOptions" min-width="120px" />
               </label>
+              <label class="field-inline">
+                <span>在线音源</span>
+                <AppSelect
+                  v-model="newUser.sourcePolicy"
+                  :options="newUser.role === 'admin' ? adminSourcePolicyOptions : sourcePolicyOptions"
+                  min-width="150px"
+                />
+              </label>
               <button class="btn-primary btn-sm" type="submit" :disabled="creatingUser">
                 {{ creatingUser ? '创建中…' : '创建用户' }}
               </button>
+              <div v-if="newUser.sourcePolicy === 'custom'" class="user-source-picker">
+                <div class="user-source-picker-head">
+                  <span>为新用户指定激活音源（已选 {{ newUser.customSourceIds.length }}）</span>
+                  <div class="user-source-picker-actions">
+                    <button class="btn-sm btn-ghost" type="button" @click="newUser.customSourceIds = sourceList.map((s) => s.id)">全选</button>
+                    <button class="btn-sm btn-ghost" type="button" @click="newUser.customSourceIds = []">清空</button>
+                  </div>
+                </div>
+                <div v-if="sourceList.length" class="user-source-checkbox-grid">
+                  <label v-for="s in sourceList" :key="s.id" class="user-source-checkbox-item">
+                    <input
+                      type="checkbox"
+                      :checked="newUser.customSourceIds.includes(s.id)"
+                      @change="toggleIdInList(newUser.customSourceIds, s.id)"
+                    />
+                    <span :title="s.name">{{ s.name || s.id }}</span>
+                  </label>
+                </div>
+                <div v-else class="text-muted">暂未导入任何音源脚本，可先在「音源管理」中导入。</div>
+              </div>
             </form>
           </div>
           <div class="account-block">
             <div class="account-block-title">用户列表</div>
-            <div v-if="managedUsers.length" class="user-table user-table-with-path user-table-with-download">
+            <div v-if="managedUsers.length" class="user-table user-table-with-path user-table-with-download user-table-with-source">
               <div class="user-table-head">
                 <span>用户</span>
                 <span>角色</span>
                 <span>路径权限</span>
                 <span>下载</span>
+                <span>在线音源</span>
                 <span>操作</span>
               </div>
               <div v-for="u in managedUsers" :key="u.id" class="user-table-row">
@@ -371,6 +400,34 @@
                       <span>允许下载</span>
                       <AppSelect v-model="editUserForm.allowDownload" :options="allowDownloadOptions" min-width="120px" />
                     </label>
+                    <label class="field-inline">
+                      <span>在线音源</span>
+                      <AppSelect
+                        v-model="editUserForm.sourcePolicy"
+                        :options="editUserForm.role === 'admin' ? adminSourcePolicyOptions : sourcePolicyOptions"
+                        min-width="150px"
+                      />
+                    </label>
+                    <div v-if="editUserForm.sourcePolicy === 'custom'" class="user-source-picker">
+                      <div class="user-source-picker-head">
+                        <span>独立指定激活音源（已选 {{ editUserForm.customSourceIds.length }}）</span>
+                        <div class="user-source-picker-actions">
+                          <button class="btn-sm btn-ghost" type="button" @click="editUserForm.customSourceIds = sourceList.map((s) => s.id)">全选</button>
+                          <button class="btn-sm btn-ghost" type="button" @click="editUserForm.customSourceIds = []">清空</button>
+                        </div>
+                      </div>
+                      <div v-if="sourceList.length" class="user-source-checkbox-grid">
+                        <label v-for="s in sourceList" :key="s.id" class="user-source-checkbox-item">
+                          <input
+                            type="checkbox"
+                            :checked="editUserForm.customSourceIds.includes(s.id)"
+                            @change="toggleIdInList(editUserForm.customSourceIds, s.id)"
+                          />
+                          <span :title="s.name">{{ s.name || s.id }}</span>
+                        </label>
+                      </div>
+                      <div v-else class="text-muted">暂未导入任何音源脚本。</div>
+                    </div>
                   </div>
                   <div class="user-row-actions">
                     <button class="btn-sm btn-primary" type="button" :disabled="userUpdating" @click="saveManagedUserEdit">保存</button>
@@ -385,6 +442,11 @@
                   <div class="user-cell-role">{{ u.role === 'admin' ? '管理员' : '普通用户' }}</div>
                   <div class="user-cell-path-policy">{{ downloadPathPolicyLabel(u.downloadPathPolicy) }}</div>
                   <div class="user-cell-download">{{ downloadAllowedLabel(u) }}</div>
+                  <div class="user-cell-source-policy">
+                    <span class="source-policy-pill" :class="`policy-${u.sourcePolicy || 'default'}`">
+                      {{ userSourcePolicyLabel(u) }}
+                    </span>
+                  </div>
                   <div class="user-row-actions">
                     <button class="btn-sm btn-ghost" type="button" @click="startManagedUserEdit(u)">编辑</button>
                     <button class="btn-sm btn-ghost" type="button" @click="openResetPasswordModal(u)">重置密码</button>
@@ -902,7 +964,82 @@
       <!-- 音源管理 -->
       <div v-if="activeTab === 'source'" class="panel-body">
         <p v-if="isAdminUser" class="source-tip">支持同时激活多个音源。列表按「已激活」优先排列，未激活卡片会灰度显示。同平台取链会按监测耗时择优（更快优先，如 0.2s &gt; 1.2s &gt; 3s）。试听过多或监测连续失败时，会自动关闭该平台解析。</p>
-        <p v-else class="source-tip">音源脚本由管理员导入。你可以自行激活或停用；列表已激活优先、未激活灰度。同平台取链按监测耗时择优。列表旁的健康 / 监测标注来自本机播放与后台探针。</p>
+        <p v-else class="source-tip">音源脚本由管理员导入。默认动态跟随管理员设置的全员默认激活源；你也可手动激活/停用切为个人自定义。同平台取链按监测耗时择优。</p>
+
+        <!-- 当前账号音源模式状态条 -->
+        <div class="source-policy-banner" :class="`policy-${currentSourcePolicy}`">
+          <div class="source-policy-banner-main">
+            <span class="source-policy-pill" :class="`policy-${currentSourcePolicy}`">
+              {{ currentSourcePolicyLabel }}
+            </span>
+            <span class="source-policy-banner-desc">{{ currentSourcePolicyDesc }}</span>
+          </div>
+          <div class="source-policy-banner-actions">
+            <button
+              v-if="currentSourcePolicy === 'custom'"
+              class="btn-sm btn-ghost"
+              type="button"
+              :disabled="resettingSourcePolicy || !!sourceBatchBusy || !!sourceBusyId"
+              @click="resetMySourcesToDefault"
+            >{{ resettingSourcePolicy ? '恢复中…' : '恢复跟随全局默认' }}</button>
+          </div>
+        </div>
+
+        <!-- 管理员：全员默认激活源管理区 -->
+        <section v-if="isAdminUser" class="source-option-card source-default-card">
+          <div class="source-default-card-head">
+            <div class="source-option-card-text">
+              <h4 class="source-option-card-title">
+                全员默认激活源
+                <span class="source-default-count-pill">已设 {{ globalDefaultSourceIds.length }} 个</span>
+              </h4>
+              <p class="source-option-card-desc">
+                新建用户及处于「跟随全局默认」模式的账号会自动实时同步这组音源，无需逐个账号手动激活。
+                <template v-if="globalDefaultSourcePreview"> 当前默认：{{ globalDefaultSourcePreview }}</template>
+              </p>
+            </div>
+            <div class="source-option-card-action">
+              <button
+                class="btn-ghost btn-sm"
+                type="button"
+                :disabled="savingDefaultSources || !sourceList.length"
+                @click="toggleDefaultSourcesEditor"
+              >{{ defaultSourcesEditorOpen ? '收起编辑' : '编辑默认源' }}</button>
+              <button
+                class="btn-primary btn-sm"
+                type="button"
+                :disabled="savingDefaultSources || !sourceList.length"
+                @click="syncCurrentActiveAsGlobalDefault"
+              >{{ savingDefaultSources ? '保存中…' : '将当前激活源设为全员默认' }}</button>
+            </div>
+          </div>
+          <div v-if="defaultSourcesEditorOpen" class="source-default-editor">
+            <div class="user-source-picker-head">
+              <span>勾选全员默认激活的音源（已选 {{ defaultSourcesDraft.length }}）</span>
+              <div class="user-source-picker-actions">
+                <button class="btn-sm btn-ghost" type="button" @click="defaultSourcesDraft = sourceList.map((s) => s.id)">全选</button>
+                <button class="btn-sm btn-ghost" type="button" @click="defaultSourcesDraft = []">清空</button>
+                <button
+                  class="btn-sm btn-primary"
+                  type="button"
+                  :disabled="savingDefaultSources"
+                  @click="saveGlobalDefaultSourcesDraft"
+                >{{ savingDefaultSources ? '保存中…' : '保存全员默认' }}</button>
+              </div>
+            </div>
+            <div v-if="sourceList.length" class="user-source-checkbox-grid">
+              <label v-for="s in sourceList" :key="s.id" class="user-source-checkbox-item">
+                <input
+                  type="checkbox"
+                  :checked="defaultSourcesDraft.includes(s.id)"
+                  @change="toggleIdInList(defaultSourcesDraft, s.id)"
+                />
+                <span :title="s.name">{{ s.name || s.id }}</span>
+              </label>
+            </div>
+            <div v-else class="text-muted">暂未导入任何音源脚本。</div>
+          </div>
+        </section>
         <div v-if="isAdminUser" class="source-top-row">
           <section class="source-option-card">
             <div class="source-option-card-text">
@@ -967,13 +1104,13 @@
           <button
             class="btn-sm btn-primary"
             type="button"
-            :disabled="!!sourceBatchBusy || !selectedSourceIds.length"
+            :disabled="currentSourcePolicy === 'disabled' || !!sourceBatchBusy || !selectedSourceIds.length"
             @click="batchActivateSources"
           >{{ sourceBatchBusy === 'activate' ? '启用中…' : '批量启用' }}</button>
           <button
             class="btn-sm btn-ghost"
             type="button"
-            :disabled="!!sourceBatchBusy || !selectedSourceIds.length"
+            :disabled="currentSourcePolicy === 'disabled' || !!sourceBatchBusy || !selectedSourceIds.length"
             @click="batchDeactivateSources"
           >{{ sourceBatchBusy === 'deactivate' ? '停用中…' : '批量停用' }}</button>
           <button
@@ -1044,6 +1181,11 @@
               <div class="source-name-row">
                 <span class="source-name" :title="row.name">{{ row.name }}</span>
                 <span v-if="row.type === 'group'" class="source-group-badge" :title="`含 ${row.members.length} 个平台插件`">合集</span>
+                <span
+                  v-if="isDisplayRowGlobalDefault(row)"
+                  class="source-default-badge"
+                  title="已纳入全员默认激活源"
+                >默认</span>
                 <span
                   v-if="displayRowHealthBadge(row)"
                   class="source-health-badge"
@@ -1142,14 +1284,14 @@
                   v-if="!isDisplayRowActive(row)"
                   type="button"
                   class="btn-sm btn-primary"
-                  :disabled="isDisplayRowBusy(row) || !!sourceBatchBusy || importingUrl || importingFiles"
+                  :disabled="currentSourcePolicy === 'disabled' || isDisplayRowBusy(row) || !!sourceBatchBusy || importingUrl || importingFiles"
                   @click.stop="activateDisplayRow(row)"
                 >{{ isDisplayRowBusy(row) ? '激活中…' : '激活' }}</button>
                 <button
                   v-else
                   type="button"
                   class="btn-sm btn-ghost"
-                  :disabled="isDisplayRowBusy(row) || !!sourceBatchBusy"
+                  :disabled="currentSourcePolicy === 'disabled' || isDisplayRowBusy(row) || !!sourceBatchBusy"
                   @click.stop="deactivateDisplayRow(row)"
                 >{{ isDisplayRowBusy(row) ? '停用中…' : (isDisplayRowPartial(row) ? '全部停用' : '停用') }}</button>
               </div>
@@ -2218,10 +2360,26 @@ const managedUsers = ref([])
 const creatingUser = ref(false)
 const editingUserId = ref(null)
 const userUpdating = ref(false)
-const editUserForm = reactive({ displayName: '', role: 'user', downloadPathPolicy: 'choose', allowDownload: 'true' })
+const editUserForm = reactive({
+  displayName: '',
+  role: 'user',
+  downloadPathPolicy: 'choose',
+  allowDownload: 'true',
+  sourcePolicy: 'default',
+  customSourceIds: [],
+})
 const allowDownloadOptions = [
   { value: 'true', label: '允许' },
   { value: 'false', label: '禁止' },
+]
+const sourcePolicyOptions = [
+  { value: 'default', label: '跟随全局默认' },
+  { value: 'custom', label: '独立指定' },
+  { value: 'disabled', label: '禁用在线源' },
+]
+const adminSourcePolicyOptions = [
+  { value: 'default', label: '跟随全局默认' },
+  { value: 'custom', label: '独立指定' },
 ]
 const resetPasswordUser = ref(null)
 const resetPasswordForm = reactive({ password: '', confirm: '' })
@@ -2298,11 +2456,19 @@ const newUser = reactive({
   role: 'user',
   downloadPathPolicy: 'choose',
   allowDownload: 'true',
+  sourcePolicy: 'default',
+  customSourceIds: [],
 })
 
 const settings = reactive({})
 const sourceList = ref([])
 const activeSourceIds = ref([])
+const currentSourcePolicy = ref('default') // default | custom | disabled
+const globalDefaultSourceIds = ref([])
+const defaultSourcesEditorOpen = ref(false)
+const defaultSourcesDraft = ref([])
+const savingDefaultSources = ref(false)
+const resettingSourcePolicy = ref(false)
 const fileInput = ref(null)
 const toast = ref(null)
 const importMode = ref('file')
@@ -2690,6 +2856,7 @@ async function activateDisplayRow(row) {
   sourceBatchBusy.value = 'activate'
   try {
     const res = await api.source.activateBatch(ids)
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
     const okMap = new Map((res.results || []).map((r) => [r.id, r]))
     sourceList.value = sourceList.value.map((s) => {
@@ -2731,6 +2898,7 @@ async function deactivateDisplayRow(row) {
   sourceBatchBusy.value = 'deactivate'
   try {
     const res = await api.source.deactivateBatch(ids)
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
     else syncActiveIdsFromServer(activeSourceIds.value.filter((id) => !ids.includes(id)))
     showToast(row.type === 'group' ? `已停用「${row.name}」` : '音源已停用', 'success')
@@ -2764,6 +2932,8 @@ async function removeDisplayRow(row) {
     const res = await api.source.removeBatch(ids)
     const deleted = new Set(res.deleted || ids)
     sourceList.value = sourceList.value.filter((s) => !deleted.has(s.id))
+    if (Array.isArray(res.globalDefaultIds)) globalDefaultSourceIds.value = res.globalDefaultIds
+    else globalDefaultSourceIds.value = globalDefaultSourceIds.value.filter((id) => !deleted.has(id))
     if (Array.isArray(res.activeIds)) activeSourceIds.value = res.activeIds
     else activeSourceIds.value = activeSourceIds.value.filter((id) => !deleted.has(id))
     dropSelectedSourceIds([...deleted])
@@ -2895,9 +3065,142 @@ function displayPlatformProbe(row, p) {
   return Array.isArray(fromList) ? fromList.find((x) => x.id === p.id) || null : null
 }
 
-function applySourceList(list) {
-  sourceList.value = Array.isArray(list) ? list : []
-  activeSourceIds.value = sourceList.value.filter((s) => s.active).map((s) => s.id)
+function applySourceList(payload) {
+  if (payload && !Array.isArray(payload) && Array.isArray(payload.sources)) {
+    sourceList.value = payload.sources
+    activeSourceIds.value = Array.isArray(payload.activeIds)
+      ? [...new Set(payload.activeIds.map(String).filter(Boolean))]
+      : sourceList.value.filter((s) => s.active).map((s) => s.id)
+    if (['default', 'custom', 'disabled'].includes(payload.sourcePolicy)) {
+      currentSourcePolicy.value = payload.sourcePolicy
+    }
+    if (Array.isArray(payload.globalDefaultIds)) {
+      globalDefaultSourceIds.value = [...new Set(payload.globalDefaultIds.map(String).filter(Boolean))]
+    }
+  } else {
+    sourceList.value = Array.isArray(payload) ? payload : []
+    activeSourceIds.value = sourceList.value.filter((s) => s.active).map((s) => s.id)
+    if (sourceList.value.some((s) => typeof s?.isGlobalDefault === 'boolean')) {
+      globalDefaultSourceIds.value = sourceList.value.filter((s) => s.isGlobalDefault).map((s) => s.id)
+    }
+  }
+  settings['source.active'] = activeSourceIds.value.length
+    ? JSON.stringify(activeSourceIds.value)
+    : '[]'
+}
+
+function toggleIdInList(list, id) {
+  if (!Array.isArray(list) || !id) return
+  const idx = list.indexOf(id)
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(id)
+}
+
+const currentSourcePolicyLabel = computed(() => {
+  if (currentSourcePolicy.value === 'disabled') return '已禁用在线源'
+  if (currentSourcePolicy.value === 'custom') return '个人自定义'
+  return '跟随全局默认'
+})
+
+const currentSourcePolicyDesc = computed(() => {
+  if (currentSourcePolicy.value === 'disabled') {
+    return '管理员已禁用当前账号的在线音源权限，在线播放、搜索与下载不可用，仅可使用本地音乐库。'
+  }
+  if (currentSourcePolicy.value === 'custom') {
+    return `当前使用个人独立激活列表（${activeSourceIds.value.length} 个），不再随全员默认变动。`
+  }
+  return `当前动态跟随全员默认激活源（${globalDefaultSourceIds.value.length} 个）；手动激活或停用任意音源将切换为个人自定义。`
+})
+
+const globalDefaultSourcePreview = computed(() => {
+  if (!globalDefaultSourceIds.value.length) return '未设置（默认无激活音源）'
+  const byId = new Map(sourceList.value.map((s) => [s.id, s.name || s.id]))
+  const names = globalDefaultSourceIds.value.map((id) => byId.get(id) || id)
+  if (names.length <= 4) return names.join('、')
+  return `${names.slice(0, 4).join('、')} 等 ${names.length} 个`
+})
+
+function isDisplayRowGlobalDefault(row) {
+  const ids = rowMemberIds(row)
+  if (!ids.length) return false
+  return ids.some((id) => globalDefaultSourceIds.value.includes(id))
+}
+
+function toggleDefaultSourcesEditor() {
+  if (!defaultSourcesEditorOpen.value) {
+    defaultSourcesDraft.value = [...globalDefaultSourceIds.value]
+  }
+  defaultSourcesEditorOpen.value = !defaultSourcesEditorOpen.value
+}
+
+async function saveGlobalDefaultSourcesDraft() {
+  if (!isAdminUser.value || savingDefaultSources.value) return
+  savingDefaultSources.value = true
+  try {
+    const res = await api.source.setDefaultActive({ ids: [...defaultSourcesDraft.value] })
+    globalDefaultSourceIds.value = Array.isArray(res?.ids) ? res.ids : [...defaultSourcesDraft.value]
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
+    if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
+    sourceList.value = sourceList.value.map((s) => ({
+      ...s,
+      isGlobalDefault: globalDefaultSourceIds.value.includes(s.id),
+      active: activeSourceIds.value.includes(s.id),
+    }))
+    defaultSourcesEditorOpen.value = false
+    if (res?.loadErrors?.length) {
+      showToast(`全员默认已保存（${globalDefaultSourceIds.value.length} 个），${res.loadErrors.length} 个加载异常`, 'warning')
+    } else {
+      showToast(`已更新全员默认激活源（共 ${globalDefaultSourceIds.value.length} 个）`, 'success')
+    }
+    await loadManagedUsers()
+    refreshPlatformTabsLater()
+  } catch (e) {
+    showToast(e.message || '保存全员默认失败', 'error')
+  } finally {
+    savingDefaultSources.value = false
+  }
+}
+
+async function syncCurrentActiveAsGlobalDefault() {
+  if (!isAdminUser.value || savingDefaultSources.value) return
+  savingDefaultSources.value = true
+  try {
+    const res = await api.source.setDefaultActive({ copyFromCurrent: true })
+    globalDefaultSourceIds.value = Array.isArray(res?.ids) ? res.ids : [...activeSourceIds.value]
+    defaultSourcesDraft.value = [...globalDefaultSourceIds.value]
+    sourceList.value = sourceList.value.map((s) => ({
+      ...s,
+      isGlobalDefault: globalDefaultSourceIds.value.includes(s.id),
+    }))
+    if (res?.loadErrors?.length) {
+      showToast(`已同步为全员默认（${globalDefaultSourceIds.value.length} 个），${res.loadErrors.length} 个加载异常`, 'warning')
+    } else {
+      showToast(`已将当前激活源设为全员默认（共 ${globalDefaultSourceIds.value.length} 个）`, 'success')
+    }
+    await loadManagedUsers()
+  } catch (e) {
+    showToast(e.message || '同步全员默认失败', 'error')
+  } finally {
+    savingDefaultSources.value = false
+  }
+}
+
+async function resetMySourcesToDefault() {
+  if (resettingSourcePolicy.value || currentSourcePolicy.value === 'disabled') return
+  resettingSourcePolicy.value = true
+  try {
+    const res = await api.source.resetToDefault()
+    currentSourcePolicy.value = res?.sourcePolicy || 'default'
+    if (Array.isArray(res?.globalDefaultIds)) globalDefaultSourceIds.value = res.globalDefaultIds
+    if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
+    showToast(`已恢复跟随全局默认（${activeSourceIds.value.length} 个音源）`, 'success')
+    if (isAdminUser.value) await loadManagedUsers()
+    refreshPlatformTabsLater()
+  } catch (e) {
+    showToast(e.message || '恢复默认失败', 'error')
+  } finally {
+    resettingSourcePolicy.value = false
+  }
 }
 
 /** 检测/自动关闭后：从服务端重载平台开关，避免提示已关但下拉仍显示开启 */
@@ -2945,7 +3248,7 @@ function reconcilePlatformMapWithAutoClose() {
 
 async function refreshSourceListQuiet() {
   try {
-    applySourceList(await api.source.list())
+    applySourceList(await api.source.listWithMeta())
     await reloadEnabledPlatformsFromServer()
   } catch {}
 }
@@ -4070,14 +4373,36 @@ async function loadManagedUsers() {
   try {
     const res = await api.auth.listUsers()
     managedUsers.value = res.users || []
+    if (Array.isArray(res.globalDefaultSourceIds)) {
+      globalDefaultSourceIds.value = res.globalDefaultSourceIds
+    }
   } catch {
     managedUsers.value = []
   }
 }
 
+function onNewUserRoleChange(role) {
+  if (role === 'admin' && newUser.sourcePolicy === 'disabled') {
+    newUser.sourcePolicy = 'default'
+  }
+}
+
+function userSourcePolicyLabel(user) {
+  const p = user?.sourcePolicy || 'default'
+  const count = Number.isFinite(Number(user?.activeSourceCount))
+    ? Number(user.activeSourceCount)
+    : (p === 'disabled' ? 0 : globalDefaultSourceIds.value.length)
+  if (p === 'disabled') return '已禁用'
+  if (p === 'custom') return `独立指定（${count} 个）`
+  return `跟随全局默认（${count} 个）`
+}
+
 async function createManagedUser() {
   creatingUser.value = true
   try {
+    const policy = newUser.role === 'admin' && newUser.sourcePolicy === 'disabled'
+      ? 'default'
+      : (newUser.sourcePolicy || 'default')
     await api.auth.createUser({
       username: newUser.username,
       password: newUser.password,
@@ -4085,6 +4410,8 @@ async function createManagedUser() {
       role: newUser.role,
       downloadPathPolicy: newUser.downloadPathPolicy || 'choose',
       allowDownload: newUser.role === 'admin' ? true : newUser.allowDownload !== 'false',
+      sourcePolicy: policy,
+      ...(policy === 'custom' ? { sourceIds: [...newUser.customSourceIds] } : {}),
     })
     newUser.username = ''
     newUser.displayName = ''
@@ -4092,6 +4419,8 @@ async function createManagedUser() {
     newUser.role = 'user'
     newUser.downloadPathPolicy = 'choose'
     newUser.allowDownload = 'true'
+    newUser.sourcePolicy = 'default'
+    newUser.customSourceIds = []
     await loadManagedUsers()
     showToast('用户已创建', 'success')
   } catch (e) {
@@ -4147,6 +4476,13 @@ function startManagedUserEdit(user) {
   editUserForm.allowDownload = user.role === 'admin' || !(user.allowDownload === false || user.downloadAllowed === false)
     ? 'true'
     : 'false'
+  const rawPolicy = ['default', 'custom', 'disabled'].includes(user.sourcePolicy)
+    ? user.sourcePolicy
+    : 'default'
+  editUserForm.sourcePolicy = editUserForm.role === 'admin' && rawPolicy === 'disabled' ? 'default' : rawPolicy
+  editUserForm.customSourceIds = Array.isArray(user.customSourceIds) && user.customSourceIds.length
+    ? [...user.customSourceIds]
+    : (Array.isArray(user.effectiveSourceIds) ? [...user.effectiveSourceIds] : [])
 }
 
 function cancelManagedUserEdit() {
@@ -4172,9 +4508,14 @@ function wouldLeaveNoAdmin(userId, nextRole) {
 }
 
 function onEditUserRoleChange(role) {
-  if (!wouldLeaveNoAdmin(editingUserId.value, role)) return
-  editUserForm.role = 'admin'
-  showToast(LAST_ADMIN_ROLE_TIP, 'error')
+  if (wouldLeaveNoAdmin(editingUserId.value, role)) {
+    editUserForm.role = 'admin'
+    showToast(LAST_ADMIN_ROLE_TIP, 'error')
+    return
+  }
+  if (role === 'admin' && editUserForm.sourcePolicy === 'disabled') {
+    editUserForm.sourcePolicy = 'default'
+  }
 }
 
 async function saveManagedUserEdit() {
@@ -4186,17 +4527,23 @@ async function saveManagedUserEdit() {
   }
   userUpdating.value = true
   try {
+    const nextPolicy = editUserForm.role === 'admin' && editUserForm.sourcePolicy === 'disabled'
+      ? 'default'
+      : (editUserForm.sourcePolicy || 'default')
     const res = await api.auth.updateUser(editingUserId.value, {
       displayName: editUserForm.displayName.trim(),
       role: editUserForm.role,
       downloadPathPolicy: editUserForm.downloadPathPolicy,
       allowDownload: editUserForm.role === 'admin' ? true : editUserForm.allowDownload !== 'false',
+      sourcePolicy: nextPolicy,
+      ...(nextPolicy === 'custom' ? { sourceIds: [...editUserForm.customSourceIds] } : {}),
     })
     const idx = managedUsers.value.findIndex(u => u.id === editingUserId.value)
     if (idx >= 0 && res.user) managedUsers.value[idx] = res.user
     if (editingUserId.value === currentAuthUser.value?.id && res.user) {
       patchLocalUser(res.user)
       await loadPaths()
+      await refreshSourceListQuiet()
     }
     editingUserId.value = null
     showToast('已保存', 'success')
@@ -4408,12 +4755,7 @@ onMounted(async () => {
     })
   } catch {}
   try {
-    sourceList.value = await api.source.list()
-    // 始终以列表的 active 为准（含全部未激活 → 清空），避免本地残留导致「停用」点了没变化
-    activeSourceIds.value = sourceList.value.filter((s) => s.active).map((s) => s.id)
-    settings['source.active'] = activeSourceIds.value.length
-      ? JSON.stringify(activeSourceIds.value)
-      : '[]'
+    applySourceList(await api.source.listWithMeta())
   } catch {}
   // 音源列表就绪后再同步，便于把旧版全局平台开关摊到各音源
   const hadGlobalPlatforms = Array.isArray(parseSourcePlatformMap(settings[ENABLED_PLATFORMS_KEY]).__global__)
@@ -4450,6 +4792,9 @@ watch(
     if (tab === 'source') {
       refreshSourceListQuiet()
       loadSourceProbeConfig()
+    } else if (tab === 'account' && isAdminUser.value) {
+      loadManagedUsers()
+      if (!sourceList.value.length) refreshSourceListQuiet()
     }
   },
 )
@@ -5834,6 +6179,7 @@ async function activateSource(id) {
   sourceBusyId.value = id
   try {
     const res = await api.source.activate(id)
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
     if (Array.isArray(res?.activeIds)) {
       syncActiveIdsFromServer(res.activeIds)
     } else if (!activeSourceIds.value.includes(id)) {
@@ -5899,6 +6245,7 @@ async function deactivateSource(id) {
   sourceBusyId.value = id
   try {
     const res = await api.source.deactivate(id)
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
     if (Array.isArray(res?.activeIds)) {
       syncActiveIdsFromServer(res.activeIds)
     } else {
@@ -6009,6 +6356,8 @@ async function removeSource(id) {
     await api.source.remove(id)
     sourceList.value = sourceList.value.filter(s => s.id !== id)
     activeSourceIds.value = activeSourceIds.value.filter(x => x !== id)
+    globalDefaultSourceIds.value = globalDefaultSourceIds.value.filter(x => x !== id)
+    defaultSourcesDraft.value = defaultSourcesDraft.value.filter(x => x !== id)
     selectedSourceIds.value = selectedSourceIds.value.filter((x) => x !== id)
     if (expandedSourceId.value === id) expandedSourceId.value = ''
     if (Object.prototype.hasOwnProperty.call(sourcePlatformMap.value, id)) {
@@ -6039,6 +6388,7 @@ async function batchActivateSources() {
   sourceBatchBusy.value = 'activate'
   try {
     const res = await api.source.activateBatch(ids)
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
     const okMap = new Map((res.results || []).map((row) => [row.id, row]))
     sourceList.value = sourceList.value.map((s) => {
@@ -6074,6 +6424,7 @@ async function batchDeactivateSources() {
   sourceBatchBusy.value = 'deactivate'
   try {
     const res = await api.source.deactivateBatch(ids)
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
     else syncActiveIdsFromServer(activeSourceIds.value.filter((id) => !ids.includes(id)))
     showToast(`已停用 ${ids.length} 个音源`, 'success')
@@ -6100,6 +6451,8 @@ async function batchRemoveSources() {
     const res = await api.source.removeBatch(ids)
     const deleted = new Set(res.deleted || ids)
     sourceList.value = sourceList.value.filter((s) => !deleted.has(s.id))
+    if (Array.isArray(res.globalDefaultIds)) globalDefaultSourceIds.value = res.globalDefaultIds
+    else globalDefaultSourceIds.value = globalDefaultSourceIds.value.filter((id) => !deleted.has(id))
     if (Array.isArray(res.activeIds)) activeSourceIds.value = res.activeIds
     else activeSourceIds.value = activeSourceIds.value.filter((id) => !deleted.has(id))
     dropSelectedSourceIds([...deleted])
@@ -8432,7 +8785,7 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
 .user-table-head,
 .user-table-row {
   display: grid;
-  grid-template-columns: minmax(140px, 1.4fr) 88px minmax(140px, 1.2fr) 88px 228px;
+  grid-template-columns: minmax(130px, 1.3fr) 82px minmax(120px, 1.05fr) 74px minmax(145px, 1.15fr) 216px;
   gap: 12px;
   align-items: center;
   padding: 12px 14px;
@@ -8458,12 +8811,163 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
 .user-cell-name,
 .user-cell-role,
 .user-cell-path-policy,
-.user-cell-download {
+.user-cell-download,
+.user-cell-source-policy {
   min-width: 0;
 }
 .user-cell-role,
 .user-cell-path-policy,
-.user-cell-download { font-size: 13px; color: var(--text-secondary); }
+.user-cell-download,
+.user-cell-source-policy { font-size: 13px; color: var(--text-secondary); }
+.source-policy-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  margin: 8px 0 12px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+}
+.source-policy-banner.policy-disabled {
+  border-color: color-mix(in srgb, var(--error, #f87171) 45%, var(--border-light));
+  background: color-mix(in srgb, var(--error, #f87171) 8%, var(--bg-elevated));
+}
+.source-policy-banner-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+  flex: 1;
+}
+.source-policy-banner-desc {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.source-policy-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.source-policy-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.source-policy-pill.policy-default {
+  color: #86efac;
+  background: color-mix(in srgb, #22c55e 16%, transparent);
+  border-color: color-mix(in srgb, #22c55e 38%, transparent);
+}
+.source-policy-pill.policy-custom {
+  color: var(--accent-light, #93c5fd);
+  background: color-mix(in srgb, var(--accent, #3b82f6) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent, #3b82f6) 38%, transparent);
+}
+.source-policy-pill.policy-disabled {
+  color: #fca5a5;
+  background: color-mix(in srgb, #ef4444 16%, transparent);
+  border-color: color-mix(in srgb, #ef4444 40%, transparent);
+}
+.source-default-card {
+  margin-bottom: 14px;
+}
+.source-default-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.source-default-count-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-input);
+  border: 1px solid var(--border-light);
+}
+.source-default-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #86efac;
+  background: color-mix(in srgb, #22c55e 16%, transparent);
+  border: 1px solid color-mix(in srgb, #22c55e 36%, transparent);
+  flex-shrink: 0;
+}
+.source-default-editor {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.user-source-picker {
+  flex: 1 1 100%;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.user-source-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.user-source-picker-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.user-source-checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 6px 12px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.user-source-checkbox-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  min-width: 0;
+}
+.user-source-checkbox-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .path-policy-locked {
   font-size: 13px;
   color: var(--text-secondary);
