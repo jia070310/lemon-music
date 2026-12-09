@@ -54,7 +54,12 @@ import { extractMusicUrl } from '../utils/sourceResult.js'
 import { notifyLibraryChanged, notifyLibraryRemoved } from '../utils/libraryNotify.js'
 import { scanBatchAndCache, removeCachePaths } from '../utils/libraryCache.js'
 import { bumpLibraryIndexRevision } from '../utils/libraryIndexState.js'
-import { resolveDownloadGroupDir, resolveDownloadGroupMode } from '../utils/downloadPath.js'
+import {
+  resolveDownloadGroupDir,
+  resolveDownloadGroupMode,
+  resolveUpgradeReplaceTarget,
+  cleanupEmptyPlaceholderDirs,
+} from '../utils/downloadPath.js'
 import { isPlaceholderName } from '../utils/filenameParse.js'
 import {
   resolveExistFileMode,
@@ -2007,21 +2012,40 @@ function rollbackQualityUpgradeReplace({
   }
 }
 
-function resolveTaskFilePath(task, settings, ext) {
+function resolveTaskFilePathWithMeta(task, settings, ext) {
   const meta = typeof task.meta === 'string'
     ? (() => { try { return JSON.parse(task.meta || '{}') } catch { return {} } })()
     : (task.meta && typeof task.meta === 'object' ? task.meta : {})
+  const savePath = taskSavePath(task)
   const replacePath = String(meta.replacePath || '').trim()
   if (replacePath) {
-    const dir = path.dirname(replacePath)
-    const base = path.basename(replacePath, path.extname(replacePath)) || 'track'
-    const safeExt = String(ext || path.extname(replacePath) || '.mp3').replace(/^\.?/, '.')
-    return path.join(dir, `${base}${safeExt}`)
+    const userId = task?.user_id || null
+    const musicPaths = getMusicPathsForUser(userId)
+    const target = resolveUpgradeReplaceTarget({
+      replacePath,
+      task,
+      meta,
+      settings,
+      ext,
+      savePath,
+      musicPaths,
+      buildFallbackFileName: (safeExt) => buildFileName(settings['download.fileName'] || '{name} - {singer}', task, safeExt),
+    })
+    if (target.relocated && !isAllowedMediaPath(target.filePath, { allowMissing: true, userId })) {
+      const dir = path.dirname(replacePath)
+      const base = path.basename(replacePath, path.extname(replacePath)) || 'track'
+      const safeExt = String(ext || path.extname(replacePath) || '.mp3').replace(/^\.?/, '.')
+      return { filePath: path.join(dir, `${base}${safeExt}`), relocated: false, mediaRoot: '' }
+    }
+    return target
   }
   const fileName = buildFileName(settings['download.fileName'] || '{name} - {singer}', task, ext)
-  const savePath = taskSavePath(task)
   const groupDir = resolveDownloadGroupDir(savePath, settings, task)
-  return path.join(groupDir, fileName)
+  return { filePath: path.join(groupDir, fileName), relocated: false, mediaRoot: '' }
+}
+
+function resolveTaskFilePath(task, settings, ext) {
+  return resolveTaskFilePathWithMeta(task, settings, ext).filePath
 }
 
 /** 按专辑分组时，落盘前尽量用专辑详情补全真实专辑名 */
@@ -2150,7 +2174,10 @@ async function downloadTask(task, settings, abortSignal = null) {
   if (!String(task.album || '').trim() && meta.album) {
     task.album = meta.album
   }
-  // 占位专辑名当作空，避免分组落到「未知专辑」
+  // 占位歌手/专辑名当作空，避免分组落到「未知歌手 / 未知专辑」
+  if (isPlaceholderName(task.singer)) task.singer = ''
+  if (isPlaceholderName(task.albumArtist)) task.albumArtist = ''
+  if (isPlaceholderName(meta.albumArtist)) meta.albumArtist = ''
   if (isPlaceholderName(task.album)) task.album = ''
   if (isPlaceholderName(meta.album)) meta.album = ''
   await ensureTaskAlbumForGrouping(task, meta, settings)
@@ -2267,7 +2294,17 @@ async function downloadTask(task, settings, abortSignal = null) {
             }
 
             let ext = guessExt(url, quality)
-            filePath = resolveTaskFilePath(task, settings, ext)
+            const protectReplacePath = String(meta.replacePath || '').trim()
+            const resolvedTarget = resolveTaskFilePathWithMeta(task, settings, ext)
+            filePath = resolvedTarget.filePath
+            const relocatedFromPlaceholder = resolvedTarget.relocated === true
+            const replaceMediaRoot = resolvedTarget.mediaRoot || ''
+            if (relocatedFromPlaceholder && protectReplacePath
+              && path.resolve(filePath) !== path.resolve(protectReplacePath)
+              && fs.existsSync(filePath)) {
+              // 占位目录归位防覆盖：若规范目录已存在同名文件，另存并存路径绝不静默覆写
+              filePath = allocateCoexistFilePath(filePath, quality)
+            }
             const stagingDir = getDownloadStagingDir(task.id)
             fs.mkdirSync(stagingDir, { recursive: true })
             let stagedPath = path.join(stagingDir, path.basename(filePath))
@@ -2285,13 +2322,12 @@ async function downloadTask(task, settings, abortSignal = null) {
 
             const forceRedownload = meta.forceRedownload === true
             const keepOtherFormats = meta.keepOtherFormats === true
-            const protectReplacePath = String(meta.replacePath || '').trim()
             if (forceRedownload) {
               if (protectReplacePath) {
-                // 音质升级：成功落盘前绝不删除/覆盖原文件（含各扩展名变体扫描）
+                // 音质升级：成功落盘前绝不删除/覆盖原文件（含各扩展名变体扫描）；归位场景更严禁清目标目录已有文件
                 const except = new Set([protectReplacePath])
                 if (filePath && path.resolve(filePath) !== path.resolve(protectReplacePath)) {
-                  cleanupDownloadPath(filePath)
+                  if (!relocatedFromPlaceholder) cleanupDownloadPath(filePath)
                   except.add(filePath)
                 }
                 cleanupTaskDownloadArtifacts(task, meta, settings, {
@@ -2378,6 +2414,11 @@ async function downloadTask(task, settings, abortSignal = null) {
               stagedPath = aligned.stagedPath
               filePath = aligned.filePath
               ext = aligned.ext
+              if (relocatedFromPlaceholder && protectReplacePath
+                && path.resolve(filePath) !== path.resolve(protectReplacePath)
+                && fs.existsSync(filePath)) {
+                filePath = allocateCoexistFilePath(filePath, quality)
+              }
             }
 
             const replacePath = protectReplacePath
@@ -2432,6 +2473,9 @@ async function downloadTask(task, settings, abortSignal = null) {
                 if (oldResolved !== newResolved) {
                   if (!keepOriginal) {
                     try { if (fs.existsSync(replacePath)) fs.unlinkSync(replacePath) } catch {}
+                  }
+                  if (relocatedFromPlaceholder && replaceMediaRoot) {
+                    try { cleanupEmptyPlaceholderDirs(path.dirname(replacePath), replaceMediaRoot) } catch {}
                   }
                   try { removeCachePaths([replacePath]) } catch {}
                   try { notifyLibraryRemoved([replacePath], { reason: 'album-sync-upgrade' }) } catch {}
