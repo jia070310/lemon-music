@@ -10,6 +10,7 @@ import { setGlobalSettings } from './userSettings.js'
 import { setGlobalDefaultSourceIds } from './activeSources.js'
 import { loadSource, unloadSource } from '../sourceManager.js'
 import { bindOnlineMedia, unbindOnlineMedia } from '../plugin/onlineMediaRegistry.js'
+import { assertPublicHttpUrl } from './safeHttpUrl.js'
 import {
   initDownloadQueue,
   markDownloadQueueBootReady,
@@ -17,6 +18,7 @@ import {
   getDownloadQueueBootState,
   shutdownDownloadQueue,
   enqueueDownloadTasks,
+  setDownloadUrlValidatorForTest,
 } from '../routes/download.js'
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lemon-lh10-test-'))
@@ -179,6 +181,10 @@ test.before(async () => {
     mediaServer.listen(0, '127.0.0.1', () => {
       const addr = mediaServer.address()
       mediaBaseUrl = `http://127.0.0.1:${addr.port}`
+      setDownloadUrlValidatorForTest(async (raw) => {
+        if (String(raw || '').startsWith(`${mediaBaseUrl}/`)) return new URL(raw)
+        return assertPublicHttpUrl(raw)
+      })
       resolve()
     })
   })
@@ -209,6 +215,7 @@ test.before(async () => {
 
 test.after(async () => {
   shutdownDownloadQueue()
+  setDownloadUrlValidatorForTest(null)
   for (const res of openSlowResponses) {
     try { res.destroy() } catch {}
   }

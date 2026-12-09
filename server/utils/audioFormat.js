@@ -203,17 +203,45 @@ export function createFakeLosslessError(detail = '') {
 }
 
 /**
+ * 解析 ID3v2 头部并计算标签结束偏移；无法识别合法 synchsafe 尺寸时返回 -1。
+ * @param {Buffer} buf
+ */
+function resolveId3v2EndOffset(buf) {
+  if (!buf || buf.length < 10) return -1
+  if (buf.subarray(0, 3).toString('ascii') !== 'ID3') return -1
+  if ((buf[6] & 0x80) || (buf[7] & 0x80) || (buf[8] & 0x80) || (buf[9] & 0x80)) {
+    return -1
+  }
+  const tagSize = ((buf[6] & 0x7f) << 21)
+    | ((buf[7] & 0x7f) << 14)
+    | ((buf[8] & 0x7f) << 7)
+    | (buf[9] & 0x7f)
+  const hasFooter = (buf[5] & 0x10) !== 0
+  return 10 + tagSize + (hasFooter ? 10 : 0)
+}
+
+/**
  * 读取文件头判断容器类型（不解析完整元数据）
- * @returns {'flac'|'mp3'|'ogg'|'wav'|'m4a'|'unknown'}
+ * @returns {'flac'|'mp3'|'ogg'|'wav'|'m4a'|'ape'|'unknown'}
  */
 export function detectAudioContainer(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return 'unknown'
   const buf = Buffer.alloc(256)
   let n = 0
+  let afterId3 = null
   try {
     const fd = fs.openSync(filePath, 'r')
     try {
       n = fs.readSync(fd, buf, 0, buf.length, 0)
+      if (n >= 10 && buf.subarray(0, 3).toString('ascii') === 'ID3') {
+        const next = resolveId3v2EndOffset(buf.subarray(0, n))
+        // 带大 ID3v2（如封面/扩展标签）的真 FLAC：跳过整个标签再读取真实容器魔数
+        if (next >= n && next <= 32 * 1024 * 1024) {
+          const tail = Buffer.alloc(64)
+          const tailN = fs.readSync(fd, tail, 0, tail.length, next)
+          if (tailN >= 4) afterId3 = tail.subarray(0, tailN)
+        }
+      }
     } finally {
       fs.closeSync(fd)
     }
@@ -222,6 +250,11 @@ export function detectAudioContainer(filePath) {
   }
   if (n < 4) return 'unknown'
 
+  if (afterId3) {
+    const inner = detectAudioContainerFromBuffer(afterId3)
+    if (inner !== 'unknown') return inner
+    return 'mp3'
+  }
   return detectAudioContainerFromBuffer(buf.subarray(0, n))
 }
 
@@ -234,16 +267,12 @@ export function detectAudioContainerFromBuffer(buf) {
 
   let offset = 0
   // ID3v2：跳过标签再判（否则带标签的真 FLAC 会被误判成 MP3）
-  if (buf.slice(0, 3).toString('ascii') === 'ID3' && buf.length >= 10) {
-    const size = ((buf[6] & 0x7f) << 21)
-      | ((buf[7] & 0x7f) << 14)
-      | ((buf[8] & 0x7f) << 7)
-      | (buf[9] & 0x7f)
-    const next = 10 + size
+  if (buf.subarray(0, 3).toString('ascii') === 'ID3' && buf.length >= 10) {
+    const next = resolveId3v2EndOffset(buf)
     if (next > 0 && next < buf.length) offset = next
   }
 
-  const slice = (start, len) => buf.slice(offset + start, offset + start + len)
+  const slice = (start, len) => buf.subarray(offset + start, offset + start + len)
   const head = slice(0, 4)
   if (head.length < 4) {
     // 只有 ID3、后面读不到：按 mp3 处理
@@ -252,7 +281,19 @@ export function detectAudioContainerFromBuffer(buf) {
   }
 
   if (head.toString('ascii') === 'fLaC') return 'flac'
-  if (head.toString('ascii') === 'OggS') return 'ogg'
+  if (head.toString('ascii') === 'OggS') {
+    // Ogg 容器封装 FLAC（\x7fFLAC）：识别为 flac，避免把 Ogg FLAC 误判为有损
+    if (buf.length >= offset + 27) {
+      const segCount = buf[offset + 26]
+      const payloadOffset = offset + 27 + segCount
+      if (buf.length >= payloadOffset + 5
+        && buf[payloadOffset] === 0x7f
+        && buf.subarray(payloadOffset + 1, payloadOffset + 5).toString('ascii') === 'FLAC') {
+        return 'flac'
+      }
+    }
+    return 'ogg'
+  }
   if (head.toString('ascii') === 'RIFF' && buf.length >= offset + 12 && slice(8, 4).toString('ascii') === 'WAVE') {
     return 'wav'
   }
@@ -300,9 +341,11 @@ export function assertLosslessFile(filePath, quality) {
 }
 
 /**
- * 响应头粗检：拦截明显不是音频的错误页与明确非无损容器 MIME（OGG/AAC）。
- * 注：部分国内 CDN 会把真实 FLAC 标成 audio/mpeg / octet-stream，
- * 因此 audio/mpeg 交由首包魔数 inspectLosslessFirstChunk() 联合判定，避免误杀真 FLAC。
+ * 响应头粗检：拦截明显不是音频的错误页与明确有损 AAC MIME。
+ * 注：
+ * - 部分国内 CDN 会把真实 FLAC 标成 audio/mpeg / octet-stream；
+ * - audio/ogg / application/ogg 是容器格式，可能承载 Ogg FLAC（\x7fFLAC）；
+ * 因此 audio/mpeg 与 audio/ogg 均交由首包魔数 inspectLosslessFirstChunk() 联合判定，避免误杀真无损。
  */
 export function assertLosslessContentType(contentType, quality) {
   if (!isLosslessQuality(quality)) return
@@ -311,7 +354,7 @@ export function assertLosslessContentType(contentType, quality) {
   if (/^(text\/|application\/(json|xml|javascript)|image\/)/.test(ct)) {
     throw createFakeLosslessError(`Content-Type=${ct}（像是错误页而非音频）`)
   }
-  if (/^(audio\/(ogg|aac|x-aac)|application\/ogg)$/.test(ct)) {
+  if (/^audio\/(aac|x-aac)$/.test(ct)) {
     throw createFakeLosslessError(`Content-Type=${ct}（明确为有损音频，不是无损）`)
   }
 }
@@ -321,7 +364,10 @@ export function assertLosslessContentType(contentType, quality) {
  * - 仅对需要真无损容器的档位生效（atmos / atmos_plus / 320k / 128k 直接放行）
  * - fLaC / RIFF..WAVE / MAC  / FRM8 / DSD  直接放行
  * - ftyp（MP4/M4A）：保守放行交由落盘后 assertLosslessFile() 兜底，避免误杀真 ALAC / 杜比
- * - ID3（非后跟 fLaC）、MPEG/ADTS 帧同步、OggS、HTML/JSON 文本错误页，或明确有损 Content-Type 且首包非无损魔数 → 立即抛 FAKE_LOSSLESS
+ * - OggS 容器：检查首个 Ogg 页 payload；识别 \x7fFLAC 放行，仅明确为 \x01vorbis / OpusHead 时提前拒接，无法确认则交落盘兜底
+ * - ID3v2 头：仅当紧随帧头落在当前首包缓冲窗口内（<= 256B）且确认为非 fLaC（如 MP3 帧）时提前拒接；
+ *   超大 ID3v2（如带封面/扩展标签的 FLAC）无法在首包判定时保守放行交落盘 assertLosslessFile() 兜底
+ * - MPEG/ADTS 帧同步、HTML/XML/JSON 文本错误页，或明确有损 Content-Type 且首包非无损魔数 → 立即抛 FAKE_LOSSLESS
  * @param {Buffer} buf
  * @param {string} quality
  * @param {string} [contentType]
@@ -338,7 +384,7 @@ export function inspectLosslessFirstChunk(buf, quality, contentType = '') {
       error: createFakeLosslessError(`Content-Type=${ct}（像是错误页而非音频）`),
     }
   }
-  if (ct && /^(audio\/(ogg|aac|x-aac)|application\/ogg)$/.test(ct)) {
+  if (ct && /^audio\/(aac|x-aac)$/.test(ct)) {
     return {
       decision: 'reject',
       error: createFakeLosslessError(`Content-Type=${ct}（明确为有损音频，不是无损）`),
@@ -367,27 +413,49 @@ export function inspectLosslessFirstChunk(buf, quality, contentType = '') {
     return { decision: 'need_more' }
   }
 
+  // Ogg 容器：解析首页 page_segments 定位 payload，区分 Ogg FLAC 与有损 Vorbis / Opus
   if (head4 === 'OggS') {
-    return {
-      decision: 'reject',
-      container: 'ogg',
-      error: createFakeLosslessError('首包为 OGG 有损容器，不是无损音频'),
+    if (b.length < 27) return { decision: 'need_more' }
+    const pageSegments = b[26]
+    const payloadOffset = 27 + pageSegments
+    // 超过首包检查缓冲（256B）无法定位完整编码标识：保守交由落盘验证
+    if (payloadOffset + 8 > 256) {
+      return { decision: 'pass', container: 'ogg' }
     }
+    if (b.length < payloadOffset + 8) return { decision: 'need_more' }
+    const payload = b.subarray(payloadOffset, payloadOffset + 8)
+    if (payload[0] === 0x7f && payload.subarray(1, 5).toString('ascii') === 'FLAC') {
+      return { decision: 'pass', container: 'flac' }
+    }
+    if (payload[0] === 0x01 && payload.subarray(1, 7).toString('ascii') === 'vorbis') {
+      return {
+        decision: 'reject',
+        container: 'ogg',
+        error: createFakeLosslessError('首包为 Ogg Vorbis 有损音频，不是无损音频'),
+      }
+    }
+    if (payload.toString('ascii') === 'OpusHead') {
+      return {
+        decision: 'reject',
+        container: 'ogg',
+        error: createFakeLosslessError('首包为 Ogg Opus 有损音频，不是无损音频'),
+      }
+    }
+    // 未知 Ogg 负载：无法在有限前缀确认是否有损，保守交由落盘验证
+    return { decision: 'pass', container: 'ogg' }
   }
 
-  // ID3v2 头：若跳过小标签后紧跟 fLaC 则放行，否则判定为 MP3 假无损
+  // ID3v2 头：若跳过小标签后在首包缓冲内可确认紧随帧头，则精确判定；大标签超出缓冲上限时保守交由落盘验证
   if (b.subarray(0, 3).toString('ascii') === 'ID3') {
     if (b.length < 10) return { decision: 'need_more' }
-    const tagSize = ((b[6] & 0x7f) << 21)
-      | ((b[7] & 0x7f) << 14)
-      | ((b[8] & 0x7f) << 7)
-      | (b[9] & 0x7f)
-    const next = 10 + tagSize
-    if (next >= 0 && next <= 252) {
-      if (b.length < next + 4) return { decision: 'need_more' }
-      if (b.subarray(next, next + 4).toString('ascii') === 'fLaC') {
-        return { decision: 'pass', container: 'flac' }
-      }
+    const next = resolveId3v2EndOffset(b)
+    if (next < 10 || next > 252) {
+      // 大 ID3v2（带封面/扩展标签的真 FLAC）或非标准头无法在首包缓冲内确认：保守放行交落盘 assertLosslessFile() 兜底
+      return { decision: 'pass', container: 'id3_deferred' }
+    }
+    if (b.length < next + 4) return { decision: 'need_more' }
+    if (b.subarray(next, next + 4).toString('ascii') === 'fLaC') {
+      return { decision: 'pass', container: 'flac' }
     }
     return {
       decision: 'reject',
@@ -422,7 +490,7 @@ export function inspectLosslessFirstChunk(buf, quality, contentType = '') {
   if (b.length < 16) return { decision: 'need_more' }
 
   // 明确有损 Content-Type 且首包非无损容器魔数
-  if (ct && /^(audio\/(mpeg|mp3|ogg|aac|x-aac)|application\/ogg)$/.test(ct)) {
+  if (ct && /^audio\/(mpeg|mp3|aac|x-aac)$/.test(ct)) {
     return {
       decision: 'reject',
       error: createFakeLosslessError(`Content-Type=${ct} 且首包非无损容器`),

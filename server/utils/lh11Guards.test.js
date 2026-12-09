@@ -31,10 +31,12 @@ import {
 } from './libraryQualityUpgrade.js'
 import { tagRouter } from '../routes/tag.js'
 import { qualityUpgradeRouter } from '../routes/qualityUpgrade.js'
+import { assertPublicHttpUrl } from './safeHttpUrl.js'
 import {
   initDownloadQueue,
   shutdownDownloadQueue,
   enqueueDownloadTasks,
+  setDownloadUrlValidatorForTest,
 } from '../routes/download.js'
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lemon-lh11-test-'))
@@ -163,6 +165,10 @@ test.before(async () => {
     })
     mediaServer.listen(0, '127.0.0.1', () => {
       mediaBaseUrl = `http://127.0.0.1:${mediaServer.address().port}`
+      setDownloadUrlValidatorForTest(async (raw) => {
+        if (String(raw || '').startsWith(`${mediaBaseUrl}/`)) return new URL(raw)
+        return assertPublicHttpUrl(raw)
+      })
       resolve()
     })
   })
@@ -201,6 +207,7 @@ test.before(async () => {
 
 test.after(async () => {
   shutdownDownloadQueue()
+  setDownloadUrlValidatorForTest(null)
   unloadSource()
   unbindOnlineMedia()
   if (apiServer) await new Promise((resolve) => apiServer.close(resolve))

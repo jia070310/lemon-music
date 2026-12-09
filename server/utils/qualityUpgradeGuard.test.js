@@ -28,10 +28,12 @@ import {
 } from './downloadPath.js'
 import { allocateCoexistFilePath } from './downloadExist.js'
 import { continuePlaylistDownloadJob } from './playlistDownloadJob.js'
+import { assertPublicHttpUrl } from './safeHttpUrl.js'
 import {
   initDownloadQueue,
   shutdownDownloadQueue,
   enqueueDownloadTasks,
+  setDownloadUrlValidatorForTest,
 } from '../routes/download.js'
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lemon-lh09-test-'))
@@ -121,6 +123,10 @@ test.before(async () => {
     mediaServer.listen(0, '127.0.0.1', () => {
       const addr = mediaServer.address()
       mediaBaseUrl = `http://127.0.0.1:${addr.port}`
+      setDownloadUrlValidatorForTest(async (raw) => {
+        if (String(raw || '').startsWith(`${mediaBaseUrl}/`)) return new URL(raw)
+        return assertPublicHttpUrl(raw)
+      })
       resolve()
     })
   })
@@ -171,6 +177,7 @@ test.before(async () => {
 
 test.after(async () => {
   shutdownDownloadQueue()
+  setDownloadUrlValidatorForTest(null)
   unloadSource()
   unbindOnlineMedia()
   if (mediaServer) {
