@@ -72,6 +72,7 @@ import {
 import { recordSourceHealthOutcome } from '../utils/sourceHealth.js'
 import {
   startPlaylistDownloadScheduler,
+  stopPlaylistDownloadScheduler,
   createPlaylistDownloadJob,
   listPlaylistDownloadJobs,
   getPlaylistDownloadJob,
@@ -110,6 +111,56 @@ const existSummaryNotifiedKeys = new Set()
 /** 队列泵单飞：避免多次 processQueue 重入导致并发突破上限 */
 let queuePumpRunning = false
 let queuePumpQueued = false
+/** 启动就绪门控：等待插件与音源恢复后再拉起队列，防止重启瞬间误报无音源失败 */
+const DEFAULT_BOOT_READY_TIMEOUT_MS = 20000
+let downloadBootReady = true
+let downloadQueueShuttingDown = false
+let downloadBootReadyTimer = null
+let downloadBootReadyPromise = Promise.resolve()
+let resolveDownloadBootReady = null
+
+function resolveBootTimeoutMs(overrideMs) {
+  const raw = overrideMs ?? process.env.LEMON_DOWNLOAD_BOOT_WAIT_MS ?? DEFAULT_BOOT_READY_TIMEOUT_MS
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_BOOT_READY_TIMEOUT_MS
+  return Math.min(Math.max(Math.floor(n), 50), 120000)
+}
+
+function clearBootReadyTimer() {
+  if (downloadBootReadyTimer) {
+    clearTimeout(downloadBootReadyTimer)
+    downloadBootReadyTimer = null
+  }
+}
+
+function armDownloadBootGate(bootTimeoutMs) {
+  clearBootReadyTimer()
+  downloadBootReady = false
+  downloadBootReadyPromise = new Promise((resolve) => {
+    resolveDownloadBootReady = resolve
+  })
+  const timeoutMs = resolveBootTimeoutMs(bootTimeoutMs)
+  downloadBootReadyTimer = setTimeout(() => {
+    downloadBootReadyTimer = null
+    if (!downloadBootReady && !downloadQueueShuttingDown) {
+      console.warn(`[下载] 启动就绪门控超时（${timeoutMs}ms），自动放行下载队列`)
+      markDownloadQueueBootReady({ reason: 'timeout' })
+    }
+  }, timeoutMs)
+  if (typeof downloadBootReadyTimer.unref === 'function') downloadBootReadyTimer.unref()
+}
+
+export function getDownloadQueueBootState() {
+  return {
+    bootReady: downloadBootReady,
+    shuttingDown: downloadQueueShuttingDown,
+    activeCount: activeDownloads.size,
+  }
+}
+
+export function waitForDownloadQueueBootReady() {
+  return downloadBootReady ? Promise.resolve() : downloadBootReadyPromise
+}
 
 export function getDownloadQueueStats() {
   try {
@@ -856,10 +907,87 @@ function resumeTasks(ids = null) {
   return count
 }
 
-export function initDownloadQueue() {
+export function initDownloadQueue({ deferPump = false, bootTimeoutMs } = {}) {
+  downloadQueueShuttingDown = false
   reconcileStaleDownloads()
+  if (deferPump) {
+    armDownloadBootGate(bootTimeoutMs)
+    return
+  }
+  clearBootReadyTimer()
+  downloadBootReady = true
+  if (resolveDownloadBootReady) {
+    const done = resolveDownloadBootReady
+    resolveDownloadBootReady = null
+    done()
+  }
   processQueue()
   startPlaylistDownloadScheduler({ enqueueDownloadTasks })
+}
+
+/** 插件与音源恢复完成（或门控超时兜底）后放行下载队列与歌单循序调度器 */
+export function markDownloadQueueBootReady({ reason = 'ready' } = {}) {
+  clearBootReadyTimer()
+  const wasPending = !downloadBootReady
+  downloadBootReady = true
+  if (resolveDownloadBootReady) {
+    const done = resolveDownloadBootReady
+    resolveDownloadBootReady = null
+    done(reason)
+  }
+  if (downloadQueueShuttingDown) return false
+  startPlaylistDownloadScheduler({ enqueueDownloadTasks })
+  processQueue()
+  return wasPending
+}
+
+/** 优雅停机：阻止新任务抢占、中止进行中传输流并保留 .part 将状态复位回 waiting */
+export function shutdownDownloadQueue() {
+  downloadQueueShuttingDown = true
+  clearBootReadyTimer()
+  try { stopPlaylistDownloadScheduler() } catch {}
+
+  const activeIds = [...activeDownloads.keys()]
+  for (const [, entry] of activeDownloads.entries()) {
+    try { entry?.abort?.abort() } catch {}
+  }
+
+  let resetCount = 0
+  try {
+    const db = getDB()
+    if (db) {
+      const rows = db.prepare("SELECT * FROM download_tasks WHERE status = 'downloading'").all()
+      for (const row of rows) {
+        const partBytes = partFileSize(getTaskPartPath(row.id))
+        const total = Number(row.total_size) || 0
+        const downloaded = partBytes > 0 ? partBytes : (Number(row.downloaded_size) || 0)
+        const progress = total > 0 ? Math.min(1, downloaded / total) : (Number(row.progress) || 0)
+        const changed = db.prepare(`
+          UPDATE download_tasks
+          SET status = 'waiting', downloaded_size = ?, progress = ?, error = NULL
+          WHERE id = ? AND status = 'downloading'
+        `).run(downloaded, progress, row.id)
+        if (changed?.changes > 0) {
+          resetCount += 1
+          try {
+            dlBroadcast('download:status', {
+              id: row.id,
+              status: 'waiting',
+              progress,
+              downloaded,
+              total,
+              tip: partBytes > 0 ? '服务正在重启，已保留断点进度…' : '服务正在重启，等待恢复…',
+              error: '',
+            }, row.user_id || null)
+          } catch {}
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('[下载] 停机复位下载任务状态异常:', e?.message || e)
+  }
+
+  return { abortedCount: activeIds.length, resetCount }
 }
 
 function getSettings(userId = null) {
@@ -1141,6 +1269,7 @@ function claimNextWaitingTask() {
 }
 
 function processQueue() {
+  if (downloadQueueShuttingDown || !downloadBootReady) return
   if (queuePumpRunning) {
     queuePumpQueued = true
     return
@@ -1258,13 +1387,15 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
   if (existing <= 0) openWriter(false)
   else openWriter(true)
 
-  const onAbort = () => {
+  const createAbortError = () => {
+    const err = new Error('下载已中止')
+    err.name = 'AbortError'
+    return err
+  }
+
+  let onAbort = () => {
     try { stream.destroy() } catch {}
     try { writer?.destroy() } catch {}
-  }
-  if (abort?.signal) {
-    if (abort.signal.aborted) onAbort()
-    else abort.signal.addEventListener('abort', onAbort, { once: true })
   }
 
   stream.on('header', (code, respHeaders) => {
@@ -1319,6 +1450,19 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
         }
         if (err) reject(err)
         else resolve()
+      }
+
+      onAbort = () => {
+        try { stream.destroy() } catch {}
+        try { writer?.destroy() } catch {}
+        finish(createAbortError())
+      }
+      if (abort?.signal) {
+        if (abort.signal.aborted) {
+          onAbort()
+          return
+        }
+        abort.signal.addEventListener('abort', onAbort, { once: true })
       }
 
       const flushProgress = (force = false) => {
@@ -1403,8 +1547,9 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
   } catch (e) {
     try { writer?.destroy() } catch {}
     try { stream.destroy() } catch {}
-    // 可重试的网络错误保留 .part，下次同路径可 Range 续传
-    if (!isRetryableDownloadError(e)) safeUnlink(partPath)
+    // 可重试的网络错误与主动中止（暂停/优雅停机）均保留 .part，下次同路径可 Range 续传
+    const aborted = e?.name === 'AbortError' || Boolean(abort?.signal?.aborted)
+    if (!aborted && !isRetryableDownloadError(e)) safeUnlink(partPath)
     throw e
   } finally {
     try { abort?.signal?.removeEventListener?.('abort', onAbort) } catch {}
@@ -2234,6 +2379,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         let musicInfo = buildMusicInfoFromTask(task, meta)
 
         for (let attempt = 1; attempt <= SAME_QUALITY_ATTEMPTS; attempt++) {
+          if (downloadQueueShuttingDown || abort.signal.aborted) return
           const latest = getDB().prepare('SELECT status FROM download_tasks WHERE id = ?').get(task.id)
           if (!latest || latest.status === 'paused') return
 
@@ -2520,19 +2666,20 @@ async function downloadTask(task, settings, abortSignal = null) {
             }
             // 已成功完成则不再清成品；仅处理真正失败的半成品
             if (replaceCommitted) {
-              if (e.name === 'AbortError') return
+              if (e.name === 'AbortError' || abort.signal.aborted || downloadQueueShuttingDown) return
               console.warn(`[下载] ${task.name} 完成后置清理异常（不影响已完成）: ${e.message}`)
               return
             }
-            const retryableEarly = isRetryableDownloadError(e)
-            // 网络抖动保留 .part 以便续传；不可重试错误再清掉半成品
-            if (!retryableEarly) cleanupDownloadPath(partPath)
-            if (!retryableEarly) cleanupStagingDir(task.id)
             if (filePath && publishedDest) {
               cleanupDownloadPath(filePath)
               rememberDownloadArtifact(meta, filePath)
             }
-            if (e.name === 'AbortError') return
+            // 暂停或服务优雅停机中止：保留 .part 半成品以便断点续传，直接退出不标失败
+            if (e.name === 'AbortError' || abort.signal.aborted || downloadQueueShuttingDown) return
+            const retryableEarly = isRetryableDownloadError(e)
+            // 网络抖动保留 .part 以便续传；不可重试错误再清掉半成品
+            if (!retryableEarly) cleanupDownloadPath(partPath)
+            if (!retryableEarly) cleanupStagingDir(task.id)
             lastError = e
             const retryable = retryableEarly
             if (meta.lockedSourceApiId) {
@@ -2551,6 +2698,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         }
 
         // 当前音源下本平台失败：先跨平台同档，再换下一个音源
+        if (downloadQueueShuttingDown || abort.signal.aborted) return
         if (isNoActiveSourceError(lastError)) break
         try {
           dlBroadcast('download:status', {
@@ -2577,9 +2725,11 @@ async function downloadTask(task, settings, abortSignal = null) {
           markPreview: lastError?.code === 'PREVIEW_CLIP' || /试听/i.test(String(lastError?.message || '')),
         })
       }
+      if (downloadQueueShuttingDown || abort.signal.aborted) return
       if (isNoActiveSourceError(lastError) && si === sourceOrder.length - 1) break
     }
 
+    if (downloadQueueShuttingDown || abort.signal.aborted) return
     // 失败收尾：不要按路径名删除音乐库里已有成品（仅清本任务跟踪产物与 .part）
     cleanupTaskDownloadArtifacts(task, meta, settings, { onlyTracked: true })
     clearTaskStoredFilePath(task.id)
@@ -2646,7 +2796,7 @@ async function downloadTask(task, settings, abortSignal = null) {
     }
     markError(task.id, reason, meta)
   } catch (e) {
-    if (e.name === 'AbortError') return
+    if (e.name === 'AbortError' || abort?.signal?.aborted || downloadQueueShuttingDown) return
     markError(task.id, e.message || '下载失败', meta)
   }
 }
