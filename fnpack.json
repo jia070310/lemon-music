@@ -225,18 +225,18 @@
         },
         "1.2.31": {
           "changelog": "本版重点；在线试听优先 CDN 直连，失败再回落同源代理，减轻 QQ 等平台卡顿；播放链路：安全跟跳、缩短取链缓存、直连不挂 WebAudio，避免约 1 秒静音停住；去掉音频可视化（频谱），设置与播放界面不再提供相关开关；插件商店支持多商店目录（添加 / 切换 / 编辑 / 删除；官方目录锁定）；校验只需含 `plugins` 数组；官方目录默认仅保留官方预置插件；第三方音源等可通过自行添加商店地址获取",
-          "updated_at": "2026-12-09T19:38:34+08:00",
+          "updated_at": "2026-12-09T19:55:29+08:00",
           "os_min_version": "1.1.3100",
           "packages": {
             "x86": {
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.31/lemon-music-1.2.31-x86.fpk",
-              "sha256": "d823e0d496942cc51b62caa1b8a407661276c0f2b05ea8c284f860fbc913fa4f",
-              "size": 7016696
+              "sha256": "cacc122a413f29c5f3feeee4a9df524b3a114c4576ab74f29e3d0af398003a88",
+              "size": 7018963
             },
             "arm": {
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.31/lemon-music-1.2.31-arm.fpk",
-              "sha256": "d3169b3f7fbf9e40f0e815f2bb5afbe5f1faaf73d56eb78c5dc91d29bf11c2d3",
-              "size": 7016591
+              "sha256": "3d400a24caebc1c6ea7e85150c4af3276ff99e391aa8c70b2fd59afe7c7ebba0",
+              "size": 7018816
             }
           }
         }
