@@ -10,6 +10,7 @@ import { mapWithConcurrency } from './asyncPool.js'
 import { splitArtists } from './artistTag.js'
 import { bumpLibraryIndexRevision, getLibraryIndexRevision } from './libraryIndexState.js'
 import { isSameSongForLibraryMatch, normalizeSongTitle, normalizeSongArtist } from './sameSong.js'
+import { INITIAL_LETTERS, getPinyinInitial, isValidInitial } from '../../shared/pinyinInitial.js'
 
 let tableReady = false
 let columnsReady = false
@@ -1549,6 +1550,15 @@ export function queryArtistStatsByNames(names = [], opts = {}) {
   return out
 }
 
+const ARTIST_INITIAL_ORDER = new Map(INITIAL_LETTERS.map((letter, idx) => [letter, idx]))
+const artistPinyinCollator = new Intl.Collator('zh-CN-u-co-pinyin', { sensitivity: 'base' })
+
+function createEmptyInitialCounts() {
+  const counts = {}
+  for (const letter of INITIAL_LETTERS) counts[letter] = 0
+  return counts
+}
+
 /**
  * 歌手聚合（服务端）；多歌手归「群星」，同时每位歌手下独立出现
  */
@@ -1557,11 +1567,15 @@ export function queryArtists(opts = {}) {
   const db = getDB()
   const page = clampInt(opts.page, 1, 1, 1_000_000)
   const limit = clampInt(opts.limit, 48, 1, 200)
-  if (!db) return { items: [], total: 0, page, limit }
+  if (!db) {
+    return { items: [], total: 0, totalAll: 0, initialCounts: createEmptyInitialCounts(), page, limit }
+  }
 
   const dirs = (Array.isArray(opts.dirs) ? opts.dirs : getAllMusicScanRoots()).filter(Boolean)
   const filter = buildDirSqlFilter(dirs)
-  if (!filter) return { items: [], total: 0, page, limit }
+  if (!filter) {
+    return { items: [], total: 0, totalAll: 0, initialCounts: createEmptyInitialCounts(), page, limit }
+  }
 
   const rows = db.prepare(`
     SELECT file_path, artist, album, mtime, has_picture
@@ -1594,17 +1608,37 @@ export function queryArtists(opts = {}) {
     }
   }
 
-  let items = [...map.values()].map((a) => ({
-    id: a.id,
-    name: a.name,
-    trackCount: a.trackCount,
-    albumCount: a.albumSet.size,
-    latestMtime: a.latestMtime,
-    coverPath: a.coverPath,
-  }))
+  const initialCounts = createEmptyInitialCounts()
+  let items = [...map.values()].map((a) => {
+    const initial = getPinyinInitial(a.name)
+    initialCounts[initial] = (initialCounts[initial] || 0) + 1
+    return {
+      id: a.id,
+      name: a.name,
+      initial,
+      trackCount: a.trackCount,
+      albumCount: a.albumSet.size,
+      latestMtime: a.latestMtime,
+      coverPath: a.coverPath,
+    }
+  })
+
+  const totalAll = items.length
+  const rawInitial = String(opts.initial || '').trim().toUpperCase()
+  if (isValidInitial(rawInitial)) {
+    items = items.filter((a) => a.initial === rawInitial)
+  }
 
   const sort = String(opts.sort || 'count')
   items.sort((a, b) => {
+    if (sort === 'name') {
+      const ia = ARTIST_INITIAL_ORDER.get(a.initial) ?? ARTIST_INITIAL_ORDER.size
+      const ib = ARTIST_INITIAL_ORDER.get(b.initial) ?? ARTIST_INITIAL_ORDER.size
+      if (ia !== ib) return ia - ib
+      const cmp = artistPinyinCollator.compare(a.name, b.name)
+      if (cmp !== 0) return cmp
+      return a.name.localeCompare(b.name)
+    }
     if (a.name === VARIOUS_ARTISTS_NAME && b.name !== VARIOUS_ARTISTS_NAME) return -1
     if (b.name === VARIOUS_ARTISTS_NAME && a.name !== VARIOUS_ARTISTS_NAME) return 1
     if (sort === 'relevance' && q) {
@@ -1619,7 +1653,6 @@ export function queryArtists(opts = {}) {
       if ((b.trackCount || 0) !== (a.trackCount || 0)) return (b.trackCount || 0) - (a.trackCount || 0)
       return an.localeCompare(bn, 'zh-CN')
     }
-    if (sort === 'name') return a.name.localeCompare(b.name, 'zh-CN')
     if (sort === 'recent') return (b.latestMtime || 0) - (a.latestMtime || 0)
     return b.trackCount - a.trackCount || (b.latestMtime || 0) - (a.latestMtime || 0)
   })
@@ -1627,7 +1660,7 @@ export function queryArtists(opts = {}) {
   const total = items.length
   const start = (page - 1) * limit
   items = items.slice(start, start + limit)
-  return { items, total, page, limit }
+  return { items, total, totalAll, initialCounts, page, limit }
 }
 
 /**

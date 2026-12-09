@@ -2027,7 +2027,7 @@ function resolveTaskFilePath(task, settings, ext) {
 /** 按专辑分组时，落盘前尽量用专辑详情补全真实专辑名 */
 async function ensureTaskAlbumForGrouping(task, meta, settings) {
   const mode = resolveDownloadGroupMode(settings || {})
-  if (mode !== 'album' && mode !== 'artist-album') return
+  if (mode !== 'album' && mode !== 'artist-album' && mode !== 'initial-artist-album') return
   const current = String(task?.album || meta?.album || '').trim()
   if (current && !isPlaceholderName(current)) {
     if (!String(task.album || '').trim()) task.album = current

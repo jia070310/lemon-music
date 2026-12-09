@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
+import { getPinyinInitial } from '../../shared/pinyinInitial.js'
 import { requireAdmin } from '../middleware/auth.js'
 import {
   getMusicPaths,
@@ -181,12 +182,15 @@ libraryRouter.get('/artists', (req, res) => {
       limit: req.query.limit,
       q: req.query.q,
       sort: req.query.sort,
+      initial: req.query.initial,
       dirs: userDirs,
     })
     res.json({
       ok: true,
       data: result.items,
       total: result.total,
+      totalAll: result.totalAll,
+      initialCounts: result.initialCounts,
       page: result.page,
       limit: result.limit,
     })
@@ -1491,7 +1495,23 @@ function resolveOrganizeFiles(body = {}, userId = null) {
   return out
 }
 
-/** 整理音乐库：迁移到 目标目录/专辑艺术家(或歌手)/专辑/文件 */
+/** 检查目标目录已存在的最深祖先实路径是否仍位于受控根内，防 mkdirSync 沿符号链接越界建目录 */
+function isExistingAncestorWithinRoot(dirPath, rootReal) {
+  let cur = path.resolve(dirPath)
+  const rootPrefix = rootReal + path.sep
+  while (cur) {
+    if (fs.existsSync(cur)) {
+      const real = resolveReal(cur)
+      return real === rootReal || real.startsWith(rootPrefix)
+    }
+    const parent = path.dirname(cur)
+    if (!parent || parent === cur) return false
+    cur = parent
+  }
+  return false
+}
+
+/** 整理音乐库：迁移到 目标目录/[首字母/]专辑艺术家(或歌手)/专辑/文件 */
 libraryRouter.post('/organize', async (req, res) => {
   try {
     const userId = req.user?.id
@@ -1499,6 +1519,7 @@ libraryRouter.post('/organize', async (req, res) => {
     const targetDir = assertOrganizeTargetAllowed(rawDir, userId)
 
     const artistMode = String(req.body?.artistMode || '').trim() === 'various' ? 'various' : 'primary'
+    const groupByInitial = req.body?.groupByInitial === true || req.body?.groupByInitial === 'true'
 
     const srcPaths = resolveOrganizeFiles(req.body || {}, userId)
     if (!srcPaths.length) {
@@ -1509,7 +1530,8 @@ libraryRouter.post('/organize', async (req, res) => {
       fs.mkdirSync(targetDir, { recursive: true })
     }
 
-    // 是否已位于目标目录下（跳过重复整理）
+    // 目标根目录规范实路径（用于判断同目录跳过与防符号链接越界）
+    const targetResolved = path.resolve(targetDir).replace(/[\\/]+$/, '')
     const targetReal = resolveReal(targetDir).replace(/[\\/]+$/, '')
 
     // 路径 → 缓存曲目（含 albumArtist/artist/album）；未命中则按文件名兜底
@@ -1527,39 +1549,71 @@ libraryRouter.post('/organize', async (req, res) => {
         skipped.push({ filePath: src, reason: '文件不存在' })
         continue
       }
-      const srcReal = resolveReal(src)
-      if (srcReal.startsWith(targetReal + path.sep)) {
-        skipped.push({ filePath: src, reason: '已在目标目录内' })
-        continue
-      }
       if (!isAllowedMediaPath(src, { userId })) {
         failed.push({ filePath: src, error: '路径不在允许的音乐库/下载目录内' })
+        continue
+      }
+      const srcReal = resolveReal(src)
+      if (!groupByInitial && srcReal.startsWith(targetReal + path.sep)) {
+        skipped.push({ filePath: src, reason: '已在目标目录内' })
         continue
       }
 
       const cached = tracksByPath.get(path.resolve(src)) || {}
       const { artistDir, albumDir } = resolveOrganizeDestDirs(cached, artistMode)
-      const albumFolder = path.join(targetDir, artistDir, albumDir)
+      const initialDir = groupByInitial ? getPinyinInitial(artistDir) : ''
+      const albumFolder = groupByInitial
+        ? path.join(targetDir, initialDir, artistDir, albumDir)
+        : path.join(targetDir, artistDir, albumDir)
+
+      const resolvedAlbumFolder = path.resolve(albumFolder)
+      if (!resolvedAlbumFolder.startsWith(targetResolved + path.sep)) {
+        failed.push({ filePath: src, error: '目标子目录越界' })
+        continue
+      }
+
       const srcExt = path.extname(src).toLowerCase()
       const fileName = safeBaseName(path.basename(src, srcExt)) + srcExt
       let dest = path.join(albumFolder, fileName)
 
-      // 处理文件名冲突：与源相同则跳过；已存在则追加序号
-      if (resolveReal(src) === resolveReal(dest) && path.dirname(srcReal) === albumFolder) {
+      // 处理文件名冲突：已在目标位置则跳过；存在同名异文件则追加序号
+      if (srcReal === resolveReal(dest)) {
         skipped.push({ filePath: src, reason: '已在对应专辑目录' })
         continue
       }
 
       let n = 1
-      while (fs.existsSync(dest) && resolveReal(dest) !== resolveReal(src)) {
+      while (fs.existsSync(dest) && resolveReal(dest) !== srcReal) {
         dest = path.join(albumFolder, `${safeBaseName(path.basename(src, srcExt))} (${n})${srcExt}`)
         n++
       }
+      if (srcReal === resolveReal(dest)) {
+        skipped.push({ filePath: src, reason: '已在对应专辑目录' })
+        continue
+      }
 
       try {
+        if (!isExistingAncestorWithinRoot(albumFolder, targetReal)) {
+          failed.push({ filePath: src, error: '目标路径不在允许的音乐库/下载目录内' })
+          continue
+        }
         fs.mkdirSync(albumFolder, { recursive: true })
+        const realAlbumFolder = resolveReal(albumFolder)
+        if (
+          !realAlbumFolder.startsWith(targetReal + path.sep)
+          || !isAllowedMediaPath(dest, { userId, allowMissing: true })
+        ) {
+          failed.push({ filePath: src, error: '目标路径不在允许的音乐库/下载目录内' })
+          continue
+        }
         moveFile(src, dest)
-        moved.push({ from: src, to: dest, artist: artistDir, album: albumDir })
+        moved.push({
+          from: src,
+          to: dest,
+          artist: artistDir,
+          album: albumDir,
+          ...(groupByInitial ? { initial: initialDir } : {}),
+        })
       } catch (e) {
         failed.push({ filePath: src, error: e.message || '迁移失败' })
       }
@@ -1576,6 +1630,7 @@ libraryRouter.post('/organize', async (req, res) => {
         try {
           await scanBatchAndCache(pending)
         } catch {}
+        bumpLibraryIndexRevision()
       }
       // 目标目录不在已配置音乐库内时，自动加入当前用户的扫描列表
       try {

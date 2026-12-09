@@ -1664,13 +1664,13 @@
           <div class="setting-item">
             <div class="setting-item-info">
               <div class="setting-item-label">下载分组</div>
-              <div class="setting-item-desc">在下载目录下创建子文件夹；按歌手时多位歌手归档到「群星 (Various Artists)」；歌手/专辑为两级目录。专辑名为空或「未知专辑」时不单独建专辑文件夹（落到歌手目录或下载根）。请把「下载目录」设在分组根（如 download），不要选进已生成的专辑/歌手子文件夹，否则容易一层层套娃</div>
+              <div class="setting-item-desc">在下载目录下创建子文件夹；按歌手时多位歌手归档到「群星 (Various Artists)」；歌手/专辑为两级目录；按首字母（A–Z / #）会在歌手前增加一层拼音首字母目录（如 Z/周杰伦）。专辑名为空或「未知专辑」时不单独建专辑文件夹（落到歌手目录或下载根）。请把「下载目录」设在分组根（如 download），不要选进已生成的专辑/歌手子文件夹，否则容易一层层套娃</div>
             </div>
             <div class="setting-item-action">
               <AppSelect
                 v-model="settings[DOWNLOAD_GROUP_BY_KEY]"
                 :options="downloadGroupOptions"
-                min-width="180px"
+                min-width="220px"
                 @change="saveDownloadGroupBy"
               />
             </div>
@@ -2182,6 +2182,8 @@ const downloadGroupOptions = [
   { value: 'artist', label: '按歌手' },
   { value: 'album', label: '按专辑' },
   { value: 'artist-album', label: '按歌手/专辑' },
+  { value: 'initial-artist', label: '按首字母/歌手（A-Z）' },
+  { value: 'initial-artist-album', label: '按首字母/歌手/专辑（A-Z）' },
 ]
 const existFileModeOptions = [
   { value: 'ask', label: '询问确认' },
