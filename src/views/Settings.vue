@@ -39,19 +39,19 @@
                   <span v-else>{{ accountAvatarInitial }}</span>
                 </div>
                 <div class="account-avatar-meta">
-                  <p class="account-block-desc">可点选预设，或上传 JPG / PNG / GIF / WebP（最大 2MB）。未设置时侧栏显示首字母。</p>
+                  <p class="account-block-desc">可点选预设，或上传 JPG / PNG / GIF / WebP（最大 2MB）。未设置时使用默认耳机图标。</p>
                   <div class="account-actions">
                     <button class="btn-sm" type="button" :disabled="avatarUploading" @click="triggerAvatarPick">
-                      {{ avatarUploading ? '处理中…' : (accountAvatarUrl ? '上传图片' : '上传头像') }}
+                      {{ avatarUploading ? '处理中…' : (currentAuthUser?.hasCustomAvatar ? '上传图片' : '上传头像') }}
                     </button>
                     <button
-                      v-if="accountAvatarUrl"
+                      v-if="currentAuthUser?.hasCustomAvatar"
                       class="btn-sm btn-danger"
                       type="button"
                       :disabled="avatarUploading"
                       @click="removeAccountAvatar"
                     >
-                      移除
+                      恢复默认
                     </button>
                   </div>
                   <input
@@ -409,7 +409,7 @@
             <div v-if="needsPathSetup" class="setup-alert">
               <strong>尚未配置数据目录</strong>
               <p v-if="pathsRuntimeIsContainer">请把宿主机音乐目录挂载到容器 <b>/music</b>，下载目录挂到 <b>/downloads</b>（见 docker-compose），重启后再扫描音乐库。也可在下方手动添加音乐库路径。</p>
-              <p v-else>请到飞牛「应用设置 → <b>可访问文件</b>」添加音乐库与下载目录，保存后<strong>停用再启用</strong>。也可在「运行设置」填写绝对路径。</p>
+              <p v-else>请到飞牛「应用设置 → <b>访问权限</b>」用文件夹选择器添加音乐库与下载目录（会自动授权）。也可在「运行设置」填写绝对路径。</p>
             </div>
             <div v-else class="paths-inner">
               <div class="summary-row">
@@ -425,7 +425,7 @@
                 <span class="summary-val">{{ mountProbeText }}</span>
               </div>
               <p v-if="pathsRuntimeIsContainer" class="summary-tip">Docker：修改宿主机卷映射后重启容器。下方「音乐库路径」用于扫描，默认已包含 /music。</p>
-              <p v-else class="summary-tip">飞牛应用设置 →「可访问文件」或「运行设置」改路径后，请停用再启用，新路径才会生效。</p>
+              <p v-else class="summary-tip">飞牛应用设置 → 运行设置（或访问权限授权两个文件夹）→ 保存后停用再启用。</p>
             </div>
           </section>
 
@@ -546,14 +546,22 @@
               <div class="setting-item-info">
                 <div class="setting-item-label">共用音乐库路径</div>
                 <div class="setting-item-desc">
-                  {{ fnosAvailable ? '点击「选择文件夹」会调用系统文件管理器。' : '点击「添加路径」输入目录。' }}
+                  {{ fnosAvailable
+                    ? '优先用「选择文件夹」。若弹出空白页，请改用「手动输入」填写 NAS 绝对路径（如 /vol1/1000/…）。'
+                    : '点击「添加路径」输入目录。' }}
                 </div>
               </div>
-              <div class="setting-item-action">
+              <div class="setting-item-action paths-add-actions">
                 <button v-if="fnosAvailable" class="btn-primary btn-sm" @click="browseAddPath" :disabled="pickingFolder">
                   {{ pickingFolder ? '选择中...' : '选择文件夹' }}
                 </button>
-                <button v-else class="btn-primary btn-sm" @click="promptAddPath">添加路径</button>
+                <button
+                  class="btn-sm"
+                  :class="fnosAvailable ? 'btn-ghost' : 'btn-primary'"
+                  @click="promptAddPath"
+                >
+                  {{ fnosAvailable ? '手动输入' : '添加路径' }}
+                </button>
               </div>
             </div>
 
@@ -767,14 +775,22 @@
               <div class="setting-item-info">
                 <div class="setting-item-label">专属音乐库路径</div>
                 <div class="setting-item-desc">
-                  可添加一个或多个目录。{{ fnosAvailable ? '点击「选择文件夹」选择。' : '点击「添加路径」输入。' }}
+                  可添加一个或多个目录。{{ fnosAvailable
+                    ? '优先「选择文件夹」；空白页时用「手动输入」填绝对路径。'
+                    : '点击「添加路径」输入。' }}
                 </div>
               </div>
-              <div class="setting-item-action">
+              <div class="setting-item-action paths-add-actions">
                 <button v-if="fnosAvailable" class="btn-primary btn-sm" @click="browseAddPersonalPath" :disabled="pickingFolder">
                   {{ pickingFolder ? '选择中...' : '选择文件夹' }}
                 </button>
-                <button v-else class="btn-primary btn-sm" @click="promptAddPersonalPath">添加路径</button>
+                <button
+                  class="btn-sm"
+                  :class="fnosAvailable ? 'btn-ghost' : 'btn-primary'"
+                  @click="promptAddPersonalPath"
+                >
+                  {{ fnosAvailable ? '手动输入' : '添加路径' }}
+                </button>
               </div>
             </div>
             <div v-if="personalMusicPaths.length" class="path-list paths-inner">
@@ -1170,9 +1186,22 @@
           <button :class="['pill-tab', { active: importMode === 'file' }]" @click="importMode = 'file'">本地导入</button>
           <button :class="['pill-tab', { active: importMode === 'url' }]" @click="importMode = 'url'">在线导入</button>
         </div>
+        <div v-if="isAdminUser" class="source-trust-box">
+          <p class="source-trust-warn">
+            第三方音源脚本与柠檬音乐运行在同一进程内（Node <code>vm</code> 不是安全沙箱）。恶意脚本可能访问本机资源或发起网络请求。请只导入你信任的来源。
+          </p>
+          <label class="source-trust-check">
+            <input v-model="sourceImportTrusted" type="checkbox" />
+            <span>我确认脚本来自可信来源，并知悉导入后与本机同权运行</span>
+          </label>
+        </div>
         <div class="import-area" v-if="isAdminUser && importMode === 'file'">
           <input type="file" ref="fileInput" accept=".js,text/javascript" multiple @change="importFile" style="display:none" />
-          <button class="btn-primary btn-sm" :disabled="importingFiles" @click="$refs.fileInput.click()">
+          <button
+            class="btn-primary btn-sm"
+            :disabled="importingFiles || !sourceImportTrusted"
+            @click="$refs.fileInput.click()"
+          >
             {{ importingFilesLabel }}
           </button>
           <span class="hint">可多选 .js；支持落雪、澜音（CeruMusic），以及 MusicFree / BakaMusic 插件</span>
@@ -1184,7 +1213,11 @@
             rows="3"
             placeholder="输入 .js 直链或 MusicFree plugins.json，多个用逗号或换行分隔"
           />
-          <button class="btn-primary btn-sm" @click="importFromUrl" :disabled="importingUrl">
+          <button
+            class="btn-primary btn-sm"
+            @click="importFromUrl"
+            :disabled="importingUrl || !sourceImportTrusted"
+          >
             {{ importingUrlLabel }}
           </button>
           <span class="hint">多个地址可用逗号或换行分开；GitHub 失败会自动换镜像。plugins.json 会展开为其中的插件脚本</span>
@@ -1493,7 +1526,7 @@
         <div class="setting-item">
           <div class="setting-item-info">
             <div class="setting-item-label">试听音质</div>
-            <div class="setting-item-desc">在线试听优先使用的音质。查找顺序：当前音源先试各平台同档 → 再换其它激活音源各平台 → 仍没有再降档。本地文件不受影响</div>
+            <div class="setting-item-desc">在线试听优先使用的音质。「原音质」按曲目可用最高档取链（源站给什么听什么）。查找顺序：当前音源先试各平台同档 → 再换其它激活音源各平台 → 仍没有再降档。本地文件不受影响</div>
           </div>
           <div class="setting-item-action">
             <AppSelect
@@ -2004,6 +2037,7 @@ import {
   buildLemonAmcfyMediaDeepLinks,
 } from '../utils/amcfyDeepLink.js'
 import { canPickFolder, pickFolder } from '../utils/fnos.js'
+import { formatMountHost, normalizeFsPath } from '../utils/pathNormalize.js'
 import { appAlert, appConfirm, appPrompt } from '../stores/appDialog.js'
 import { applyTheme, theme as currentTheme, THEME_KEY, COLOR_SCHEME_KEY, CUSTOM_COLOR_KEY, COLOR_SCHEME_OPTIONS, applyColorScheme, setCustomColor, normalizeHex, colorScheme as currentColorScheme, customColor as currentCustomColor } from '../utils/theme.js'
 import {
@@ -2273,6 +2307,8 @@ const importMode = ref('file')
 const importUrl = ref('')
 const importingUrl = ref(false)
 const importingFiles = ref(false)
+/** 导入第三方音源前的信任确认（服务端也会校验 confirmTrusted） */
+const sourceImportTrusted = ref(false)
 const importElapsedSec = ref(0)
 let importElapsedTimer = 0
 
@@ -3154,21 +3190,6 @@ const needsPathSetup = ref(false)
 const pathsRuntimeIsContainer = ref(false)
 const mountInfo = ref(null)
 const mountProbeText = ref('')
-
-/** 数据目录展示：host 必须是字符串，兼容嵌套对象 / 历史 [object Object] 污染 */
-function formatMountHost(entry) {
-  if (entry == null || entry === '') return ''
-  if (typeof entry === 'string') {
-    const s = entry.trim()
-    if (!s || s === '[object Object]') return ''
-    return s
-  }
-  if (typeof entry === 'object') {
-    return formatMountHost(entry.host ?? entry.path ?? entry.value ?? entry.container ?? '')
-  }
-  return ''
-}
-
 const ffmpegStatus = ref({
   available: false,
   path: '',
@@ -3569,8 +3590,8 @@ async function removeAccountAvatar() {
   avatarUploading.value = true
   try {
     const res = await api.auth.deleteAvatar()
-    if (res.user) patchLocalUser({ ...res.user, avatarUrl: '', hasAvatar: false, avatarPreset: '' })
-    else patchLocalUser({ avatarUrl: '', hasAvatar: false, avatarPreset: '' })
+    if (res.user) patchLocalUser(res.user)
+    else patchLocalUser({ avatarUrl: '', hasAvatar: false, hasCustomAvatar: false, avatarPreset: 'lemon' })
     showToast('已移除头像', 'success')
   } catch (err) {
     showToast(err.message || '移除失败', 'error')
@@ -4616,12 +4637,24 @@ async function promptAddPath() {
 async function browseAddPath() {
   pickingFolder.value = true
   try {
-    const path = await pickFolder({ title: '选择音乐文件夹' })
-    if (!path) return
+    const path = normalizeFsPath(await pickFolder({ title: '选择音乐文件夹' }))
+    if (!path) {
+      showToast('未拿到有效文件夹路径，请重选或改用手动输入', 'info')
+      return
+    }
     newPath.value = path
     await addPath(true)
   } catch (e) {
-    if (e.message && !e.message.includes('未选择')) showToast(e.message, 'error')
+    const msg = String(e?.message || '')
+    if (msg.includes('未选择')) return
+    // 直连端口 / 弹窗失败：自动改手动输入，避免卡在空白选目录页
+    if (/直连端口|弹窗|系统选目录|手动输入/i.test(msg)) {
+      showToast(msg, 'info')
+      pickingFolder.value = false
+      await promptAddPath()
+      return
+    }
+    if (msg) showToast(msg, 'error')
   } finally {
     pickingFolder.value = false
   }
@@ -4799,7 +4832,15 @@ async function browseAddPersonalPath() {
     newPath.value = path
     await addPersonalPath(true)
   } catch (e) {
-    if (e.message && !e.message.includes('未选择')) showToast(e.message, 'error')
+    const msg = String(e?.message || '')
+    if (msg.includes('未选择')) return
+    if (/直连端口|弹窗|系统选目录|手动输入/i.test(msg)) {
+      showToast(msg, 'info')
+      pickingFolder.value = false
+      await promptAddPersonalPath()
+      return
+    }
+    if (msg) showToast(msg, 'error')
   } finally {
     pickingFolder.value = false
   }
@@ -4865,7 +4906,15 @@ async function browseDownloadPath() {
     if (!path) return
     await applySharedDownloadPath(path, true)
   } catch (e) {
-    if (e.message && !e.message.includes('未选择')) showToast(e.message, 'error')
+    const msg = String(e?.message || '')
+    if (msg.includes('未选择')) return
+    if (/直连端口|弹窗|系统选目录|手动输入/i.test(msg)) {
+      showToast(msg, 'info')
+      pickingFolder.value = false
+      await promptEditSharedDownload()
+      return
+    }
+    if (msg) showToast(msg, 'error')
   } finally {
     pickingFolder.value = false
   }
@@ -4906,7 +4955,15 @@ async function browsePersonalDownloadPath() {
     if (!path) return
     await applyPersonalDownloadPath(path, true)
   } catch (e) {
-    if (e.message && !e.message.includes('未选择')) showToast(e.message, 'error')
+    const msg = String(e?.message || '')
+    if (msg.includes('未选择')) return
+    if (/直连端口|弹窗|系统选目录|手动输入/i.test(msg)) {
+      showToast(msg, 'info')
+      pickingFolder.value = false
+      await promptEditPersonalDownload()
+      return
+    }
+    if (msg) showToast(msg, 'error')
   } finally {
     pickingFolder.value = false
   }
@@ -5347,10 +5404,15 @@ async function applyAllSourceUpdates() {
 async function importFile(e) {
   const files = [...(e.target.files || [])]
   if (!files.length || importingFiles.value) return
+  if (!sourceImportTrusted.value) {
+    showToast('请先勾选音源信任确认后再导入', 'error')
+    e.target.value = ''
+    return
+  }
   importingFiles.value = true
   startImportElapsed()
   try {
-    const res = await api.source.importFile(files)
+    const res = await api.source.importFile(files, { confirmTrusted: true })
     if (res.error) throw new Error(res.error)
     if (res.batch) {
       const fail = res.failed || 0
@@ -5379,10 +5441,14 @@ async function importFromUrl() {
     if (!urls.length && importUrl.value.trim()) showToast('请填写有效的 http(s) 直链', 'error')
     return
   }
+  if (!sourceImportTrusted.value) {
+    showToast('请先勾选音源信任确认后再导入', 'error')
+    return
+  }
   importingUrl.value = true
   startImportElapsed()
   try {
-    const res = await api.source.importUrl(urls.length === 1 ? urls[0] : urls)
+    const res = await api.source.importUrl(urls.length === 1 ? urls[0] : urls, { confirmTrusted: true })
     if (res.error) throw new Error(res.error)
     if (res.batch) {
       const fail = res.failed || 0
@@ -6254,6 +6320,11 @@ function showToast(text, type = 'info') {
   align-items: center;
   align-self: center;
 }
+.setting-item.setting-item-flat .setting-item-action.paths-add-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
 .setting-item.setting-item-flat .setting-item-action .app-select,
 .setting-item.setting-item-flat .setting-item-action .btn-sm {
   margin: 0;
@@ -6901,24 +6972,24 @@ function showToast(text, type = 'info') {
   border: 1px solid transparent;
 }
 .source-status-pill.on {
-  color: #166534;
-  background: color-mix(in srgb, #22c55e 16%, transparent);
-  border-color: color-mix(in srgb, #22c55e 30%, transparent);
+  color: #bbf7d0;
+  background: color-mix(in srgb, #4ade80 22%, transparent);
+  border-color: color-mix(in srgb, #4ade80 42%, transparent);
 }
 .source-status-pill.off {
-  color: var(--text-muted);
-  background: color-mix(in srgb, var(--text-muted) 12%, transparent);
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
   border-color: var(--border-light);
 }
 .source-probe-ratio {
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-weight: 600;
   cursor: help;
 }
-.source-probe-ratio.level-ok { color: #16a34a; }
-.source-probe-ratio.level-mixed { color: var(--warning, #e6a23c); }
-.source-probe-ratio.level-down { color: var(--error, #ef4444); }
+.source-probe-ratio.level-ok { color: #86efac; }
+.source-probe-ratio.level-mixed { color: var(--warning, #d3b17a); }
+.source-probe-ratio.level-down { color: var(--error, #d76a5a); }
 .source-probe-zone {
   flex: 0 1 auto;
   min-height: 0;
@@ -6948,27 +7019,27 @@ function showToast(text, type = 'info') {
   cursor: help;
 }
 .source-probe-pill.level-ok {
-  color: #166534;
-  background: color-mix(in srgb, #22c55e 16%, transparent);
-  border-color: color-mix(in srgb, #22c55e 30%, transparent);
+  color: #bbf7d0;
+  background: color-mix(in srgb, #4ade80 22%, transparent);
+  border-color: color-mix(in srgb, #4ade80 42%, transparent);
 }
 .source-probe-pill.level-fail,
 .source-probe-pill.level-down {
-  color: #991b1b;
-  background: color-mix(in srgb, #ef4444 14%, transparent);
-  border-color: color-mix(in srgb, #ef4444 28%, transparent);
+  color: #fecaca;
+  background: color-mix(in srgb, #f87171 20%, transparent);
+  border-color: color-mix(in srgb, #f87171 40%, transparent);
 }
 .source-probe-pill.level-watch,
 .source-probe-pill.level-mixed,
 .source-probe-pill.level-unknown {
-  color: #92400e;
-  background: color-mix(in srgb, #f59e0b 14%, transparent);
-  border-color: color-mix(in srgb, #f59e0b 28%, transparent);
+  color: #fde68a;
+  background: color-mix(in srgb, #fbbf24 18%, transparent);
+  border-color: color-mix(in srgb, #fbbf24 38%, transparent);
 }
 .source-probe-empty {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 .source-card-notices {
   display: flex;
@@ -7213,13 +7284,35 @@ function showToast(text, type = 'info') {
 }
 .source-meta {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.4;
   min-height: 1.4em;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+
+/* 浅色主题下状态胶囊改用深色字，避免过亮 */
+html[data-theme="light"] .source-status-pill.on,
+html[data-theme="light"] .source-probe-pill.level-ok {
+  color: #166534;
+  background: color-mix(in srgb, #22c55e 16%, transparent);
+  border-color: color-mix(in srgb, #22c55e 30%, transparent);
+}
+html[data-theme="light"] .source-probe-pill.level-fail,
+html[data-theme="light"] .source-probe-pill.level-down {
+  color: #991b1b;
+  background: color-mix(in srgb, #ef4444 14%, transparent);
+  border-color: color-mix(in srgb, #ef4444 28%, transparent);
+}
+html[data-theme="light"] .source-probe-pill.level-watch,
+html[data-theme="light"] .source-probe-pill.level-mixed,
+html[data-theme="light"] .source-probe-pill.level-unknown {
+  color: #92400e;
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  border-color: color-mix(in srgb, #f59e0b 28%, transparent);
+}
+html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
 
 .import-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
 .pill-tab {
@@ -7283,6 +7376,39 @@ function showToast(text, type = 'info') {
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.4;
+}
+.source-trust-box {
+  margin: 10px 0 12px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--danger, #e35d6a) 35%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--danger, #e35d6a) 8%, var(--bg-elevated, var(--bg)));
+}
+.source-trust-warn {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.source-trust-warn code {
+  font-size: 12px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.source-trust-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.source-trust-check input {
+  margin-top: 2px;
+  flex-shrink: 0;
 }
 .import-area { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .import-area-url { align-items: flex-start; }

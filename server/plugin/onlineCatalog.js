@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url'
 import needle from 'needle'
 import {
   buildGithubAccelerateUrls,
+  isGithubOriginUrl,
   rawToJsdelivrUrls,
 } from '../utils/githubAccelerate.js'
 import { importPluginZip, listPluginCatalog } from './pluginStore.js'
@@ -117,10 +118,15 @@ async function fetchJson(url, timeout = 8000) {
   throw new Error('无法解析目录 JSON')
 }
 
-/** 将 GitHub 原始 zip 链展开为：加速代理优先 + jsDelivr + 直连 */
+/** 将 zip 链展开为下载候选：仅 GitHub 源站才套加速器 / jsDelivr，其它直连 */
 function expandPluginZipUrls(zipUrl) {
   const origin = String(zipUrl || '').trim()
   if (!origin || !/^https?:\/\//i.test(origin)) return { origin: '', preferred: '', urls: [] }
+
+  // 非 GitHub（自建 CDN、对象存储、网盘直链等）：绝不套 gh-proxy
+  if (!isGithubOriginUrl(origin)) {
+    return { origin, preferred: origin, urls: [origin], github: false }
+  }
 
   let rawish = origin
   const m = origin.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/raw\/(.+)$/i)
@@ -141,6 +147,7 @@ function expandPluginZipUrls(zipUrl) {
     origin,
     preferred: urls[0] || origin,
     urls,
+    github: true,
   }
 }
 
@@ -162,10 +169,11 @@ function normalizeCatalog(raw) {
         ? p.capabilities.map((c) => String(c || '').trim()).filter(Boolean)
         : [],
       badge: String(p.badge || p.storeBadge || '').trim(),
-      // 商店展示 / 默认安装走加速链
+      // GitHub：展示/安装优先加速链；其它源站仅直连
       zipUrl: expanded.preferred,
       zipUrlOrigin: expanded.origin,
       zipUrls: expanded.urls,
+      zipUrlGithub: Boolean(expanded.github),
       homepage: String(p.homepage || '').trim(),
     })
   }
@@ -257,12 +265,31 @@ function zipDownloadCandidates(zipUrl, extraUrls = []) {
   const origin = String(zipUrl || '').trim()
   // 若已是加速链，还原出原始 GitHub URL 再统一展开，避免套娃代理
   let base = origin
-  const proxied = origin.match(/^https?:\/\/[^/]+\/(https?:\/\/(?:raw\.githubusercontent\.com|github\.com)\/.+)$/i)
+  const proxied = origin.match(/^https?:\/\/[^/]+\/(https?:\/\/(?:raw\.githubusercontent\.com|github\.com|objects\.githubusercontent\.com)\/.+)$/i)
   if (proxied) base = proxied[1]
+
   const expanded = expandPluginZipUrls(base)
+  // 非 GitHub：忽略目录里可能残留的加速候选，只直连
+  if (!expanded.github) {
+    return [...new Set([
+      expanded.origin || base || origin,
+      origin,
+    ].filter(Boolean))]
+  }
+
+  const extras = (Array.isArray(extraUrls) ? extraUrls : [])
+    .map(String)
+    .map((u) => u.trim())
+    .filter(Boolean)
+    // 额外候选也必须是 GitHub 或其已知代理包装，避免混入无关加速链
+    .filter((u) => {
+      if (isGithubOriginUrl(u)) return true
+      return /^https?:\/\/[^/]+\/(https?:\/\/(?:raw\.githubusercontent\.com|github\.com|objects\.githubusercontent\.com)\/.+)$/i.test(u)
+    })
+
   return [...new Set([
     ...expanded.urls,
-    ...((Array.isArray(extraUrls) ? extraUrls : []).map(String).filter(Boolean)),
+    ...extras,
     origin,
   ].filter(Boolean))]
 }

@@ -841,6 +841,7 @@ import { connectWS, connected as wsConnected, onWS, disconnectWS } from './ws.js
 import {
   initPlayer, showFullscreenPlayer, playerNotice, clearPlayerNotice,
   setAutoMatchOnPlay, PLAYER_AUTO_MATCH_ON_PLAY_KEY, castDevicePickRequest,
+  resetPlaybackForAuthChange,
 } from './stores/player.js'
 import { checkForUpdate, hasUpdate } from './composables/useUpdateCheck.js'
 import { api } from './api.js'
@@ -928,7 +929,9 @@ function toggleSidebar() {
   sidebarCollapsed.value = !sidebarCollapsed.value
   try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed.value ? '1' : '0') } catch {}
 }
-const isPublicPage = computed(() => ['Login', 'ChangeDefaultAccount', 'AuthCallback'].includes(route.name))
+const isPublicPage = computed(() => (
+  ['Login', 'ChangeDefaultAccount', 'AuthCallback', 'AppAuthPassthrough'].includes(route.name)
+))
 /** 本地已有 token 时先出壳+骨架，不等 /api/auth 回来再闪一下空白 */
 const showAppShell = computed(() => (
   !isPublicPage.value
@@ -1610,6 +1613,58 @@ function toggleTheme() {
   persistTheme(theme.value === 'light' ? 'dark' : 'light')
 }
 
+function resetSessionScopedAppState() {
+  try { cancelSourceFallback() } catch {}
+  try { resetPlaybackForAuthChange() } catch {}
+  downgradePrompt.value = null
+  downgradeQueue.splice(0, downgradeQueue.length)
+  downloadSourcePrompt.value = null
+  downloadSourceQueue.splice(0, downloadSourceQueue.length)
+  existFilePrompt.value = null
+  existFileQueue.splice(0, existFileQueue.length)
+  resetLibraryUserData()
+}
+
+function initSessionScopedAppState() {
+  if (!getToken() || !isSessionValid.value) return
+  refreshPluginBootstrap({ force: true }).catch(() => {})
+  loadPendingDowngradePrompts()
+  loadPendingDownloadSourcePrompts()
+  loadPendingExistFilePrompts()
+  api.paths.list().then((res) => {
+    const needs = Boolean(res.setup?.needsPathConfig)
+    setupBannerIsContainer.value = Boolean(res.setup?.isContainer)
+    setupBanner.value = needs && !isSetupBannerDismissed()
+    if (!needs) {
+      try { sessionStorage.removeItem(SETUP_BANNER_DISMISS_KEY) } catch {}
+    }
+  }).catch(() => {})
+  api.settings.get().then((s) => {
+    if (s?.[THEME_KEY] || s?.[COLOR_SCHEME_KEY] || s?.[CUSTOM_COLOR_KEY]) {
+      const nextTheme = s?.[THEME_KEY] || theme.value
+      const nextColor = s?.[COLOR_SCHEME_KEY]
+      const nextCustom = s?.[CUSTOM_COLOR_KEY]
+      const sameTheme = !s?.[THEME_KEY] || nextTheme === theme.value
+      const sameColor = nextColor == null || nextColor === '' || String(nextColor) === String(colorScheme.value || '')
+      if (!(sameTheme && sameColor)) {
+        applyTheme(nextTheme, {
+          color: nextColor,
+          customHex: nextCustom,
+        })
+      }
+    }
+    if (s?.[LYRIC_PRESET_KEY] || s?.[LYRIC_TEXT_KEY] || s?.[LYRIC_HIGHLIGHT_KEY]) {
+      applyLyricColors({
+        preset: s?.[LYRIC_PRESET_KEY],
+        text: s?.[LYRIC_TEXT_KEY],
+        highlight: s?.[LYRIC_HIGHLIGHT_KEY],
+      })
+    }
+    applySourceFallbackMode(s?.[SOURCE_FALLBACK_MODE_KEY])
+    setAutoMatchOnPlay(s?.[PLAYER_AUTO_MATCH_ON_PLAY_KEY] === 'true')
+  }).catch(() => {})
+}
+
 async function handleLogout() {
   const name = currentUser.value?.displayName || currentUser.value?.username || ''
   const ok = await appConfirm({
@@ -1622,7 +1677,7 @@ async function handleLogout() {
   })
   if (!ok) return
   disconnectWS()
-  resetLibraryUserData()
+  resetSessionScopedAppState()
   await authLogout()
   router.replace('/login')
 }
@@ -1641,12 +1696,15 @@ watch([isAuthReady, isSessionValid], ([ready, valid]) => {
 
 watch(
   () => [isAuthReady.value, isSessionValid.value, currentUser.value?.id],
-  ([ready, valid, userId]) => {
+  ([ready, valid, userId], prev = []) => {
     if (!ready) return
+    const prevId = prev?.[2]
     if (valid && userId) {
+      if (prevId && prevId !== userId) resetSessionScopedAppState()
       initLibraryUserData(api, currentUser.value).catch(() => {})
       loadLibrarySongColumns(api).catch(() => {})
       loadLibraryHotUpdateSetting(api).catch(() => {})
+      initSessionScopedAppState()
     } else {
       resetLibraryUserData()
     }
@@ -1658,14 +1716,13 @@ onMounted(() => {
   initPlayer()
   prefetchMainTabs()
   ensurePluginUiSync()
-  refreshPluginBootstrap()
+  // 未登录不拉需鉴权 bootstrap；登录后由会话 watch 拉路径/设置等
+  if (getToken() && isSessionValid.value) {
+    refreshPluginBootstrap()
+  }
   offLibraryHotReload = initLibraryHotReload(api, { onWS })
   initDownloadBadge()
   checkForUpdate()
-  // 音源沙箱偶发故障只写服务端运行日志，不再对普通用户弹窗（用户也无法处理）
-  loadPendingDowngradePrompts()
-  loadPendingDownloadSourcePrompts()
-  loadPendingExistFilePrompts()
   document.addEventListener('pointerdown', onMobileMorePointerDown, true)
   offDowngradeWS = onWS('download:status', (d) => {
     if (d?.status === 'await_confirm' && d.downgradeOffer?.toQuality) {
@@ -1719,39 +1776,6 @@ onMounted(() => {
       })
     }
   })
-  api.paths.list().then((res) => {
-    const needs = Boolean(res.setup?.needsPathConfig)
-    setupBannerIsContainer.value = Boolean(res.setup?.isContainer)
-    setupBanner.value = needs && !isSetupBannerDismissed()
-    if (!needs) {
-      try { sessionStorage.removeItem(SETUP_BANNER_DISMISS_KEY) } catch {}
-    }
-  }).catch(() => {})
-  api.settings.get().then((s) => {
-    if (s?.[THEME_KEY] || s?.[COLOR_SCHEME_KEY] || s?.[CUSTOM_COLOR_KEY]) {
-      const nextTheme = s?.[THEME_KEY] || theme.value
-      const nextColor = s?.[COLOR_SCHEME_KEY]
-      const nextCustom = s?.[CUSTOM_COLOR_KEY]
-      // 与本地已应用主题一致时不重复写 DOM，避免开页闪一下
-      const sameTheme = !s?.[THEME_KEY] || nextTheme === theme.value
-      const sameColor = nextColor == null || nextColor === '' || String(nextColor) === String(colorScheme.value || '')
-      if (!(sameTheme && sameColor)) {
-        applyTheme(nextTheme, {
-          color: nextColor,
-          customHex: nextCustom,
-        })
-      }
-    }
-    if (s?.[LYRIC_PRESET_KEY] || s?.[LYRIC_TEXT_KEY] || s?.[LYRIC_HIGHLIGHT_KEY]) {
-      applyLyricColors({
-        preset: s?.[LYRIC_PRESET_KEY],
-        text: s?.[LYRIC_TEXT_KEY],
-        highlight: s?.[LYRIC_HIGHLIGHT_KEY],
-      })
-    }
-    applySourceFallbackMode(s?.[SOURCE_FALLBACK_MODE_KEY])
-    setAutoMatchOnPlay(s?.[PLAYER_AUTO_MATCH_ON_PLAY_KEY] === 'true')
-  }).catch(() => {})
 })
 
 onUnmounted(() => {

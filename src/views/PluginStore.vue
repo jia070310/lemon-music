@@ -101,11 +101,11 @@
               <a
                 v-if="p.zipUrl"
                 class="btn-ghost btn-sm linkish"
-                :href="p.zipUrl"
+                :href="p.zipUrlGithub ? p.zipUrl : (p.zipUrlOrigin || p.zipUrl)"
                 target="_blank"
                 rel="noopener"
                 :title="p.zipUrlOrigin || p.zipUrl"
-              >加速下载</a>
+              >{{ p.zipUrlGithub ? '加速下载' : '下载' }}</a>
             </template>
             <p v-else class="text-muted tip">仅管理员可安装</p>
           </div>
@@ -171,20 +171,6 @@
         </li>
       </ul>
     </section>
-
-    <ConfirmModal
-      :open="Boolean(uninstallTarget)"
-      title="卸载插件"
-      :message="uninstallTarget ? `确定卸载「${uninstallTarget.name}」？` : ''"
-      hint="预置插件不可卸载。卸载后需重新导入或从商店安装。"
-      confirm-text="卸载"
-      cancel-text="取消"
-      danger
-      :busy="Boolean(uninstallTarget && busyId === uninstallTarget.id)"
-      busy-text="卸载中…"
-      @cancel="closeUninstallConfirm"
-      @confirm="confirmUninstall"
-    />
   </div>
 </template>
 
@@ -195,7 +181,6 @@ import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
 import { loadPluginUi } from '../stores/pluginUi.js'
-import ConfirmModal from '../components/ConfirmModal.vue'
 
 defineOptions({ name: 'PluginStore' })
 
@@ -316,28 +301,14 @@ async function disableLocal(p) {
   await disable({ id: p.id, name: p.name })
 }
 
-const uninstallTarget = ref(null)
-
-function uninstall(p) {
-  if (!p || p.bundled) return
-  uninstallTarget.value = { id: p.id, name: p.name }
-}
-
-function closeUninstallConfirm() {
-  if (uninstallTarget.value && busyId.value === uninstallTarget.value.id) return
-  uninstallTarget.value = null
-}
-
-async function confirmUninstall() {
-  const p = uninstallTarget.value
-  if (!p) return
+async function uninstall(p) {
+  if (!confirm(`确定卸载「${p.name}」？预置插件不可卸载。`)) return
   busyId.value = p.id
   error.value = ''
   notice.value = ''
   try {
     await applyCatalog(await api.plugins.uninstall(p.id))
     notice.value = `已卸载「${p.name}」`
-    uninstallTarget.value = null
     await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, '卸载失败')

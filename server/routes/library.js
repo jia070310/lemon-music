@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
+import { requireAdmin } from '../middleware/auth.js'
 import {
   getMusicPaths,
   getMusicPathsForUser,
@@ -448,7 +449,7 @@ libraryRouter.get('/scan-settings', (_req, res) => {
   }
 })
 
-libraryRouter.put('/scan-settings', (req, res) => {
+libraryRouter.put('/scan-settings', requireAdmin, (req, res) => {
   try {
     const { autoMode, autoDirs, watchEnabled, watchIntervalSec } = req.body || {}
     const data = setLibraryScanSettings({ autoMode, autoDirs, watchEnabled, watchIntervalSec })
@@ -552,7 +553,7 @@ libraryRouter.get('/scan-status', (_req, res) => {
 })
 
 /** 启动本地情绪分析（SensMe 风格） */
-libraryRouter.post('/mood/analyze-start', async (req, res) => {
+libraryRouter.post('/mood/analyze-start', requireAdmin, async (req, res) => {
   try {
     const { assertFfmpegFeatureReady } = await import('../utils/apePlay.js')
     await assertFfmpegFeatureReady('进行情绪分析')
@@ -589,7 +590,7 @@ libraryRouter.post('/mood/analyze-start', async (req, res) => {
   }
 })
 
-libraryRouter.post('/mood/analyze-stop', (_req, res) => {
+libraryRouter.post('/mood/analyze-stop', requireAdmin, (_req, res) => {
   try {
     const mood = stopMoodAnalyzeJob()
     res.json({ ok: true, mood })
@@ -626,7 +627,7 @@ libraryRouter.get('/mood/ai-status', async (req, res) => {
 })
 
 /** 一键准备：便携 Python + venv + pip essentia + 模型（异步，前端轮询状态） */
-libraryRouter.post('/mood/ai-prepare', async (_req, res) => {
+libraryRouter.post('/mood/ai-prepare', requireAdmin, async (_req, res) => {
   try {
     // 异步跑向导，立刻返回当前进度；前端轮询 /mood/ai-prepare-status
     runMoodAiPrepareWizard().catch(() => {})
@@ -694,7 +695,12 @@ libraryRouter.post('/scan-batch', async (req, res) => {
     if (files.length > 100) {
       return res.status(400).json({ error: '单次最多扫描 100 个文件' })
     }
-    const data = await scanBatchAndCache(files)
+    const userId = req.user?.id
+    const allowed = files.filter((fp) => isAllowedMediaPath(fp, { userId }))
+    if (!allowed.length) {
+      return res.status(403).json({ error: '无权扫描这些文件' })
+    }
+    const data = await scanBatchAndCache(allowed)
     if (data?.length) bumpLibraryIndexRevision()
     res.json({ ok: true, data })
   } catch (e) {
@@ -1190,12 +1196,23 @@ libraryRouter.put('/user-data', (req, res) => {
  * body: { songs: [{ key?, id?, name, singer }] }
  * 返回: { matches: { [key]: { paths, path } } }
  */
-libraryRouter.post('/match-online', (req, res) => {
+libraryRouter.post('/match-online', async (req, res) => {
   try {
     const raw = Array.isArray(req.body?.songs) ? req.body.songs : []
     const songs = raw.slice(0, 120)
     const userId = req.user?.id || null
     const roots = getUserAccessibleRoots(userId)
+    // 单次请求只扫一遍索引，避免每曲 LIMIT 20000
+    let indexRows = null
+    try {
+      const { getDB } = await import('../db.js')
+      indexRows = getDB().prepare(`
+        SELECT file_path, title, artist FROM library_index
+        LIMIT 50000
+      `).all()
+    } catch {
+      indexRows = null
+    }
     const matches = {}
     for (let i = 0; i < songs.length; i++) {
       const song = songs[i] || {}
@@ -1205,7 +1222,7 @@ libraryRouter.post('/match-online', (req, res) => {
       const key = String(song.key || song.id || `${name}::${singer}::${i}`)
       const paths = findIndexedExistingForDownload(
         { name, singer },
-        { userId, roots },
+        { userId, roots, indexRows },
       )
       if (!paths.length) continue
       matches[key] = {
@@ -1332,7 +1349,7 @@ function safeBaseName(fileName) {
     .slice(0, 200) || 'untitled'
 }
 
-/** 目录目标：允许音乐库根的子目录或外部目录；禁止根目录/音乐库根/音乐库根的上层目录 */
+/** 目录目标：必须落在用户可访问根（音乐库/下载）之内；禁止文件系统根与库根上层 */
 function assertOrganizeTargetAllowed(targetDir, userId = null) {
   if (!targetDir || typeof targetDir !== 'string') {
     throw new Error('请填写整理的目标目录')
@@ -1342,6 +1359,18 @@ function assertOrganizeTargetAllowed(targetDir, userId = null) {
   if (resolved === fsRoot) {
     throw new Error('目标目录不能是文件系统根目录')
   }
+  const accessible = (userId ? getUserAccessibleRoots(userId) : getMusicPaths()).filter(Boolean)
+  const underAccessible = accessible.some((dir) => {
+    try {
+      const base = path.resolve(dir)
+      return resolved === base || resolved.startsWith(base.endsWith(path.sep) ? base : `${base}${path.sep}`)
+    } catch {
+      return false
+    }
+  })
+  if (!underAccessible) {
+    throw new Error('目标目录必须位于已配置的音乐库或下载目录内')
+  }
   const musicDirs = (userId ? getMusicPathsForUser(userId) : getMusicPaths()).filter(Boolean)
   for (const dir of musicDirs) {
     const base = path.resolve(dir)
@@ -1350,8 +1379,6 @@ function assertOrganizeTargetAllowed(targetDir, userId = null) {
       throw new Error('目标目录不能是音乐库目录的上层目录')
     }
   }
-  // 目标目录等于某音乐库根（含整理成功后自动加入音乐库的目标目录）是允许的：
-  // 整理是文件级移动，已在目标目录内的文件由 resolveOrganizeFiles/skip 单独判断（"已在目标目录内"），不会误整。
   return resolved
 }
 

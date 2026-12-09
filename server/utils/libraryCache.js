@@ -203,20 +203,26 @@ function scheduleFileBaseBackfill(db) {
   if (fileBaseBackfillStarted || !db) return
   fileBaseBackfillStarted = true
   const BATCH = 800
+  // 用 rowid 游标单调推进，避免「规范化结果不变」时同一批反复查出形成死循环
+  let cursor = 0
   const tick = () => {
     try {
-      // 空值，或仍带曲序号前缀的旧键，需重算
       const rows = db.prepare(`
-        SELECT file_path, file_base FROM library_index
-        WHERE file_base IS NULL OR file_base = ''
-           OR file_base GLOB '[0-9]. *'
-           OR file_base GLOB '[0-9][0-9]. *'
-           OR file_base GLOB '[0-9][0-9][0-9]. *'
-           OR file_base GLOB '[0-9] - *'
-           OR file_base GLOB '[0-9][0-9] - *'
+        SELECT rowid AS rid, file_path, file_base FROM library_index
+        WHERE rowid > ?
+          AND (
+            file_base IS NULL OR file_base = ''
+            OR file_base GLOB '[0-9]. *'
+            OR file_base GLOB '[0-9][0-9]. *'
+            OR file_base GLOB '[0-9][0-9][0-9]. *'
+            OR file_base GLOB '[0-9] - *'
+            OR file_base GLOB '[0-9][0-9] - *'
+          )
+        ORDER BY rowid
         LIMIT ${BATCH}
-      `).all()
+      `).all(cursor)
       if (!rows.length) return
+      cursor = Number(rows[rows.length - 1].rid) || cursor
       const upd = db.prepare('UPDATE library_index SET file_base = ? WHERE file_path = ?')
       const run = db.transaction((list) => {
         for (const r of list) {
@@ -286,7 +292,13 @@ export function findIndexedFilesByAudioBase(baseName, { userId = null, roots = n
  * 下载同名检测专用：多文件名候选 + 歌名/歌手身份匹配（覆盖「06. 歌手 - 歌名」等命名）。
  * @returns {string[]}
  */
-export function findIndexedExistingForDownload(task, { baseName = '', userId = null, roots = null } = {}) {
+export function findIndexedExistingForDownload(task, {
+  baseName = '',
+  userId = null,
+  roots = null,
+  /** 可选：单次请求复用的索引行，避免每曲全表扫描 */
+  indexRows = null,
+} = {}) {
   ensureLibraryCacheTable()
   const db = getDB()
   if (!db) return []
@@ -317,10 +329,12 @@ export function findIndexedExistingForDownload(task, { baseName = '', userId = n
   const wantArtist = String(task?.singer || task?.albumArtist || '').trim()
   if (wantTitle && wantArtist && normalizeSongTitle(wantTitle) && normalizeSongArtist(wantArtist)) {
     try {
-      const rows = db.prepare(`
-        SELECT file_path, title, artist FROM library_index
-        LIMIT 20000
-      `).all()
+      const rows = Array.isArray(indexRows)
+        ? indexRows
+        : db.prepare(`
+            SELECT file_path, title, artist FROM library_index
+            LIMIT 20000
+          `).all()
       const probe = { name: wantTitle, singer: wantArtist }
       const matched = []
       for (const row of rows || []) {

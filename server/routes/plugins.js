@@ -17,6 +17,7 @@ import {
   getOnlineCatalogWithLocal,
   installPluginFromOnline,
 } from '../plugin/onlineCatalog.js'
+import { assertPluginId } from '../plugin/pluginPaths.js'
 import { getPluginDir, getPluginHttpRouter } from '../plugin/httpRegistry.js'
 import { formatUserError } from '../utils/userError.js'
 
@@ -24,41 +25,60 @@ export const pluginsRouter = Router()
 
 /** 插件自挂 API：/api/plugins/ext/<pluginId>/... */
 pluginsRouter.use('/ext/:pluginId', (req, res, next) => {
-  const id = String(req.params.pluginId || '').trim()
+  let id
+  try {
+    id = assertPluginId(req.params.pluginId)
+  } catch {
+    return res.status(400).json({ error: '非法插件 id', code: 'INVALID_PLUGIN_ID' })
+  }
   const router = getPluginHttpRouter(id)
   if (!router) return res.status(404).json({ error: '插件未提供接口或未启用', code: 'PLUGIN_HTTP_MISSING' })
   return router(req, res, next)
 })
 
 /**
- * 插件前端静态资源：/api/plugins/assets/<pluginId>/<relpath>
- * entry 相对插件根目录（如 web/mv-page.js）；也兼容只写 web/ 下文件名（mv-page.js）
+ * 插件前端静态资源：仅允许 web/ 子目录内的文件（免鉴权供 dynamic import）。
+ * 兼容 entry 写成 web/xxx.js 或仅 xxx.js。
  */
 export function sendPluginAsset(req, res) {
-  const id = String(req.params.pluginId || '').trim()
+  let id
+  try {
+    id = assertPluginId(req.params.pluginId)
+  } catch {
+    return res.status(400).json({ error: '非法插件 id' })
+  }
   const dir = getPluginDir(id)
   if (!dir) return res.status(404).json({ error: '插件资源不可用' })
-  const root = path.resolve(dir)
+  let webRoot
+  try {
+    webRoot = fs.realpathSync(path.join(dir, 'web'))
+  } catch {
+    return res.status(404).json({ error: '插件前端资源目录不存在' })
+  }
   const rawRel = req.params.relPath ?? req.params[0] ?? ''
-  const rel = (Array.isArray(rawRel) ? rawRel.join('/') : String(rawRel)).replace(/^\/+/, '')
-  if (!rel || rel.includes('..') || path.isAbsolute(rel)) {
+  let rel = (Array.isArray(rawRel) ? rawRel.join('/') : String(rawRel)).replace(/^\/+/, '')
+  if (rel.startsWith('web/')) rel = rel.slice(4)
+  if (!rel || rel.includes('..') || path.isAbsolute(rel) || rel.includes('\\')) {
     return res.status(400).json({ error: '非法路径' })
   }
-  const candidates = [
-    path.resolve(root, rel),
-    path.resolve(root, 'web', rel),
-  ]
-  let filePath = ''
-  for (const cand of candidates) {
-    if (cand !== root && !cand.startsWith(root + path.sep)) continue
-    try {
-      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        filePath = cand
-        break
-      }
-    } catch {}
+  const cand = path.resolve(webRoot, rel)
+  const prefix = webRoot.endsWith(path.sep) ? webRoot : `${webRoot}${path.sep}`
+  if (cand !== webRoot && !cand.startsWith(prefix)) {
+    return res.status(400).json({ error: '非法路径' })
   }
-  if (!filePath) return res.status(404).json({ error: '资源不存在' })
+  let filePath = ''
+  try {
+    const st = fs.lstatSync(cand)
+    if (st.isSymbolicLink()) return res.status(403).json({ error: '禁止符号链接资源' })
+    if (!st.isFile()) return res.status(404).json({ error: '资源不存在' })
+    const real = fs.realpathSync(cand)
+    if (real !== webRoot && !real.startsWith(prefix)) {
+      return res.status(403).json({ error: '资源越界' })
+    }
+    filePath = real
+  } catch {
+    return res.status(404).json({ error: '资源不存在' })
+  }
   res.setHeader('Cache-Control', 'no-cache')
   if (filePath.endsWith('.js')) res.type('application/javascript')
   else if (filePath.endsWith('.css')) res.type('text/css')

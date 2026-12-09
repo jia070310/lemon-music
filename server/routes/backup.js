@@ -18,7 +18,8 @@ export const backupRouter = Router()
 
 backupRouter.get('/export', (req, res) => {
   try {
-    const payload = buildUserBackupPayload(req.user, { includeSources: true })
+    const includeSources = req.user?.role === 'admin'
+    const payload = buildUserBackupPayload(req.user, { includeSources })
     res.json({ ok: true, data: payload })
   } catch (e) {
     res.status(500).json({ error: e.message })

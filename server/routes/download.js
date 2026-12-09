@@ -79,6 +79,7 @@ import {
   isDownloadAllowedForUser,
   downloadForbiddenPayload,
 } from '../utils/downloadPermission.js'
+import { requireOnlineDownloadCapability } from '../plugin/guards.js'
 
 export const downloadRouter = Router()
 
@@ -87,6 +88,12 @@ downloadRouter.use((req, res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
   if (isDownloadAllowedForUser(req.user)) return next()
   return res.status(403).json(downloadForbiddenPayload())
+})
+
+/** 网络下载依赖在线音源能力 */
+downloadRouter.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+  return requireOnlineDownloadCapability()(req, res, next)
 })
 
 const activeDownloads = new Map()
@@ -392,13 +399,13 @@ downloadRouter.post('/resume/:id', (req, res) => {
 })
 
 downloadRouter.post('/pause-all', (req, res) => {
-  const ids = normalizeTaskIds(req.body?.ids)
+  const ids = filterTaskIdsForUser(req.user, normalizeTaskIds(req.body?.ids))
   const count = pauseTasks(ids)
   res.json({ ok: true, count })
 })
 
 downloadRouter.post('/resume-all', (req, res) => {
-  const ids = normalizeTaskIds(req.body?.ids)
+  const ids = filterTaskIdsForUser(req.user, normalizeTaskIds(req.body?.ids))
   const count = resumeTasks(ids)
   res.json({ ok: true, count })
 })
@@ -580,7 +587,7 @@ downloadRouter.delete('/:id', (req, res) => {
 /** 移出下载列表，不删除已下载文件 */
 downloadRouter.post('/dismiss', (req, res) => {
   try {
-    const ids = normalizeTaskIds(req.body?.ids)
+    const ids = filterTaskIdsForUser(req.user, normalizeTaskIds(req.body?.ids))
     if (!ids?.length) return res.status(400).json({ error: '请选择要清理的任务' })
     const count = dismissDownloadTasks(ids)
     res.json({ ok: true, count })
@@ -614,6 +621,13 @@ function normalizeTaskIds(ids) {
   return ids.map(id => String(id)).filter(Boolean)
 }
 
+/** 批量操作仅作用于当前用户可见任务；未传 ids 时对可见范围内全部生效 */
+function filterTaskIdsForUser(user, ids) {
+  const allowed = new Set(listTasksQuery(user).map((r) => String(r.id)))
+  if (!ids?.length) return [...allowed]
+  return ids.filter((id) => allowed.has(String(id)))
+}
+
 function dismissDownloadTask(id) {
   return removeDownloadTask(id, { deleteFile: false })
 }
@@ -639,6 +653,7 @@ function removeDownloadTask(id, { deleteFile = false } = {}) {
 
   const row = getDB().prepare('SELECT * FROM download_tasks WHERE id = ?').get(taskId)
   if (!row) throw new Error('任务不存在')
+  const ownerId = row.user_id || null
 
   if (deleteFile) {
     const settings = taskSettings(row)
@@ -646,7 +661,8 @@ function removeDownloadTask(id, { deleteFile = false } = {}) {
     cleanupTaskDownloadArtifacts(row, meta, settings)
   }
   getDB().prepare('DELETE FROM download_tasks WHERE id = ?').run(taskId)
-  dlBroadcast('download:removed', { id: taskId })
+  // 删除前已取 user_id，避免广播回落成全站推送
+  dlBroadcast('download:removed', { id: taskId }, ownerId)
   return true
 }
 
@@ -689,9 +705,10 @@ function pauseTask(id) {
 }
 
 function pauseTasks(ids = null) {
-  const rows = ids?.length
-    ? getDB().prepare(`SELECT id FROM download_tasks WHERE id IN (${ids.map(() => '?').join(',')}) AND status IN ('waiting', 'downloading')`).all(...ids)
-    : getDB().prepare("SELECT id FROM download_tasks WHERE status IN ('waiting', 'downloading')").all()
+  if (!ids?.length) return 0
+  const rows = getDB().prepare(
+    `SELECT id FROM download_tasks WHERE id IN (${ids.map(() => '?').join(',')}) AND status IN ('waiting', 'downloading')`,
+  ).all(...ids)
   let count = 0
   for (const row of rows) {
     if (pauseTask(row.id)) count++
@@ -821,9 +838,10 @@ function resumeTask(id) {
 }
 
 function resumeTasks(ids = null) {
-  const rows = ids?.length
-    ? getDB().prepare(`SELECT id FROM download_tasks WHERE id IN (${ids.map(() => '?').join(',')}) AND status = 'paused'`).all(...ids)
-    : getDB().prepare("SELECT id FROM download_tasks WHERE status = 'paused'").all()
+  if (!ids?.length) return 0
+  const rows = getDB().prepare(
+    `SELECT id FROM download_tasks WHERE id IN (${ids.map(() => '?').join(',')}) AND status = 'paused'`,
+  ).all(...ids)
   let count = 0
   for (const row of rows) {
     // 批量续传：只改状态，最后统一泵一次，避免每条都 processQueue 重入
@@ -1227,10 +1245,22 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
     }
     if (!append) safeUnlink(partPath)
     writer = fs.createWriteStream(partPath, append ? { flags: 'a' } : undefined)
+    writer.on('error', (err) => {
+      try { stream.destroy(err) } catch {}
+    })
   }
 
   if (existing <= 0) openWriter(false)
   else openWriter(true)
+
+  const onAbort = () => {
+    try { stream.destroy() } catch {}
+    try { writer?.destroy() } catch {}
+  }
+  if (abort?.signal) {
+    if (abort.signal.aborted) onAbort()
+    else abort.signal.addEventListener('abort', onAbort, { once: true })
+  }
 
   stream.on('header', (code, respHeaders) => {
     if (code && code >= 400) {
@@ -1322,7 +1352,17 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
         lastDataAt = Date.now()
         downloaded += chunk.length
         try {
-          if (writer && !writer.destroyed) writer.write(chunk)
+          if (!writer || writer.destroyed) {
+            finish(new Error('写入流已关闭'))
+            return
+          }
+          const ok = writer.write(chunk)
+          if (!ok) {
+            stream.pause()
+            writer.once('drain', () => {
+              try { stream.resume() } catch {}
+            })
+          }
         } catch (e) {
           finish(e)
           return
@@ -1350,12 +1390,19 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
         err.code = 'ETIMEDOUT'
         finish(err)
       })
+      writer?.on('error', (err) => {
+        try { stream.destroy(err) } catch {}
+        finish(err)
+      })
     })
   } catch (e) {
     try { writer?.destroy() } catch {}
+    try { stream.destroy() } catch {}
     // 可重试的网络错误保留 .part，下次同路径可 Range 续传
     if (!isRetryableDownloadError(e)) safeUnlink(partPath)
     throw e
+  } finally {
+    try { abort?.signal?.removeEventListener?.('abort', onAbort) } catch {}
   }
 }
 
