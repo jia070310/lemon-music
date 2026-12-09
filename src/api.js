@@ -902,6 +902,24 @@ export const api = {
     online: (opts = {}) => request(`/plugins/online${opts.refresh ? '?refresh=1' : ''}`, {
       timeout: 45000,
     }),
+    storeCatalog: () => request('/plugins/store-catalog'),
+    addStoreCatalog: (payload) => request('/plugins/store-catalog', {
+      method: 'POST',
+      body: payload || {},
+      timeout: 60000,
+    }),
+    setActiveStoreCatalog: (id) => request('/plugins/store-catalog/active', {
+      method: 'PUT',
+      body: { id },
+    }),
+    updateStoreCatalog: (id, payload) => request(`/plugins/store-catalog/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: payload || {},
+      timeout: 60000,
+    }),
+    removeStoreCatalog: (id) => request(`/plugins/store-catalog/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
     installOnline: (payload) => request('/plugins/install-online', {
       method: 'POST',
       body: payload,

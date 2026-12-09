@@ -14,8 +14,13 @@ import {
   uninstallPlugin,
 } from '../plugin/pluginStore.js'
 import {
+  addPluginStoreCatalog,
   getOnlineCatalogWithLocal,
+  getPluginStoreCatalogInfo,
   installPluginFromOnline,
+  removePluginStoreCatalog,
+  setActivePluginStoreCatalog,
+  updatePluginStoreCatalog,
 } from '../plugin/onlineCatalog.js'
 import { assertPluginId } from '../plugin/pluginPaths.js'
 import { getPluginDir, getPluginHttpRouter } from '../plugin/httpRegistry.js'
@@ -111,7 +116,7 @@ pluginsRouter.get('/bootstrap', (_req, res) => {
   }
 })
 
-/** GitHub 托管的在线插件目录 */
+/** 在线插件目录（默认官方仓库 catalog.json，可换成第三方商店地址） */
 pluginsRouter.get('/online', async (req, res) => {
   try {
     const force = String(req.query?.refresh || req.query?.force || '') === '1'
@@ -123,6 +128,80 @@ pluginsRouter.get('/online', async (req, res) => {
       error: formatUserError(e, '获取在线插件列表失败'),
       code: e?.code || 'CATALOG_FETCH_FAILED',
       details: e?.details,
+    })
+  }
+})
+
+/** 商店列表（官方固定 + 可添加的第三方） */
+pluginsRouter.get('/store-catalog', (_req, res) => {
+  try {
+    res.json({ ok: true, data: getPluginStoreCatalogInfo() })
+  } catch (e) {
+    res.status(500).json({ error: formatUserError(e, '读取商店列表失败') })
+  }
+})
+
+/** 添加第三方商店并切换过去（先拉取校验 catalog.json 规范） */
+pluginsRouter.post('/store-catalog', requireAdmin, async (req, res) => {
+  try {
+    const data = await addPluginStoreCatalog({
+      name: req.body?.name,
+      url: req.body?.url ?? req.body?.storeUrl,
+    })
+    res.json({ ok: true, data })
+  } catch (e) {
+    const code = e?.code || 'INVALID_STORE_URL'
+    const status = code === 'STORE_FETCH_FAILED' ? 502 : 400
+    res.status(status).json({
+      error: formatUserError(e, '添加商店失败'),
+      code,
+      details: e?.details,
+    })
+  }
+})
+
+/** 切换当前商店 */
+pluginsRouter.put('/store-catalog/active', requireAdmin, (req, res) => {
+  try {
+    const data = setActivePluginStoreCatalog(req.body?.id ?? req.body?.activeId)
+    res.json({ ok: true, data })
+  } catch (e) {
+    res.status(400).json({
+      error: formatUserError(e, '切换商店失败'),
+      code: e?.code || 'STORE_NOT_FOUND',
+    })
+  }
+})
+
+/** 修改第三方商店（官方不可改；改地址时重新校验目录） */
+pluginsRouter.put('/store-catalog/:id', requireAdmin, async (req, res) => {
+  try {
+    const data = await updatePluginStoreCatalog(req.params.id, {
+      name: req.body?.name,
+      url: req.body?.url ?? req.body?.storeUrl,
+    })
+    res.json({ ok: true, data })
+  } catch (e) {
+    const code = e?.code || 'INVALID_STORE_URL'
+    const status = code === 'STORE_NOT_FOUND' ? 404 : code === 'STORE_FETCH_FAILED' ? 502 : 400
+    res.status(status).json({
+      error: formatUserError(e, '修改商店失败'),
+      code,
+      details: e?.details,
+    })
+  }
+})
+
+/** 删除第三方商店（官方不可删） */
+pluginsRouter.delete('/store-catalog/:id', requireAdmin, (req, res) => {
+  try {
+    const data = removePluginStoreCatalog(req.params.id)
+    res.json({ ok: true, data })
+  } catch (e) {
+    const code = e?.code || 'STORE_NOT_FOUND'
+    res.status(code === 'STORE_NOT_FOUND' ? 404 : 400).json({
+      error: formatUserError(e, '删除商店失败'),
+      code,
     })
   }
 })

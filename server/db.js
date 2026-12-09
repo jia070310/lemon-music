@@ -140,7 +140,7 @@ export function initDB(configPath) {
     'source.active': '[]',
     'source.fault': '',
     'player.coverStyle': 'disc',
-    'player.visualizer': 'true',
+    'player.visualizer': 'false',
     'player.visualizerStyle': 'classic',
     'player.playQuality': 'original',
     'ui.theme': 'dark',

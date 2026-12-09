@@ -17,7 +17,13 @@ import {
 import { isAllowedMediaPath, mapToContainerPath } from '../utils/filePaths.js'
 import { formatUserError } from '../utils/userError.js'
 import { logRuntime } from '../utils/runtimeLog.js'
-import { buildPlayUrlCacheKey, getCachedPlayUrl, getOrFetchPlayUrl, clearCachedPlayUrl } from '../utils/playUrlCache.js'
+import {
+  buildPlayUrlCacheKey,
+  getCachedPlayUrl,
+  getOrFetchPlayUrl,
+  clearCachedPlayUrl,
+  playUrlTtlForSource,
+} from '../utils/playUrlCache.js'
 import { createLimiter, withTimeout } from '../utils/asyncLimit.js'
 import { getDB } from '../db.js'
 import { buildSourceFallbackOffer, buildSourceInfoPayload, getSourceFallbackMode } from '../utils/sourceFallback.js'
@@ -134,8 +140,33 @@ function wrapPlayUrl(url, source, cacheKey = '') {
   if (!url || url.startsWith('/api/play/') || url.startsWith('/api/v1/play/')) return url
   if (!/^https?:\/\//i.test(url)) return url
   const base = `/api/play/proxy?url=${encodeURIComponent(url)}&source=${encodeURIComponent(source || '')}`
-  // 带上服务端取链缓存键：代理失败时可精确失效，避免把死链继续复用 8 分钟
+  // 带上服务端取链缓存键：代理失败时可精确失效，避免把死链继续复用
   return cacheKey ? `${base}&ck=${encodeURIComponent(cacheKey)}` : base
+}
+
+/**
+ * 对齐 lxserver：直连排第一（HTTPS CDN）；失败由前端自动切代理。
+ * HTTP / 电台 / 播客仍走同源代理（混合内容与特殊头）。
+ */
+function canPreferDirectPlay(rawUrl, source = '') {
+  const s = String(source || '').toLowerCase().trim()
+  if (s === 'radio' || s === 'podcast') return false
+  return /^https:\/\//i.test(String(rawUrl || '').trim())
+}
+
+/** @returns {{ rel: string, extra: object }} */
+function buildOnlinePlayDelivery(rawUrl, source, cacheKey = '', extra = {}) {
+  const proxyRel = wrapPlayUrl(rawUrl, source, cacheKey)
+  const preferDirect = canPreferDirectPlay(rawUrl, source)
+  return {
+    rel: preferDirect ? rawUrl : proxyRel,
+    extra: {
+      ...extra,
+      directUrl: rawUrl,
+      proxyUrl: proxyRel,
+      playMode: preferDirect ? 'direct' : 'proxy',
+    },
+  }
 }
 
 function httpError(status, message, extra = {}) {
@@ -244,14 +275,14 @@ export async function resolvePlayStreamRel(req) {
   const bypassCache = Boolean(refresh)
     || (Array.isArray(skipSourceIds) && skipSourceIds.length > 0)
   if (refresh) clearCachedPlayUrl(cacheKey)
-  const cached = bypassCache ? null : getCachedPlayUrl(cacheKey)
-  if (cached) {
-    return { rel: cached, extra: { cached: true } }
+  const cachedRaw = bypassCache ? null : getCachedPlayUrl(cacheKey)
+  if (cachedRaw) {
+    return buildOnlinePlayDelivery(cachedRaw, source, cacheKey, { cached: true })
   }
 
   let wrappedSourceInfo = null
   const allowedSourceIds = getStoredActiveSourceIds(req.user?.id)
-  const wrapped = await playUrlLimiter(() => getOrFetchPlayUrl(cacheKey, async () => {
+  const rawCdnUrl = await playUrlLimiter(() => getOrFetchPlayUrl(cacheKey, async () => {
     const result = await withTimeout(
       requestSourceWithMeta(source, 'musicUrl', {
         type,
@@ -270,13 +301,16 @@ export async function resolvePlayStreamRel(req) {
     const url = extractMusicUrl(result.data)
     if (!url) throw new Error('获取播放链接失败')
     wrappedSourceInfo = buildSourceInfoPayload(result)
-    return wrapPlayUrl(url, source, cacheKey)
-  }))
+    // 缓存原始 CDN 直链；每次按需包装代理 / 直连
+    return url
+  }, { ttlMs: playUrlTtlForSource(source) }))
 
-  return {
-    rel: wrapped,
-    extra: wrappedSourceInfo ? { sourceInfo: wrappedSourceInfo } : {},
-  }
+  return buildOnlinePlayDelivery(
+    rawCdnUrl,
+    source,
+    cacheKey,
+    wrappedSourceInfo ? { sourceInfo: wrappedSourceInfo } : {},
+  )
 }
 
 const LIBRARY_TRACK_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -385,10 +419,21 @@ playRouter.post('/ticket', (req, res) => {
 playRouter.post('/url', async (req, res) => {
   try {
     const { rel, extra } = await resolvePlayStreamRel(req)
+    const extras = extra && typeof extra === 'object' ? { ...extra } : {}
+    const signMaybe = (u) => {
+      const s = String(u || '').trim()
+      if (!s) return ''
+      // 外链 CDN 直连不签本站票；同源代理 / 本地流才签
+      if (/^https?:\/\//i.test(s) && !s.startsWith('/')) return s
+      return signPlayStreamUrl(s, req)
+    }
+    if (extras.proxyUrl) extras.proxyUrl = signMaybe(extras.proxyUrl)
+    if (extras.directUrl) extras.directUrl = signMaybe(extras.directUrl)
     res.json({
       ok: true,
-      url: signPlayStreamUrl(rel, req),
-      ...(extra || {}),
+      url: signMaybe(rel),
+      playMode: extras.playMode || (/^https?:\/\//i.test(String(rel || '')) ? 'direct' : 'proxy'),
+      ...extras,
     })
   } catch (e) {
     const offer = buildSourceFallbackOffer(e)
@@ -859,7 +904,47 @@ const PLAY_PROXY_RESPONSE_TIMEOUT_MS = 15000
 // 网络曲（尤其 FLAC）常边播边拉数分钟；30s 会把流掐断 → 浏览器卡顿几秒再 Range 续传，一首歌停好几次。
 // 与 download / Subsonic 在线流一致：0 = 不限制总传输时长。
 const PLAY_PROXY_READ_TIMEOUT_MS = 0
+const PLAY_PROXY_MAX_REDIRECTS = 4
 const NON_AUDIO_CONTENT_TYPE_RE = /^(text\/html|text\/plain|application\/json|application\/xml|text\/xml)$/i
+
+/**
+ * 手动跟随有限次公网跳转（每跳 SSRF 校验），对齐浏览器直连行为。
+ * 仍用 follow_max:0 拉最终流，避免自动跳进内网。
+ */
+async function resolvePlayProxyRedirects(startUrl, headers = {}) {
+  let current = (await assertPlayRemoteUrl(startUrl)).href
+  for (let hop = 0; hop < PLAY_PROXY_MAX_REDIRECTS; hop += 1) {
+    let res
+    try {
+      res = await needle('get', current, {
+        follow_max: 0,
+        headers: {
+          ...headers,
+          Range: 'bytes=0-0',
+        },
+        parse_response: false,
+        open_timeout: Math.min(PLAY_PROXY_OPEN_TIMEOUT_MS, 5000),
+        response_timeout: Math.min(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 8000),
+        read_timeout: 8000,
+      })
+    } catch {
+      break
+    }
+    const code = Number(res.statusCode) || 0
+    if (code >= 300 && code < 400) {
+      const loc = String(res.headers?.location || '').trim()
+      if (!loc) break
+      try {
+        current = (await assertPlayRemoteUrl(new URL(loc, current).href)).href
+        continue
+      } catch {
+        break
+      }
+    }
+    break
+  }
+  return current
+}
 
 /** 上游返回 HTML/JSON 等错误页时视为不可播放，避免把错误页 pipe 给播放器 */
 function isNonAudioContentType(contentType) {
@@ -926,6 +1011,17 @@ async function playProxyHandler(req, res) {
     }
     : (req.headers.range ? { Range: req.headers.range } : {})
   const headers = buildMusicCdnHeaders(isLiveRadio ? '' : source, extraHeaders)
+
+  // 点播：先安全解开 CDN 302（每跳校验公网），再流式拉取；直播不预跟跳
+  if (!isLiveRadio) {
+    try {
+      const probeHeaders = { ...headers }
+      delete probeHeaders.Range
+      validatedUrl = await resolvePlayProxyRedirects(validatedUrl, probeHeaders)
+    } catch {
+      /* 跟跳失败仍用原 URL 尝试 */
+    }
+  }
 
   // 直播：首包更慢常见，拉长开连/响应超时；read_timeout 仍为 0（无限流）
   // follow_max:0 — 禁止自动跳转到未校验的内网地址（SSRF）

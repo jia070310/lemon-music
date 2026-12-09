@@ -3,6 +3,7 @@ import os from 'os'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import needle from 'needle'
+import { getDB } from '../db.js'
 import {
   buildGithubAccelerateUrls,
   isGithubOriginUrl,
@@ -15,28 +16,400 @@ const LOCAL_CATALOG = path.resolve(__dirname, '../../plugin-packs/catalog.json')
 
 const REPO = 'jia070310/lemon-music'
 const BRANCH = 'main'
-const CATALOG_RAW = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/plugin-packs/catalog.json`
+/** 官方默认商店目录（仓库 plugin-packs/catalog.json） */
+export const DEFAULT_STORE_CATALOG_URL =
+  `https://raw.githubusercontent.com/${REPO}/${BRANCH}/plugin-packs/catalog.json`
+export const OFFICIAL_STORE_ID = 'official'
 const CATALOG_GITHUB = `https://github.com/${REPO}/raw/${BRANCH}/plugin-packs/catalog.json`
+/** 多商店配置；兼容旧单地址 key */
+const STORE_LIST_SETTING_KEY = 'plugins.storeCatalogs'
+const STORE_URL_LEGACY_KEY = 'plugins.storeCatalogUrl'
 
 const CACHE_TTL_MS = 10 * 60 * 1000
-/** @type {{ at: number, data: object, source: string } | null} */
+/** @type {{ at: number, data: object, source: string, storeUrl: string } | null} */
 let cache = null
 
-function catalogCandidateUrls() {
-  // 先加速代理 / 直连；jsDelivr 带 cache-bust，避免一直吃到空目录旧缓存
-  const bust = `v=${Date.now()}`
-  const jsdelivr = rawToJsdelivrUrls(CATALOG_RAW).map((u) => `${u}${u.includes('?') ? '&' : '?'}${bust}`)
-  const proxies = buildGithubAccelerateUrls(CATALOG_RAW).slice(0, 6)
+/** 手动刷新时清掉内存缓存，避免一直返回旧目录 */
+export function clearOnlineCatalogCache() {
+  cache = null
+}
+
+/**
+ * 规范化商店 catalog 地址：
+ * - 解开 gh-proxy 套娃，避免把代理链当源站再套一层
+ * - GitHub blob 页 → raw
+ * - 其它 http(s) 原样（拉取时不加速）
+ */
+export function normalizeStoreCatalogUrl(input) {
+  let u = String(input || '').trim()
+  if (!u) return ''
+  const proxied = u.match(
+    /^https?:\/\/[^/]+\/(https?:\/\/(?:raw\.githubusercontent\.com|github\.com|objects\.githubusercontent\.com)\/.+)$/i,
+  )
+  if (proxied) u = proxied[1]
+  u = u.replace(
+    /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i,
+    'https://raw.githubusercontent.com/$1/$2/$3',
+  )
+  return u
+}
+
+function assertHttpUrl(url, label = '地址') {
+  const u = normalizeStoreCatalogUrl(url)
+  if (!u || !/^https?:\/\//i.test(u)) {
+    throw Object.assign(new Error(`${label}须为 http(s) 链接`), { code: 'INVALID_STORE_URL' })
+  }
+  if (u.length > 2000) {
+    throw Object.assign(new Error(`${label}过长`), { code: 'INVALID_STORE_URL' })
+  }
+  return u
+}
+
+function newStoreId() {
+  return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+}
+
+function officialStoreEntry() {
+  return {
+    id: OFFICIAL_STORE_ID,
+    name: '官方商店',
+    url: DEFAULT_STORE_CATALOG_URL,
+    builtin: true,
+    github: true,
+  }
+}
+
+function withStoreFlags(entry) {
+  if (!entry) return entry
+  const url = normalizeStoreCatalogUrl(entry.url)
+  return {
+    ...entry,
+    url,
+    github: isGithubOriginUrl(url),
+  }
+}
+
+function writeSetting(key, value) {
+  getDB().prepare(`
+    INSERT INTO settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(key, value)
+}
+
+function deleteSetting(key) {
+  getDB().prepare('DELETE FROM settings WHERE key = ?').run(key)
+}
+
+function readSetting(key) {
+  try {
+    return getDB().prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value || ''
+  } catch {
+    return ''
+  }
+}
+
+function sanitizeCustomStore(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = String(raw.id || '').trim()
+  if (!id || id === OFFICIAL_STORE_ID) return null
+  const url = normalizeStoreCatalogUrl(raw.url)
+  if (!url || !/^https?:\/\//i.test(url)) return null
+  const name = String(raw.name || '').trim().slice(0, 64) || '第三方商店'
+  return withStoreFlags({ id, name, url, builtin: false })
+}
+
+function readStoreState() {
+  const official = officialStoreEntry()
+  let activeId = OFFICIAL_STORE_ID
+  let customs = []
+
+  const rawList = readSetting(STORE_LIST_SETTING_KEY)
+  if (rawList) {
+    try {
+      const parsed = JSON.parse(rawList)
+      const list = Array.isArray(parsed?.stores) ? parsed.stores : []
+      customs = list.map(sanitizeCustomStore).filter(Boolean)
+      const want = String(parsed?.activeId || '').trim()
+      if (want === OFFICIAL_STORE_ID || customs.some((s) => s.id === want)) activeId = want
+    } catch {
+      /* ignore */
+    }
+  } else {
+    // 兼容旧版单地址配置
+    const legacy = normalizeStoreCatalogUrl(readSetting(STORE_URL_LEGACY_KEY))
+    if (legacy && legacy !== DEFAULT_STORE_CATALOG_URL) {
+      const migrated = {
+        id: newStoreId(),
+        name: '第三方商店',
+        url: legacy,
+        builtin: false,
+      }
+      customs = [migrated]
+      activeId = migrated.id
+      try {
+        writeStoreState({ activeId, customs })
+        deleteSetting(STORE_URL_LEGACY_KEY)
+      } catch {
+        /* db 未就绪时仅内存迁移 */
+      }
+    }
+  }
+
+  const stores = [withStoreFlags(official), ...customs.map(withStoreFlags)]
+  const active = stores.find((s) => s.id === activeId) || stores[0]
+  return { activeId: active.id, stores, customs }
+}
+
+function writeStoreState({ activeId, customs }) {
+  const payload = {
+    activeId: activeId || OFFICIAL_STORE_ID,
+    stores: (customs || []).map((s) => ({
+      id: s.id,
+      name: s.name,
+      url: s.url,
+    })),
+  }
+  writeSetting(STORE_LIST_SETTING_KEY, JSON.stringify(payload))
+  clearOnlineCatalogCache()
+}
+
+/** 商店列表 + 当前激活项（官方始终存在且不可改删） */
+export function getPluginStoreCatalogInfo() {
+  const { activeId, stores } = readStoreState()
+  const active = stores.find((s) => s.id === activeId) || stores[0]
+  const custom = active.id !== OFFICIAL_STORE_ID
+  return {
+    activeId: active.id,
+    url: active.url,
+    name: active.name,
+    custom,
+    defaultUrl: DEFAULT_STORE_CATALOG_URL,
+    stores,
+  }
+}
+
+/**
+ * 校验商店 catalog.json 是否规范：根对象含 plugins 数组即可（允许空）。
+ * @param {any} raw
+ * @param {string} [source]
+ */
+export function validateStoreCatalogSchema(raw, source = '') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw Object.assign(new Error('目录须为 JSON 对象（与官方 catalog.json 同结构）'), {
+      code: 'STORE_CATALOG_INVALID',
+    })
+  }
+  if (!Array.isArray(raw.plugins)) {
+    throw Object.assign(new Error('缺少 plugins 数组'), {
+      code: 'STORE_CATALOG_INVALID',
+    })
+  }
+
+  const data = normalizeCatalog(raw)
+  data.source = source
+  return {
+    data,
+    validCount: data.plugins.length,
+    totalCount: raw.plugins.length,
+    issues: [],
+    updatedAt: String(raw.updatedAt || '').trim(),
+  }
+}
+
+/** 拉取并校验商店目录（GitHub 走加速，其它直连） */
+export async function fetchAndValidateStoreCatalog(storeUrl) {
+  const primary = assertHttpUrl(storeUrl, '商店地址')
+  const urls = catalogCandidateUrls(primary).slice(0, 5)
+  const errors = []
+  for (const url of urls) {
+    try {
+      const raw = await fetchJson(url, 12000)
+      return validateStoreCatalogSchema(raw, url)
+    } catch (e) {
+      if (e?.code === 'STORE_CATALOG_INVALID') throw e
+      errors.push(`${url}: ${e?.message || e}`)
+    }
+  }
+  throw Object.assign(
+    new Error('无法拉取商店目录（网络失败、地址无效或非 JSON）'),
+    { code: 'STORE_FETCH_FAILED', details: errors.slice(0, 4) },
+  )
+}
+
+/** @param {{ name?: string, url: string }} payload */
+export async function addPluginStoreCatalog(payload = {}) {
+  const url = assertHttpUrl(payload.url, '商店地址')
+  if (url === DEFAULT_STORE_CATALOG_URL) {
+    throw Object.assign(new Error('该地址已是官方商店'), { code: 'STORE_DUPLICATE' })
+  }
+  const { customs } = readStoreState()
+  if (customs.some((s) => s.url === url)) {
+    throw Object.assign(new Error('该商店地址已存在'), { code: 'STORE_DUPLICATE' })
+  }
+  if (customs.length >= 20) {
+    throw Object.assign(new Error('最多添加 20 个第三方商店'), { code: 'STORE_LIMIT' })
+  }
+
+  const checked = await fetchAndValidateStoreCatalog(url)
+  const entry = {
+    id: newStoreId(),
+    name: String(payload.name || '').trim().slice(0, 64) || '第三方商店',
+    url,
+    builtin: false,
+  }
+  const nextCustoms = [...customs, entry]
+  writeStoreState({ activeId: entry.id, customs: nextCustoms })
+  const info = getPluginStoreCatalogInfo()
+  return {
+    ...info,
+    validation: {
+      ok: true,
+      validCount: checked.validCount,
+      totalCount: checked.totalCount,
+      issues: checked.issues,
+      updatedAt: checked.updatedAt,
+    },
+  }
+}
+
+/** @param {string} id @param {{ name?: string, url?: string }} patch */
+export async function updatePluginStoreCatalog(id, patch = {}) {
+  const storeId = String(id || '').trim()
+  if (!storeId || storeId === OFFICIAL_STORE_ID) {
+    throw Object.assign(new Error('官方商店不可修改'), { code: 'STORE_READONLY' })
+  }
+  const { activeId, customs } = readStoreState()
+  const idx = customs.findIndex((s) => s.id === storeId)
+  if (idx < 0) {
+    throw Object.assign(new Error('商店不存在'), { code: 'STORE_NOT_FOUND' })
+  }
+  const cur = customs[idx]
+  let name = cur.name
+  let url = cur.url
+  let validation = null
+  if (patch.name != null) {
+    name = String(patch.name || '').trim().slice(0, 64) || cur.name
+  }
+  if (patch.url != null) {
+    url = assertHttpUrl(patch.url, '商店地址')
+    if (url === DEFAULT_STORE_CATALOG_URL) {
+      throw Object.assign(new Error('不能改成官方商店地址'), { code: 'STORE_DUPLICATE' })
+    }
+    if (customs.some((s, i) => i !== idx && s.url === url)) {
+      throw Object.assign(new Error('该商店地址已存在'), { code: 'STORE_DUPLICATE' })
+    }
+    if (url !== cur.url) {
+      const checked = await fetchAndValidateStoreCatalog(url)
+      validation = {
+        ok: true,
+        validCount: checked.validCount,
+        totalCount: checked.totalCount,
+        issues: checked.issues,
+        updatedAt: checked.updatedAt,
+      }
+    }
+  }
+  const next = customs.slice()
+  next[idx] = { ...cur, name, url }
+  writeStoreState({ activeId, customs: next })
+  const info = getPluginStoreCatalogInfo()
+  return validation ? { ...info, validation } : info
+}
+
+/** @param {string} id */
+export function removePluginStoreCatalog(id) {
+  const storeId = String(id || '').trim()
+  if (!storeId || storeId === OFFICIAL_STORE_ID) {
+    throw Object.assign(new Error('官方商店不可删除'), { code: 'STORE_READONLY' })
+  }
+  const { activeId, customs } = readStoreState()
+  const next = customs.filter((s) => s.id !== storeId)
+  if (next.length === customs.length) {
+    throw Object.assign(new Error('商店不存在'), { code: 'STORE_NOT_FOUND' })
+  }
+  const nextActive = activeId === storeId ? OFFICIAL_STORE_ID : activeId
+  writeStoreState({ activeId: nextActive, customs: next })
+  return getPluginStoreCatalogInfo()
+}
+
+/** @param {string} id */
+export function setActivePluginStoreCatalog(id) {
+  const storeId = String(id || '').trim() || OFFICIAL_STORE_ID
+  const { customs } = readStoreState()
+  if (storeId !== OFFICIAL_STORE_ID && !customs.some((s) => s.id === storeId)) {
+    throw Object.assign(new Error('商店不存在'), { code: 'STORE_NOT_FOUND' })
+  }
+  writeStoreState({ activeId: storeId, customs })
+  return getPluginStoreCatalogInfo()
+}
+
+function withCacheBust(url) {
+  const u = String(url || '').trim()
+  if (!u) return ''
+  const bust = `lm_cb=${Date.now()}`
+  return `${u}${u.includes('?') ? '&' : '?'}${bust}`
+}
+
+function catalogCandidateUrls(storeUrl = DEFAULT_STORE_CATALOG_URL) {
+  const primary = normalizeStoreCatalogUrl(storeUrl) || DEFAULT_STORE_CATALOG_URL
+  // 非 GitHub：只直连（第三方自建 CDN / 对象存储）
+  if (!isGithubOriginUrl(primary)) {
+    return [withCacheBust(primary)].filter(Boolean)
+  }
+
+  let githubRaw = primary
+  let githubPage = ''
+  const rawM = primary.match(/^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(.+)$/i)
+  if (rawM) {
+    githubPage = `https://github.com/${rawM[1]}/${rawM[2]}/raw/${rawM[3]}`
+  } else {
+    const ghM = primary.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/raw\/(.+)$/i)
+    if (ghM) {
+      githubRaw = `https://raw.githubusercontent.com/${ghM[1]}/${ghM[2]}/${ghM[3]}`
+      githubPage = primary
+    }
+  }
+
+  const jsdelivr = rawToJsdelivrUrls(githubRaw)
+  const proxies = buildGithubAccelerateUrls(githubRaw).slice(0, 6)
   return [...new Set([
     ...proxies,
-    CATALOG_RAW,
-    CATALOG_GITHUB,
+    githubRaw,
+    githubPage || CATALOG_GITHUB,
     ...jsdelivr,
-  ])]
+  ].filter(Boolean))].map(withCacheBust)
+}
+
+function withStoreMeta(data, store) {
+  return {
+    ...data,
+    storeId: store.activeId,
+    storeName: store.name,
+    storeUrl: store.url,
+    storeCustom: Boolean(store.custom),
+    storeDefaultUrl: store.defaultUrl,
+    stores: store.stores,
+  }
 }
 
 function catalogScore(data) {
   return Array.isArray(data?.plugins) ? data.plugins.length : -1
+}
+
+function catalogUpdatedAtMs(data) {
+  const t = Date.parse(String(data?.updatedAt || '').trim())
+  return Number.isFinite(t) ? t : 0
+}
+
+/** 手动刷新：本机与远端都有时取 updatedAt 更新的一方；同分优先本机（磁盘刚改） */
+function pickFresherCatalog(local, remote) {
+  if (!local && !remote) return null
+  if (!local) return { data: remote, localFallback: false }
+  if (!remote) return { data: local, localFallback: true }
+  const tl = catalogUpdatedAtMs(local)
+  const tr = catalogUpdatedAtMs(remote)
+  if (tr > tl) return { data: remote, localFallback: false }
+  return { data: local, localFallback: true }
 }
 
 /** 支持 catalog.json 内行注释与块注释（JSONC） */
@@ -186,31 +559,101 @@ function normalizeCatalog(raw) {
 }
 
 /**
- * 拉取 GitHub 托管的在线插件目录（带短缓存与加速镜像）。
+ * 并行短超时拉远端目录，避免串行镜像把接口拖死。
+ * @param {{ timeout?: number, limit?: number, storeUrl?: string }} [opts]
+ */
+async function fetchRemoteCatalogQuick(opts = {}) {
+  const timeout = Math.max(800, Number(opts.timeout) || 2500)
+  const limit = Math.max(1, Number(opts.limit) || 3)
+  const urls = catalogCandidateUrls(opts.storeUrl).slice(0, limit)
+  if (!urls.length) return null
+
+  const tasks = urls.map(async (url) => {
+    const raw = await fetchJson(url, timeout)
+    if (!Array.isArray(raw?.plugins)) throw new Error('无效目录')
+    const data = normalizeCatalog(raw)
+    data.source = url
+    if (catalogScore(data) <= 0) throw new Error('空目录')
+    return data
+  })
+
+  try {
+    return await Promise.any(tasks)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 拉取在线插件目录（默认官方仓库；可换成第三方 catalog.json）。
+ * force=true：清内存缓存；官方店可与本机 catalog 比新；第三方店只拉配置地址。
  * @param {{ force?: boolean }} [opts]
  */
 export async function fetchOnlinePluginCatalog(opts = {}) {
   const force = Boolean(opts.force)
-  if (!force && cache && Date.now() - cache.at < CACHE_TTL_MS && catalogScore(cache.data) > 0) {
-    return { ...cache.data, source: cache.source, cached: true }
+  const store = getPluginStoreCatalogInfo()
+  if (force) clearOnlineCatalogCache()
+
+  if (
+    !force
+    && cache
+    && cache.storeUrl === store.url
+    && Date.now() - cache.at < CACHE_TTL_MS
+    && catalogScore(cache.data) > 0
+  ) {
+    return withStoreMeta({ ...cache.data, source: cache.source, cached: true }, store)
   }
 
   const errors = []
+  // 仅官方默认店才用本机 plugin-packs/catalog.json，避免盖住第三方商店
   let local = null
-  try {
-    local = readLocalCatalogFile()
-  } catch (e) {
-    errors.push(`local: ${e?.message || e}`)
+  if (!store.custom) {
+    try {
+      local = readLocalCatalogFile()
+    } catch (e) {
+      errors.push(`local: ${e?.message || e}`)
+    }
   }
 
-  // 非强制：本地已有条目则秒开（避免被 CDN 空缓存盖掉）
-  if (!force && local && catalogScore(local) > 0) {
-    cache = { at: Date.now(), data: local, source: local.source }
-    return { ...local, cached: false, localFallback: true }
+  // 官方店、非强制：本地已有条目则秒开
+  if (!store.custom && !force && local && catalogScore(local) > 0) {
+    cache = { at: Date.now(), data: local, source: local.source, storeUrl: store.url }
+    return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
   }
 
-  let best = null
-  for (const url of catalogCandidateUrls()) {
+  // 手动刷新 / 第三方店：远端短超时并行
+  if (force || store.custom) {
+    const bestRemote = await fetchRemoteCatalogQuick({
+      timeout: store.custom ? 8000 : 2500,
+      limit: store.custom ? 4 : 3,
+      storeUrl: store.url,
+    })
+    if (store.custom) {
+      if (bestRemote) {
+        cache = { at: Date.now(), data: bestRemote, source: bestRemote.source, storeUrl: store.url }
+        return withStoreMeta({ ...bestRemote, cached: false, refreshed: Boolean(force) }, store)
+      }
+    } else {
+      const picked = pickFresherCatalog(local, bestRemote)
+      if (picked?.data) {
+        cache = {
+          at: Date.now(),
+          data: picked.data,
+          source: picked.data.source,
+          storeUrl: store.url,
+        }
+        return withStoreMeta({
+          ...picked.data,
+          cached: false,
+          localFallback: Boolean(picked.localFallback),
+          refreshed: true,
+        }, store)
+      }
+    }
+  }
+
+  let bestRemote = null
+  for (const url of catalogCandidateUrls(store.url)) {
     try {
       const raw = await fetchJson(url)
       if (!Array.isArray(raw?.plugins)) {
@@ -219,40 +662,35 @@ export async function fetchOnlinePluginCatalog(opts = {}) {
       }
       const data = normalizeCatalog(raw)
       data.source = url
-      // 跳过空目录：多半是镜像尚未刷新到最新 commit
       if (catalogScore(data) <= 0) {
         errors.push(`${url}: 空目录(跳过)`)
         continue
       }
-      if (!best || catalogScore(data) >= catalogScore(best)) {
-        best = data
-      }
-      // 已拿到非空目录即可返回
-      cache = { at: Date.now(), data: best, source: best.source }
-      return { ...best, cached: false }
+      bestRemote = data
+      cache = { at: Date.now(), data: bestRemote, source: bestRemote.source, storeUrl: store.url }
+      return withStoreMeta({ ...bestRemote, cached: false }, store)
     } catch (e) {
       errors.push(`${url}: ${e?.message || e}`)
     }
   }
 
-  if (best && catalogScore(best) > 0) {
-    cache = { at: Date.now(), data: best, source: best.source }
-    return { ...best, cached: false }
+  if (bestRemote && catalogScore(bestRemote) > 0) {
+    cache = { at: Date.now(), data: bestRemote, source: bestRemote.source, storeUrl: store.url }
+    return withStoreMeta({ ...bestRemote, cached: false }, store)
   }
 
-  if (local && catalogScore(local) > 0) {
-    cache = { at: Date.now(), data: local, source: local.source }
-    return { ...local, cached: false, localFallback: true }
+  if (!store.custom && local && catalogScore(local) > 0) {
+    cache = { at: Date.now(), data: local, source: local.source, storeUrl: store.url }
+    return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
   }
 
-  if (cache?.data && catalogScore(cache.data) > 0) {
-    return { ...cache.data, source: cache.source, cached: true, stale: true }
+  if (cache?.data && cache.storeUrl === store.url && catalogScore(cache.data) > 0) {
+    return withStoreMeta({ ...cache.data, source: cache.source, cached: true, stale: true }, store)
   }
 
-  // 真的只有空目录时才返回空（保持结构）
-  if (local) {
-    cache = { at: Date.now(), data: local, source: local.source }
-    return { ...local, cached: false, localFallback: true }
+  if (!store.custom && local) {
+    cache = { at: Date.now(), data: local, source: local.source, storeUrl: store.url }
+    return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
   }
 
   throw Object.assign(

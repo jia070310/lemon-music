@@ -1494,30 +1494,6 @@
             />
           </div>
         </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">音频可视化</div>
-            <div class="setting-item-desc">开启后，播放栏与全屏页将显示频谱动效。频谱依赖 Web Audio，锁屏/切到后台时容易无声。关闭后走原生播放，便于后台续播；手机端或桌面 PWA 切到后台时也会临时改走原生。部分系统仍可能限制后台音频</div>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" :checked="settings['player.visualizer'] === 'true'" @change="toggleVisualizerSetting" />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div v-if="settings['player.visualizer'] === 'true'" class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">频谱风格</div>
-            <div class="setting-item-desc">经典彩色：蓝青渐变连续条；彩虹分格：紫到蓝的方块堆叠彩条（带镜像）</div>
-          </div>
-          <div class="setting-item-action">
-            <AppSelect
-              v-model="settings['player.visualizerStyle']"
-              :options="visualizerStyleOptions"
-              min-width="180px"
-              @change="saveVisualizerStyle"
-            />
-          </div>
-        </div>
       </div>
 
       <!-- 试听 / 下载 -->
@@ -2010,7 +1986,6 @@ import { api } from '../api.js'
 import {
   loadCoverStyle,
   loadPlayerSettings,
-  setVisualizerStyle,
   setAutoMatchOnPlay,
   PLAYER_AUTO_MATCH_ON_PLAY_KEY,
   PLAYER_PLAY_QUALITY_KEY,
@@ -2140,10 +2115,6 @@ const themeOptions = [
 const coverStyleOptions = [
   { value: 'disc', label: '圆形（播放时旋转）' },
   { value: 'card', label: '圆角方形（固定不转）' },
-]
-const visualizerStyleOptions = [
-  { value: 'classic', label: '经典彩色' },
-  { value: 'ambient', label: '彩虹分格' },
 ]
 const fileNameOptions = [
   { value: '{name} - {singer}', label: '歌名 - 歌手' },
@@ -4340,8 +4311,6 @@ onMounted(async () => {
     if (settings['tag.matchFillMissingOnly'] == null) settings['tag.matchFillMissingOnly'] = 'true'
     if (settings['tag.matchRejectForeignArtist'] == null) settings['tag.matchRejectForeignArtist'] = 'true'
     if (!settings['player.coverStyle']) settings['player.coverStyle'] = 'disc'
-    if (settings['player.visualizer'] == null) settings['player.visualizer'] = 'true'
-    if (settings['player.visualizerStyle'] !== 'ambient') settings['player.visualizerStyle'] = 'classic'
     if (settings['download.lyricStyle'] !== 'word') settings['download.lyricStyle'] = 'line'
     if (!settings['download.lrcFormat']) settings['download.lrcFormat'] = 'utf8'
     if (settings[PLAYER_SMOOTH_STREAM_KEY] == null) {
@@ -5048,7 +5017,6 @@ async function saveSetting(key) {
   try {
     await api.settings.update({ [key]: settings[key] })
     if (key === 'player.coverStyle') loadCoverStyle()
-    if (key === 'player.visualizer' || key === 'player.visualizerStyle') loadPlayerSettings()
     if (key === PLAYER_SMOOTH_STREAM_KEY) loadPlayerSettings()
     if (key === PLAY_QUALITY_KEY) loadPlayerSettings()
     if (key === AUDIO_CACHE_ENABLED_KEY || key === AUDIO_CACHE_MAX_MB_KEY) loadPlayerSettings()
@@ -5220,50 +5188,16 @@ async function toggleAutoMatchOnPlay() {
   }
 }
 
-async function toggleVisualizerSetting() {
-  settings['player.visualizer'] = settings['player.visualizer'] === 'true' ? 'false' : 'true'
-  try {
-    await api.settings.update({ 'player.visualizer': settings['player.visualizer'] })
-    await loadPlayerSettings()
-  } catch (e) {
-    showToast(e.message, 'error')
-  }
-}
-
-async function saveVisualizerStyle(value) {
-  const next = value === 'ambient' ? 'ambient' : 'classic'
-  settings['player.visualizerStyle'] = next
-  try {
-    await setVisualizerStyle(next)
-  } catch (e) {
-    showToast(e.message || '保存失败', 'error')
-  }
-}
-
 async function toggleSmoothStreamSetting() {
   const currentlyOn = settings[PLAYER_SMOOTH_STREAM_KEY] !== 'false'
   const turningOn = currentlyOn === false
   settings[PLAYER_SMOOTH_STREAM_KEY] = turningOn ? 'true' : 'false'
   try {
-    // 电脑端：转码不再改可视化开关。手机端仍互斥（Web Audio 与 CarPlay 冲突）
-    const patch = { [PLAYER_SMOOTH_STREAM_KEY]: settings[PLAYER_SMOOTH_STREAM_KEY] }
-    let isMobile = false
-    try {
-      const { isTouchMobileDevice } = await import('../utils/device.js')
-      isMobile = isTouchMobileDevice()
-    } catch {}
-    const closingViz = turningOn && isMobile
-    if (closingViz) {
-      settings['player.visualizer'] = 'false'
-      patch['player.visualizer'] = 'false'
-    }
-    await api.settings.update(patch)
+    await api.settings.update({ [PLAYER_SMOOTH_STREAM_KEY]: settings[PLAYER_SMOOTH_STREAM_KEY] })
     await loadPlayerSettings()
     showToast(
       turningOn
-        ? (closingViz
-          ? '已开启本地转码：弱网下转 128k AAC，并已关闭音频可视化'
-          : '已开启本地转码：弱网下转 128k AAC（可视化保持不变，可自行开关）')
+        ? '已开启本地转码：弱网下转 128k AAC'
         : '已关闭本地转码：始终直出原文件；播不动会提示并可跳下一曲',
       'success',
     )

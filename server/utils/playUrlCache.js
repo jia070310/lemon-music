@@ -1,5 +1,5 @@
 /** 试听链接内存缓存（平台 CDN 链接通常很快失效，不宜缓存太久） */
-const PLAY_URL_TTL_MS = 8 * 60 * 1000
+const PLAY_URL_TTL_MS = 5 * 60 * 1000
 const MAX_ENTRIES = 120
 
 /** @type {Map<string, { url: string, expiresAt: number }>} */
@@ -9,6 +9,14 @@ const inflightFetches = new Map()
 
 export function buildPlayUrlCacheKey(source, songId, quality = '128k') {
   return `${source || ''}:${songId || ''}:${quality || '128k'}`
+}
+
+/** QQ/酷狗等 vkey 更短命，缩短缓存降低「死链复播」 */
+export function playUrlTtlForSource(source = '') {
+  const s = String(source || '').toLowerCase().trim()
+  if (s === 'tx' || s === 'kg') return 2.5 * 60 * 1000
+  if (s === 'wy' || s === 'kw' || s === 'mg') return 4 * 60 * 1000
+  return PLAY_URL_TTL_MS
 }
 
 export function getCachedPlayUrl(key) {
@@ -49,18 +57,24 @@ export function getPlayUrlCacheStats() {
   return { size: cache.size, maxEntries: MAX_ENTRIES, inflight: inflightFetches.size }
 }
 
-/** 合并同一首歌的并发取链请求 */
-export async function getOrFetchPlayUrl(key, fetcher) {
+/**
+ * 合并同一首歌的并发取链请求。
+ * @param {string} key
+ * @param {() => Promise<string>} fetcher 应返回「原始 CDN 直链」
+ * @param {{ ttlMs?: number }} [opts]
+ */
+export async function getOrFetchPlayUrl(key, fetcher, opts = {}) {
   const cached = getCachedPlayUrl(key)
   if (cached) return cached
 
   const pending = inflightFetches.get(key)
   if (pending) return pending
 
+  const ttlMs = Number(opts.ttlMs) > 0 ? Number(opts.ttlMs) : PLAY_URL_TTL_MS
   const promise = Promise.resolve()
     .then(fetcher)
     .then((url) => {
-      if (url) setCachedPlayUrl(key, url)
+      if (url) setCachedPlayUrl(key, url, ttlMs)
       return url || ''
     })
     .finally(() => {
