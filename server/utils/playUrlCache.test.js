@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   buildPlayUrlCacheKey,
+  playUrlTtlForSource,
   setCachedPlayUrl,
   getCachedPlayUrl,
   getCachedPlayUrlEntry,
@@ -15,6 +16,16 @@ import {
 test('buildPlayUrlCacheKey composes source/song/quality', () => {
   assert.equal(buildPlayUrlCacheKey('kg', 'abc', '128k'), 'kg:abc:128k')
   assert.equal(buildPlayUrlCacheKey('', '', ''), '::128k')
+})
+
+test('playUrlTtlForSource returns shorter TTL for tx/kg and wy/kw/mg', () => {
+  assert.equal(playUrlTtlForSource('tx'), 2.5 * 60 * 1000)
+  assert.equal(playUrlTtlForSource('KG'), 2.5 * 60 * 1000)
+  assert.equal(playUrlTtlForSource('wy'), 4 * 60 * 1000)
+  assert.equal(playUrlTtlForSource('kw'), 4 * 60 * 1000)
+  assert.equal(playUrlTtlForSource('mg'), 4 * 60 * 1000)
+  assert.equal(playUrlTtlForSource('other'), 5 * 60 * 1000)
+  assert.equal(playUrlTtlForSource(''), 5 * 60 * 1000)
 })
 
 test('set and get cached play url (legacy signature compatible)', () => {
@@ -192,4 +203,27 @@ test('per-key epoch prevents slow inflight fetch from overwriting newer bypassCa
   releaseSlow2()
   await slowPromise2
   assert.equal(getCachedPlayUrlEntry(key2), null)
+})
+
+test('getOrFetchPlayUrlEntry and getOrFetchPlayUrl honor custom ttlMs and raw CDN URL caching', async () => {
+  trimPlayUrlCache(0)
+  const k1 = buildPlayUrlCacheKey('tx', 'cdn-direct-1', 'flac')
+  const before = Date.now()
+  const res = await getOrFetchPlayUrlEntry(k1, async () => ({
+    url: 'https://cdn.example.com/audio/track.flac?vkey=abc',
+    sourceId: 'src_cdn',
+    platform: 'tx',
+    sourceInfo: { id: 'src_cdn', name: 'CDN源', switched: false, fromId: null, fromName: null },
+  }), { ttlMs: playUrlTtlForSource('tx') })
+  assert.equal(res.url, 'https://cdn.example.com/audio/track.flac?vkey=abc')
+  assert.equal(res.sourceInfo?.id, 'src_cdn')
+  const stored = getCachedPlayUrlEntry(k1)
+  assert.ok(stored && stored.expiresAt - before >= 2.4 * 60 * 1000 && stored.expiresAt - before <= 2.6 * 60 * 1000)
+
+  // getOrFetchPlayUrl 同样透传 ttlMs 并在过期后自动失效
+  const k2 = buildPlayUrlCacheKey('kg', 'cdn-short-ttl', '320k')
+  const u2 = await getOrFetchPlayUrl(k2, async () => 'https://cdn.example.com/a.mp3', { ttlMs: 25 })
+  assert.equal(u2, 'https://cdn.example.com/a.mp3')
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(getCachedPlayUrl(k2), '')
 })

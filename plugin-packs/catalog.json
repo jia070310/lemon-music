@@ -29,7 +29,9 @@
       "capabilities": ["radio"],
       "badge": "官方预置",
       "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/lemon.radio.zip"
-    },
+    }
+    /*
+    ,
     {
       "id": "community.mv",
       "name": "MV",
@@ -55,5 +57,6 @@
       "badge": "第三方功能包",
       "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/community.online-sources.zip"
     }
+    */
   ]
 }

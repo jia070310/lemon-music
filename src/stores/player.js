@@ -3,7 +3,15 @@ import { api } from '../api.js'
 import { onWS } from '../ws.js'
 import { cleanTrackItem } from '../utils/text.js'
 import { buildPlayPayload } from '../utils/musicPayload.js'
-import { getCachedPlayUrl, setCachedPlayUrl, rememberLoadedPlayUrl, clearCachedPlayUrl } from '../utils/playUrlCache.js'
+import {
+  getCachedPlayUrl,
+  setCachedPlayUrl,
+  rememberLoadedPlayUrl,
+  clearCachedPlayUrl,
+  playUrlCacheKey,
+  setPlayUrlCompanion,
+  getPlayUrlCompanion,
+} from '../utils/playUrlCache.js'
 import {
   getCachedAudioObjectUrl,
   scheduleStorePlayAudio,
@@ -222,23 +230,21 @@ export const displayLyricLines = computed(() => {
   return synthesizeWordTimings(lines)
 })
 export const coverStyle = ref('disc')
-export const visualizerEnabled = ref(true)
-/** 频谱风格：classic=经典彩色连续条；ambient=彩虹分格（方块堆叠+镜像） */
+/** 已去掉音频可视化：固定关闭，播放走原生输出（利于直连 CDN / 后台续播） */
+export const visualizerEnabled = ref(false)
+/** 频谱风格保留字段兼容旧设置，界面不再展示 */
 export const visualizerStyle = ref('classic')
-/** 关闭频谱时自动启用后台播放（与 visualizerEnabled 互斥） */
-export const backgroundPlayEnabled = computed(() => !visualizerEnabled.value)
+/** 可视化已移除：始终原生播放，便于后台续播 */
+export const backgroundPlayEnabled = computed(() => true)
 const VISUALIZER_STYLE_KEY = 'player.visualizerStyle'
 
 export function normalizeVisualizerStyle(raw) {
   return raw === 'ambient' ? 'ambient' : 'classic'
 }
 
-export async function setVisualizerStyle(style) {
-  const next = normalizeVisualizerStyle(style)
-  visualizerStyle.value = next
-  try {
-    await api.settings.update({ [VISUALIZER_STYLE_KEY]: next })
-  } catch {}
+export async function setVisualizerStyle(_style) {
+  visualizerEnabled.value = false
+  visualizerStyle.value = 'classic'
 }
 /**
  * 本地流畅转码：开启后公网本地 FLAC 等优先转 AAC（弱网/车机更稳）。
@@ -280,11 +286,6 @@ function shouldOfferWeakNetSmoothPrompt() {
 async function enableSmoothStreamForWeakNet() {
   smoothStreamEnabled.value = true
   const patch = { [PLAYER_SMOOTH_STREAM_KEY]: 'true' }
-  // 仅手机端关频谱（CarPlay）；电脑端转码与可视化可并存
-  if (isMobileAudioClient()) {
-    visualizerEnabled.value = false
-    patch['player.visualizer'] = 'false'
-  }
   try {
     await api.settings.update(patch)
   } catch {}
@@ -347,7 +348,7 @@ async function maybeOfferSmoothStreamOnWeakNet(isLocalTrackNow) {
     message: constrained
       ? '当前网络受限，本地高码率直出易卡顿。是否开启「本地转码」？'
       : '公网访问服务器本地高码率直出较慢。是否开启「本地转码」，让后续本地曲更稳？',
-    hint: '开启后公网本地 FLAC 等会优先转约 128k AAC；手机端会关可视化。仅影响本地文件，在线试听仍按「试听音质」。',
+    hint: '开启后公网本地 FLAC 等会优先转约 128k AAC。仅影响本地文件，在线试听仍按「试听音质」。',
     confirmText: '开启',
     cancelText: '暂不',
   })
@@ -1433,7 +1434,26 @@ const mediaAudioCache = new Map()
 
 function shouldUseCrossOrigin(url) {
   if (!url) return false
-  return stripStreamAuth(url).includes('/api/play/proxy')
+  const u = stripStreamAuth(url)
+  // 同源代理可开 CORS；外链 CDN 直连不要强加 crossOrigin（无 ACAO 时反而播不了，对齐 lxserver）
+  return u.includes('/api/play/proxy') || u.startsWith('/api/play/')
+}
+
+function isPlayProxyUrl(url) {
+  return stripStreamAuth(url || '').includes('/api/play/proxy')
+}
+
+function isDirectCdnUrl(url) {
+  const u = stripStreamAuth(url || '')
+  return /^https?:\/\//i.test(u) && !u.includes('/api/play/')
+}
+
+/** 浏览器侧拼同源代理兜底（对齐 lxserver：直连失败再代理） */
+function buildClientPlayProxyUrl(directUrl, source = '') {
+  const raw = stripStreamAuth(directUrl || '')
+  if (!isDirectCdnUrl(raw)) return ''
+  const base = `/api/play/proxy?url=${encodeURIComponent(raw)}&source=${encodeURIComponent(source || '')}`
+  return base
 }
 
 function applyAudioCrossOrigin(el, url) {
@@ -2603,6 +2623,10 @@ async function ensurePlaybackGraph() {
   if (audio.readyState < 2) return null
   // 进度未动时挂图容易把本地流卡成「暂停键 + 00:00」假播放
   if ((audio.currentTime || 0) < 0.02 && isBuffering.value) return null
+  // 外链 CDN 直连无 CORS：挂 MediaElementSource 会把声音路由进 WebAudio 后静音（听感约 1 秒就停）
+  if (isDirectCdnUrl(audio.src || '')) return null
+  // 开播头几秒先走原生输出，避免中途 attach 造成顿挫
+  if ((audio.currentTime || 0) < 1.2 && !isLiveRadioPlaying()) return null
 
   const token = playbackGraphToken
   const src = audio.src || ''
@@ -4652,7 +4676,19 @@ async function playUrlAndVerifyFull(item, source, {
   })
   if (!url) return { ok: false }
   if (intent != null && intent !== playIntentToken) return { ok: false, aborted: true }
-  await startPlaybackFromUrl(url, { item, source, isLocal: false, quality: q })
+  let activeUrl = url
+  try {
+    await startPlaybackFromUrl(activeUrl, { item, source, isLocal: false, quality: q })
+  } catch (e) {
+    if (e?.aborted || (intent != null && intent !== playIntentToken)) throw e
+    if (isPlayProxyUrl(activeUrl) || isAutoplayBlockedError(e) || !isRetryablePlayError(e)) throw e
+    const companion = getPlayUrlCompanion(playUrlCacheKey(item, source, q))
+    const proxyUrl = companion?.proxyUrl || buildClientPlayProxyUrl(companion?.directUrl || activeUrl, source)
+    if (!proxyUrl || urlsMatch(proxyUrl, activeUrl)) throw e
+    recoverPlaybackPipeline(getTrackKey(item, source), item, source, q)
+    activeUrl = proxyUrl
+    await startPlaybackFromUrl(activeUrl, { item, source, isLocal: false, quality: q })
+  }
   const actual = await waitForAudioDuration()
   const expected = parseClipDuration(item.interval || item.duration)
   const preview = detectPreviewClip(actual, expected)
@@ -4671,7 +4707,7 @@ async function playUrlAndVerifyFull(item, source, {
     clearCachedPlayUrl(item, source, q)
     return { ok: false, preview, sourceId, platform }
   }
-  setCachedPlayUrl(item, source, q, url)
+  setCachedPlayUrl(item, source, q, activeUrl)
   setCurrentPlayMeta({ platform: platform || source || '', quality: q })
   return { ok: true, platform, sourceId, quality: q }
 }
@@ -5263,8 +5299,12 @@ export async function applyPlayerSettingsFromMap(settings = {}) {
     coverStyle.value = s['player.coverStyle']
   }
 
-  visualizerEnabled.value = s['player.visualizer'] !== 'false'
-  visualizerStyle.value = normalizeVisualizerStyle(s[VISUALIZER_STYLE_KEY])
+  // 可视化已下线：强制关闭并写回设置，避免旧配置再开 WebAudio
+  visualizerEnabled.value = false
+  visualizerStyle.value = 'classic'
+  if (s['player.visualizer'] !== 'false') {
+    try { await api.settings.update({ 'player.visualizer': 'false' }) } catch {}
+  }
   playQuality.value = normalizePlayQuality(s[PLAYER_PLAY_QUALITY_KEY])
   crossPlatformSupplement.value = s['download.isUseOtherSource'] !== 'false'
 
@@ -5294,19 +5334,8 @@ export async function applyPlayerSettingsFromMap(settings = {}) {
     maxBytes: audioCacheMaxMB.value * 1024 * 1024,
   })
 
-  // 仅手机端：流畅转码与频谱互斥（CarPlay）；桌面端可同时开
-  if (isMobileAudioClient() && smoothStreamEnabled.value && visualizerEnabled.value) {
-    visualizerEnabled.value = false
-    try {
-      await api.settings.update({ 'player.visualizer': 'false' })
-    } catch {}
-  }
-
-  if (prevViz && !visualizerEnabled.value) {
+  if (prevViz) {
     await restoreNativeAudioOutput({ releaseContext: true })
-  } else if (visualizerEnabled.value && audio && !audio.paused) {
-    await ensurePlaybackGraph()
-    scheduleAudioAnalyserRefresh()
   }
   await applyBackgroundPlayMode()
 }
@@ -5322,19 +5351,10 @@ export async function loadCoverStyle() {
 
 export async function loadVisualizerSetting() {
   const prev = visualizerEnabled.value
-  try {
-    const settings = await api.settings.get()
-    visualizerEnabled.value = settings['player.visualizer'] !== 'false'
-    visualizerStyle.value = normalizeVisualizerStyle(settings[VISUALIZER_STYLE_KEY])
-  } catch {
-    visualizerEnabled.value = true
-  }
-  if (prev && !visualizerEnabled.value) {
-    await restoreNativeAudioOutput({ releaseContext: true })
-  } else if (visualizerEnabled.value && audio && !audio.paused) {
-    await ensurePlaybackGraph()
-    scheduleAudioAnalyserRefresh()
-  }
+  visualizerEnabled.value = false
+  visualizerStyle.value = 'classic'
+  try { await api.settings.update({ 'player.visualizer': 'false' }) } catch {}
+  if (prev) await restoreNativeAudioOutput({ releaseContext: true })
   await applyBackgroundPlayMode()
 }
 
@@ -5679,7 +5699,23 @@ async function resolvePlayUrl(item, source, quality = getPlayQuality(), options 
     if (res.sourceInfo?.switched) notifySourceSwitch(res.sourceInfo)
     if (res.sourceInfo?.id) currentPlaySourceApiId = res.sourceInfo.id
     else if (options.sourceApiId) currentPlaySourceApiId = options.sourceApiId
-    const url = res.url || ''
+    const proxyUrl = res.proxyUrl || ''
+    const directUrl = res.directUrl || ''
+    // 直连排第一（HTTPS CDN）；无直连再用服务端给的 url / 代理
+    let url = ''
+    if (directUrl && isDirectCdnUrl(directUrl)) url = directUrl
+    else if (isDirectCdnUrl(res.url || '')) url = res.url
+    else if (proxyUrl) url = proxyUrl
+    else url = res.url || ''
+    const fallbackProxy = proxyUrl || buildClientPlayProxyUrl(directUrl || url, source || item?.source || '')
+    // 记下代理兜底：直连失败（CORS/解码/过期）再切代理，对齐 lxserver
+    if (url || fallbackProxy || directUrl) {
+      setPlayUrlCompanion(playUrlCacheKey(item, source, quality), {
+        proxyUrl: fallbackProxy,
+        directUrl: directUrl || (isDirectCdnUrl(url) ? url : ''),
+        mode: isDirectCdnUrl(url) ? 'direct' : 'proxy',
+      })
+    }
     // 仅播放成功后再写入缓存（见 rememberLoadedPlayUrl），避免把失效链留下导致连点仍失败
     if (url && !(options.skipSourceIds?.length)) {
       currentPlayPlatform.value = String(source || item.source || '')
@@ -5807,13 +5843,20 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
 
   if (stopOwnedIfStale()) return
 
-  // 网络曲与本地文件：开播同时后台全速预取；直播电台不预取（无终点、会拖垮代理）
+  // 直播不预取。在线曲（直连/代理）禁止中途 blob 提升：约 1s 换 src 会直接停住。
+  // 本地同源 /local 同样禁止；仅本地转码流可按需预取。
   const isLive = isRadioItem(item, source) || Boolean(item?.isLive)
   const localSmoothUrl = isLocal && /\/api\/play\/local-smooth(?:\?|$)/.test(String(url || ''))
   const repairing = localSmoothUrl
+  const localSameOriginStream = Boolean(
+    isLocal
+    && !localSmoothUrl
+    && /\/api\/play\/local(?:\?|$)/.test(stripStreamAuth(url || '')),
+  )
+  const onlineStream = !isLocal && !isLive
   // 公网本地原格式：勿与原生 Range 抢带宽
   const localDirectRemote = Boolean(isLocal && !localSmoothUrl && !isLocalNetworkAccess())
-  if (!isLive) {
+  if (!isLive && !localSameOriginStream && !onlineStream && !isDirectCdnUrl(authedUrl)) {
     const aheadQuality = isLocal
       ? resolveLocalPlayQualityLabel(item, { smooth: localSmoothUrl })
       : quality
@@ -5987,22 +6030,28 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     const local = Boolean(isLocal || isLocalTrack(item, source))
     const smooth = local && /\/api\/play\/local-smooth(?:\?|$)/.test(String(url || ''))
     const storeQuality = smooth ? `${String(quality || '').replace(/:smooth$/, '')}:smooth` : quality
-    // 网络曲二次全量拉取会与边播边拉抢带宽，易中途卡顿；延后到接近听完再缓存
-    const storeDelayMs = local ? 2500 : 90_000
+    // 二次全量拉取会与边播抢带宽；本地也曾在约 2.5s 触发顿挫，统一延后
+    const storeDelayMs = 90_000
     scheduleStorePlayAudio(item, source || item.source || 'local', storeQuality, authedUrl, {
       delayMs: storeDelayMs,
     })
   }
 
-  // 真正出声前进度前进前保持「缓冲中」；本地先走原生输出，出声后再挂频谱，避免 MediaElementSource 卡死
+  // 真正出声前进度前进前保持「缓冲中」；本地/直连先走原生输出，稳定后再挂频谱
   const liveNow = isLive || isLiveRadioPlaying()
   if (
     !audio.paused
     && ((audio.currentTime || 0) > 0.05 || (liveNow && audio.readyState >= 3))
   ) {
     endPlaybackBuffer()
-    // 手机端 shouldAvoidWebAudio 会拦截；桌面端转码也可挂频谱
-    if (visualizerEnabled.value && !backgroundNativeOverride) {
+    // 外链直连无 CORS：不挂 MediaElementSource（否则约 1s 后静音停住）
+    // 手机端 shouldAvoidWebAudio 会拦截；同源代理/本地约 1.2s 后再挂
+    if (
+      visualizerEnabled.value
+      && !backgroundNativeOverride
+      && !isDirectCdnUrl(authedUrl)
+      && ((audio.currentTime || 0) >= 1.2 || liveNow)
+    ) {
       await ensurePlaybackGraph()
       scheduleAudioAnalyserRefresh()
     }
@@ -7184,6 +7233,69 @@ export async function playTrackAt(index, {
   const maxAttempts = isLocal ? 3 : 2
   const audioBrokenAtStart = Boolean(audio?.error)
 
+  async function playWithProxyFallback(url, playItem, playSource, quality, cacheQuality) {
+    const local = isLocalTrack(playItem, playSource)
+    const companionKey = playUrlCacheKey(playItem, playSource, quality)
+    const companion = getPlayUrlCompanion(companionKey)
+      || getPlayUrlCompanion(playUrlCacheKey(playItem, playSource, cacheQuality))
+    // 缓存若是旧代理链、但仍有直连：先直连（直连排第一）
+    let primary = url
+    if (
+      !local
+      && companion?.directUrl
+      && isDirectCdnUrl(companion.directUrl)
+      && isPlayProxyUrl(url)
+    ) {
+      primary = companion.directUrl
+    }
+    try {
+      await startPlaybackFromUrl(primary, {
+        resumeTime,
+        item: playItem,
+        source: playSource,
+        isLocal: local,
+        quality,
+      })
+      // 直连「假成功」探测：约 1s 后仍无进度/已暂停/报错 → 切代理（对齐 lxserver）
+      if (!local && isDirectCdnUrl(primary)) {
+        await new Promise((r) => setTimeout(r, 1000))
+        if (intent !== playIntentToken || previewSwitchInFlight) return
+        const t0 = Number(audio?.currentTime) || 0
+        const failed = Boolean(audio?.error)
+          || Boolean(audio?.paused)
+          || t0 < 0.15
+        if (failed) {
+          throw Object.assign(new Error('直连播放异常，改用代理'), { code: 'DIRECT_PLAY_FAILED' })
+        }
+      }
+      return
+    } catch (e) {
+      if (e?.aborted || intent !== playIntentToken || previewSwitchInFlight) throw e
+      if (local || isPlayProxyUrl(primary) || isAutoplayBlockedError(e)) throw e
+      if (!isRetryablePlayError(e) && e?.code !== 'DIRECT_PLAY_FAILED') throw e
+      const proxyUrl = companion?.proxyUrl
+        || buildClientPlayProxyUrl(companion?.directUrl || primary, playSource)
+      if (!proxyUrl || urlsMatch(proxyUrl, primary)) throw e
+      // 直连失败 → 同源代理（对齐 lxserver 自动代理）
+      clearCachedPlayUrl(playItem, playSource, cacheQuality)
+      recoverPlaybackPipeline(getTrackKey(playItem, playSource), playItem, playSource, quality)
+      await startPlaybackFromUrl(proxyUrl, {
+        resumeTime,
+        item: playItem,
+        source: playSource,
+        isLocal: false,
+        quality,
+      })
+      rememberLoadedPlayUrl(playItem, playSource, proxyUrl, cacheQuality)
+      setPlayUrlCompanion(companionKey, {
+        ...(companion || {}),
+        proxyUrl,
+        directUrl: companion?.directUrl || (isDirectCdnUrl(primary) ? primary : ''),
+        mode: 'proxy',
+      })
+    }
+  }
+
   async function tryPlayAtQuality(playItem, playSource, quality, {
     forceRefresh = false,
     forceDirectLocal = false,
@@ -7228,13 +7340,7 @@ export async function playTrackAt(index, {
         isLocal: local,
       })
     } else if (!bypassCache && canReuseLoadedAudio(cachedUrl, playItem, playSource)) {
-      await startPlaybackFromUrl(cachedUrl, {
-        resumeTime,
-        item: playItem,
-        source: playSource,
-        isLocal: isLocalTrack(playItem, playSource),
-        quality,
-      })
+      await playWithProxyFallback(cachedUrl, playItem, playSource, quality, cacheQuality)
     } else {
       const url = cachedUrl || await resolvePlayUrl(playItem, playSource, quality, {
         signal: playUrlController.signal,
@@ -7246,13 +7352,7 @@ export async function playTrackAt(index, {
         skipSourceIds,
       })
       if (!url) throw new Error('获取播放链接失败')
-      await startPlaybackFromUrl(url, {
-        resumeTime,
-        item: playItem,
-        source: playSource,
-        isLocal: isLocalTrack(playItem, playSource),
-        quality,
-      })
+      await playWithProxyFallback(url, playItem, playSource, quality, cacheQuality)
     }
   }
 
@@ -7731,8 +7831,8 @@ function isRetryablePlayError(error) {
   if (error?.aborted || isBenignPlayInterrupt(error) || isAutoplayBlockedError(error)) return false
   if (isMissingLocalFileError(error)) return true
   // 单平台关闭：继续换其它平台；仅全部失败时才把最后错误抛给 UI
-  return /平台「.+」已关闭|平台已关闭|请在设置\s*→\s*音源管理中开启|播放链接失效|无法播放该音频|无法解码|电台流暂时|电台网络中断|音频加载超时|本地音频加载超时|本地文件暂时无法播放|本地文件加载失败|网络异常|音频加载被中止|音频解码失败|音频加载失败|获取播放链接失败|获取.*音质.*失败|未获取到URL|获取URL失败|流畅|转码|ffmpeg/i.test(text)
-    || /NotSupportedError|no supported sources|MEDIA_ERR_SRC_NOT_SUPPORTED|MEDIA_ERR_NETWORK|MEDIA_ERR_ABORTED/i.test(text)
+  return /平台「.+」已关闭|平台已关闭|请在设置\s*→\s*音源管理中开启|播放链接失效|无法播放该音频|无法解码|电台流暂时|电台网络中断|音频加载超时|本地音频加载超时|本地文件暂时无法播放|本地文件加载失败|网络异常|音频加载被中止|音频解码失败|音频加载失败|获取播放链接失败|获取.*音质.*失败|未获取到URL|获取URL失败|直连播放异常|流畅|转码|ffmpeg/i.test(text)
+    || /NotSupportedError|no supported sources|MEDIA_ERR_SRC_NOT_SUPPORTED|MEDIA_ERR_NETWORK|MEDIA_ERR_ABORTED|DIRECT_PLAY_FAILED/i.test(text)
 }
 
 function isBenignPlayInterrupt(error) {

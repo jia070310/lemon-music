@@ -980,3 +980,27 @@ test('uiRegistry: 服务端拒绝插件登记宿主保留路径与路由名', as
   }
 })
 
+test('onlineCatalog: 自定义商店地址拒绝回环/私网/云元数据 SSRF 地址', async () => {
+  const { addPluginStoreCatalog, fetchAndValidateStoreCatalog } = await import('./onlineCatalog.js')
+  const blockedUrls = [
+    'http://127.0.0.1:8080/catalog.json',
+    'http://localhost/catalog.json',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://10.0.0.201/catalog.json',
+    'http://192.168.1.1/catalog.json',
+    'http://[::1]/catalog.json',
+  ]
+  for (const badUrl of blockedUrls) {
+    await assert.rejects(
+      () => addPluginStoreCatalog({ name: 'bad', url: badUrl }),
+      (err) => err?.code === 'INVALID_STORE_URL',
+      `addPluginStoreCatalog must reject ${badUrl}`,
+    )
+    await assert.rejects(
+      () => fetchAndValidateStoreCatalog(badUrl),
+      (err) => err?.code === 'INVALID_STORE_URL',
+      `fetchAndValidateStoreCatalog must reject ${badUrl}`,
+    )
+  }
+})
+

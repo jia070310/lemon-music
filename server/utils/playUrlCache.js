@@ -1,5 +1,5 @@
 /** 试听链接内存缓存（平台 CDN 链接通常很快失效，不宜缓存太久） */
-const PLAY_URL_TTL_MS = 8 * 60 * 1000
+const PLAY_URL_TTL_MS = 5 * 60 * 1000
 const MAX_ENTRIES = 120
 
 /**
@@ -61,6 +61,14 @@ function cloneEntry(entry) {
 
 export function buildPlayUrlCacheKey(source, songId, quality = '128k') {
   return `${source || ''}:${songId || ''}:${quality || '128k'}`
+}
+
+/** QQ/酷狗等 vkey 更短命，缩短缓存降低「死链复播」 */
+export function playUrlTtlForSource(source = '') {
+  const s = String(source || '').toLowerCase().trim()
+  if (s === 'tx' || s === 'kg') return 2.5 * 60 * 1000
+  if (s === 'wy' || s === 'kw' || s === 'mg') return 4 * 60 * 1000
+  return PLAY_URL_TTL_MS
 }
 
 export function getCachedPlayUrlEntry(key) {
@@ -173,8 +181,13 @@ function normalizeFetchedResult(result) {
   return null
 }
 
-/** 合并同一首歌的并发取链请求并返回完整缓存条目（含 sourceInfo） */
-export async function getOrFetchPlayUrlEntry(key, fetcher, { bypassCache = false } = {}) {
+/**
+ * 合并同一首歌的并发取链请求并返回完整缓存条目（含 sourceInfo）。
+ * @param {string} key
+ * @param {() => Promise<string | { url: string, ttlMs?: number, sourceId?: string, platform?: string, sourceInfo?: CachedSourceInfo|null }>} fetcher 应返回原始 CDN 直链或含元数据对象
+ * @param {{ bypassCache?: boolean, ttlMs?: number }} [opts]
+ */
+export async function getOrFetchPlayUrlEntry(key, fetcher, { bypassCache = false, ttlMs } = {}) {
   if (!bypassCache) {
     const cached = getCachedPlayUrlEntry(key)
     if (cached) return { ...cached, cached: true }
@@ -186,22 +199,26 @@ export async function getOrFetchPlayUrlEntry(key, fetcher, { bypassCache = false
     }
   }
 
+  const fallbackTtlMs = Number(ttlMs) > 0 ? Number(ttlMs) : PLAY_URL_TTL_MS
   const startEpoch = getKeyEpoch(key)
   const promise = Promise.resolve()
     .then(fetcher)
     .then((raw) => {
       const normalized = normalizeFetchedResult(raw)
       if (!normalized?.url) return null
+      const effectiveTtlMs = normalized.ttlMs != null && Number.isFinite(Number(normalized.ttlMs))
+        ? Number(normalized.ttlMs)
+        : fallbackTtlMs
       // 仅当期间未发生 clear / bypassCache 新写入时回写缓存，防止慢速老 inflight 覆盖新缓存
       if (getKeyEpoch(key) === startEpoch) {
-        setCachedPlayUrl(key, normalized.url, normalized)
+        setCachedPlayUrl(key, normalized.url, { ...normalized, ttlMs: effectiveTtlMs })
         const stored = getCachedPlayUrlEntry(key)
         if (stored) return stored
       }
       const sourceInfo = sanitizeSourceInfo(normalized.sourceInfo)
       return {
         url: normalized.url,
-        expiresAt: Date.now(),
+        expiresAt: Date.now() + effectiveTtlMs,
         sourceId: String(normalized.sourceId || sourceInfo?.id || '').trim(),
         platform: String(normalized.platform || '').trim().toLowerCase(),
         sourceInfo,
@@ -218,8 +235,13 @@ export async function getOrFetchPlayUrlEntry(key, fetcher, { bypassCache = false
   return entry ? { ...cloneEntry(entry), cached: false } : null
 }
 
-/** 合并同一首歌的并发取链请求（向后兼容，返回 URL 字符串） */
-export async function getOrFetchPlayUrl(key, fetcher) {
-  const entry = await getOrFetchPlayUrlEntry(key, fetcher)
+/**
+ * 合并同一首歌的并发取链请求（向后兼容，返回 URL 字符串）。
+ * @param {string} key
+ * @param {() => Promise<string>} fetcher 应返回「原始 CDN 直链」
+ * @param {{ bypassCache?: boolean, ttlMs?: number }} [opts]
+ */
+export async function getOrFetchPlayUrl(key, fetcher, opts = {}) {
+  const entry = await getOrFetchPlayUrlEntry(key, fetcher, opts)
   return entry?.url || ''
 }
