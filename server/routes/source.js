@@ -635,6 +635,16 @@ sourceRouter.post('/health/report', (req, res) => {
     if (!sourceId || sourceId.length > 120 || REPORT_CONTROL_OR_SPACE_RE.test(sourceId)) {
       return res.status(400).json({ error: '缺少或无效的 sourceId' })
     }
+    const existsRow = getDB().prepare('SELECT id FROM user_apis WHERE id = ?').get(sourceId)
+    if (!existsRow) {
+      return res.status(400).json({ error: '音源不存在', code: 'SOURCE_NOT_FOUND' })
+    }
+    if (req.user?.role !== 'admin') {
+      const userActiveIds = getStoredActiveSourceIds(req.user?.id)
+      if (!Array.isArray(userActiveIds) || !userActiveIds.includes(sourceId)) {
+        return res.status(403).json({ error: '无权上报未激活音源的健康状态', code: 'SOURCE_NOT_ACTIVE' })
+      }
+    }
     const isPreview = Boolean(body.isPreview)
     const rawPlatform = String(body.platform || body.source || '').trim().toLowerCase()
     const platform = rawPlatform && REPORT_PLATFORM_RE.test(rawPlatform) ? rawPlatform : ''

@@ -11,6 +11,29 @@ const MAX_ENTRIES = 120
 const cache = new Map()
 /** @type {Map<string, Promise<PlayUrlCacheEntry|null>>} */
 const inflightFetches = new Map()
+/** @type {Map<string, number>} per-key 单调 epoch，防止慢速老 inflight 覆盖期间清理或新写入的缓存 */
+const keyEpochs = new Map()
+let nextEpochSeq = 0
+
+function getKeyEpoch(key) {
+  return key ? (keyEpochs.get(key) || 0) : 0
+}
+
+function bumpKeyEpoch(key) {
+  if (!key) return 0
+  const seq = ++nextEpochSeq
+  if (keyEpochs.has(key)) keyEpochs.delete(key)
+  keyEpochs.set(key, seq)
+  if (keyEpochs.size > MAX_ENTRIES * 4) {
+    for (const k of keyEpochs.keys()) {
+      if (keyEpochs.size <= MAX_ENTRIES * 2) break
+      if (!cache.has(k) && !inflightFetches.has(k)) {
+        keyEpochs.delete(k)
+      }
+    }
+  }
+  return seq
+}
 
 function sanitizeSourceInfo(raw) {
   if (!raw || typeof raw !== 'object') return null
@@ -81,6 +104,7 @@ export function setCachedPlayUrl(key, url, ttlOrOpts = PLAY_URL_TTL_MS, extraOpt
   }
   if (cache.has(key)) cache.delete(key)
   cache.set(key, entry)
+  bumpKeyEpoch(key)
   if (cache.size > MAX_ENTRIES) {
     const oldest = cache.keys().next().value
     if (oldest) cache.delete(oldest)
@@ -88,7 +112,10 @@ export function setCachedPlayUrl(key, url, ttlOrOpts = PLAY_URL_TTL_MS, extraOpt
 }
 
 export function clearCachedPlayUrl(key) {
-  if (key) cache.delete(key)
+  if (!key) return
+  cache.delete(key)
+  inflightFetches.delete(key)
+  bumpKeyEpoch(key)
 }
 
 export function clearCachedPlayUrlsBySource(sourceId, platform = '') {
@@ -103,6 +130,8 @@ export function clearCachedPlayUrlsBySource(sourceId, platform = '') {
       if (entryPlat !== plat) continue
     }
     cache.delete(key)
+    inflightFetches.delete(key)
+    bumpKeyEpoch(key)
     removed += 1
   }
   return removed
@@ -110,7 +139,11 @@ export function clearCachedPlayUrlsBySource(sourceId, platform = '') {
 
 export function trimPlayUrlCache(keepEntries = 40) {
   if (keepEntries <= 0) {
+    for (const key of new Set([...cache.keys(), ...inflightFetches.keys()])) {
+      bumpKeyEpoch(key)
+    }
     cache.clear()
+    inflightFetches.clear()
     return
   }
   while (cache.size > keepEntries) {
@@ -153,14 +186,18 @@ export async function getOrFetchPlayUrlEntry(key, fetcher, { bypassCache = false
     }
   }
 
+  const startEpoch = getKeyEpoch(key)
   const promise = Promise.resolve()
     .then(fetcher)
     .then((raw) => {
       const normalized = normalizeFetchedResult(raw)
       if (!normalized?.url) return null
-      setCachedPlayUrl(key, normalized.url, normalized)
-      const stored = getCachedPlayUrlEntry(key)
-      if (stored) return stored
+      // 仅当期间未发生 clear / bypassCache 新写入时回写缓存，防止慢速老 inflight 覆盖新缓存
+      if (getKeyEpoch(key) === startEpoch) {
+        setCachedPlayUrl(key, normalized.url, normalized)
+        const stored = getCachedPlayUrlEntry(key)
+        if (stored) return stored
+      }
       const sourceInfo = sanitizeSourceInfo(normalized.sourceInfo)
       return {
         url: normalized.url,

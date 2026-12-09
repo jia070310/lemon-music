@@ -286,4 +286,25 @@ test('POST /api/library/organize：groupByInitial 支持同库原地重排、已
   assert.equal(fs.existsSync(linOld), true)
   assert.equal(fs.existsSync(path.join(outsideDir, '林俊杰')), false)
   fs.unlinkSync(symlinkInitial)
+
+  // 6. targetDir 自身或其尚不存在子路径的已存在祖先是指向外部的符号链接时，必须在 mkdirSync 前拒绝
+  const escapeTargetLink = path.join(musicDir, 'escape_target')
+  fs.symlinkSync(outsideDir, escapeTargetLink)
+  const nestedEscapeTarget = path.join(escapeTargetLink, 'should_not_exist_dir')
+  const resTargetSymlink = await fetch(`${baseUrl}/api/library/organize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      targetDir: nestedEscapeTarget,
+      scope: 'files',
+      filePaths: [linOld],
+      groupByInitial: true,
+    }),
+  })
+  assert.equal(resTargetSymlink.status, 500)
+  const bodyTargetSymlink = await resTargetSymlink.json()
+  assert.match(bodyTargetSymlink.error, /符号链接/)
+  assert.equal(fs.existsSync(path.join(outsideDir, 'should_not_exist_dir')), false)
+  assert.equal(fs.existsSync(linOld), true)
+  fs.unlinkSync(escapeTargetLink)
 })

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import {
+  sanitizePathSegment,
   resolveDownloadGroupMode,
   resolveDownloadGroupDir,
   joinDownloadGroupSegments,
@@ -125,5 +126,33 @@ test('joinDownloadGroupSegments 防套娃正确且不误剥普通父目录', () 
   assert.equal(
     joinDownloadGroupSegments(path.resolve('/downloads/周杰伦'), ['周杰伦', '七里香']),
     path.resolve('/downloads/周杰伦/七里香'),
+  )
+})
+
+test('sanitizePathSegment 与 joinDownloadGroupSegments 防御 . / .. 路径穿越', () => {
+  assert.equal(sanitizePathSegment('.'), '')
+  assert.equal(sanitizePathSegment('..'), '')
+  assert.equal(sanitizePathSegment('  ..  '), '')
+  assert.equal(sanitizePathSegment('周杰伦'), '周杰伦')
+
+  const base = path.resolve('/downloads/music')
+  assert.equal(joinDownloadGroupSegments(base, ['..']), base)
+  assert.equal(joinDownloadGroupSegments(base, ['.']), base)
+  assert.equal(joinDownloadGroupSegments(base, ['..', 'etc']), path.join(base, 'etc'))
+
+  assert.equal(
+    resolveDownloadGroupDir(base, { 'download.savePathGroupBy': 'initial-artist-album' }, {
+      singer: '..',
+      album: '.',
+      listName: '..',
+    }),
+    base,
+  )
+  assert.equal(
+    resolveDownloadGroupDir(base, { 'download.savePathGroupBy': 'initial-artist-album' }, {
+      singer: '周杰伦',
+      album: '..',
+    }),
+    path.join(base, 'Z', '周杰伦'),
   )
 })

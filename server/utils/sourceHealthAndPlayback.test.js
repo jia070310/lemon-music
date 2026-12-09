@@ -19,6 +19,7 @@ import {
   SHORT_COOLDOWN_TTL_MS,
   recordSourceHealthOutcome,
   getSourceShortCooldown,
+  getSourceHealth,
   clearSourceShortCooldown,
   clearSourceHealth,
   sourceHealthPublicView,
@@ -41,6 +42,8 @@ let server
 let baseUrl = ''
 let testUser
 let authToken = ''
+let normalUser
+let normalToken = ''
 
 function buildLxMockScript(name, urlExpr) {
   return `
@@ -64,11 +67,11 @@ function buildLxMockScript(name, urlExpr) {
   `
 }
 
-async function apiPost(reqPath, body) {
+async function apiPost(reqPath, body, token = authToken) {
   const res = await fetch(`${baseUrl}${reqPath}`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${authToken}`,
+      Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
@@ -86,6 +89,13 @@ test.before(async () => {
   })
   const sess = createSession(testUser.id)
   authToken = sess.token
+
+  normalUser = createUser({
+    username: 'lh07_normal',
+    password: 'password123',
+    role: 'user',
+  })
+  normalToken = createSession(normalUser.id).token
 
   // 注册 playUrlResolve 能力，让 POST /api/play/url 走真实在线取链链路
   registerCapabilities('test.lh07.online', {
@@ -165,17 +175,41 @@ test('LH-07 #1: POST /api/play/url 缓存命中回传 sourceInfo，skipSourceIds
   assert.equal('token' in second.json.sourceInfo, false)
   assert.equal('url' in second.json.sourceInfo, false)
 
-  // 3) 传入 skipSourceIds: ['src_a']（即便未传 refresh）必须绕过旧缓存，切到 src_b 并刷新缓存归属
+  // 2.5) 显式指定与缓存一致的 sourceApiId：仍正常命中缓存
+  const sameSourceHit = await apiPost('/api/play/url', {
+    source: 'tx',
+    songId: 'song_cache_01',
+    quality: '320k',
+    sourceApiId: 'src_a',
+  })
+  assert.equal(sameSourceHit.status, 200)
+  assert.equal(sameSourceHit.json.cached, true)
+  assert.equal(sameSourceHit.json.sourceInfo?.id, 'src_a')
+
+  // 2.6) [HOST-LH07-001] 显式指定不同 sourceApiId（无 refresh/skipSourceIds）必须穿透旧源缓存重取并更新缓存
+  const switchedByApiId = await apiPost('/api/play/url', {
+    source: 'tx',
+    songId: 'song_cache_01',
+    quality: '320k',
+    sourceApiId: 'src_b',
+  })
+  assert.equal(switchedByApiId.status, 200)
+  assert.equal(switchedByApiId.json.cached, undefined)
+  assert.equal(switchedByApiId.json.sourceInfo?.id, 'src_b')
+  assert.match(switchedByApiId.json.url, /%2Fb%2Fsong_cache_01\.mp3|\/b\/song_cache_01\.mp3/)
+  assert.equal(getCachedPlayUrlEntry(buildPlayUrlCacheKey('tx', 'song_cache_01', '320k'))?.sourceId, 'src_b')
+
+  // 3) 传入 skipSourceIds: ['src_b']（即便未传 refresh）必须绕过旧缓存，切回 src_a 并刷新缓存归属
   const skipped = await apiPost('/api/play/url', {
     source: 'tx',
     songId: 'song_cache_01',
     quality: '320k',
-    skipSourceIds: ['src_a'],
+    skipSourceIds: ['src_b'],
   })
   assert.equal(skipped.status, 200)
-  assert.equal(skipped.json.sourceInfo?.id, 'src_b')
+  assert.equal(skipped.json.sourceInfo?.id, 'src_a')
   const cachedEntry = getCachedPlayUrlEntry(buildPlayUrlCacheKey('tx', 'song_cache_01', '320k'))
-  assert.equal(cachedEntry?.sourceId, 'src_b')
+  assert.equal(cachedEntry?.sourceId, 'src_a')
 })
 
 test('LH-07 #2: 连续 2 次 actualSec < 5 触发 10 分钟短冷却、清该源该平台脏缓存、重度降权排序，完整播放后解除', async () => {
@@ -298,6 +332,7 @@ test('LH-07 #4: POST /api/source/health/report 仅清命中该源的脏缓存，
   trimPlayUrlCache(0)
   clearSourceHealth('src_bad_rep')
   clearSourceShortCooldown('src_bad_rep')
+  seedUserApiRow('src_bad_rep', 'BadRep', buildLxMockScript('BadRep', '`https://cdn.example.com/badrep/${info.musicInfo.songId}.mp3`'))
 
   const keyOwned = buildPlayUrlCacheKey('tx', 'song_owned', '320k')
   const keyOther = buildPlayUrlCacheKey('tx', 'song_other', '320k')
@@ -396,4 +431,98 @@ test('LH-07 #5: requestSourceWithMeta 拦截加密容器链接（.mgg/.mflac/百
     }, { allowedSourceIds: ['src_encrypted'] }),
     (err) => err instanceof Error && err.code === 'ENCRYPTED_AUDIO_URL',
   )
+})
+
+test('LH-07 #6 [HOST-LH07-002]: health/report 校验 sourceId 存在性与普通用户激活归属，且空 platform 绝不触发全平台冷却与跨平台清缓存', async () => {
+  trimPlayUrlCache(0)
+  const ghostId = 'src_ghost_nonexistent_999'
+  const activeId = 'src_user_active_01'
+  const inactiveId = 'src_user_inactive_02'
+  clearSourceHealth(ghostId)
+  clearSourceHealth(activeId)
+  clearSourceHealth(inactiveId)
+  clearSourceShortCooldown(ghostId)
+  clearSourceShortCooldown(activeId)
+  clearSourceShortCooldown(inactiveId)
+
+  seedUserApiRow(activeId, 'UserActive01', buildLxMockScript('UserActive01', '`https://cdn.example.com/ua/${info.musicInfo.songId}.mp3`'))
+  seedUserApiRow(inactiveId, 'UserInactive02', buildLxMockScript('UserInactive02', '`https://cdn.example.com/ui/${info.musicInfo.songId}.mp3`'))
+  saveActiveSourceIds([activeId], normalUser.id)
+
+  const keyTx = buildPlayUrlCacheKey('tx', 'guard_song_1', '320k')
+  const keyWy = buildPlayUrlCacheKey('wy', 'guard_song_2', '320k')
+  const keyInactive = buildPlayUrlCacheKey('tx', 'guard_song_3', '320k')
+  setCachedPlayUrl(keyTx, '/api/play/proxy?url=active-tx', { sourceId: activeId, platform: 'tx' })
+  setCachedPlayUrl(keyWy, '/api/play/proxy?url=active-wy', { sourceId: activeId, platform: 'wy' })
+  setCachedPlayUrl(keyInactive, '/api/play/proxy?url=inactive-tx', { sourceId: inactiveId, platform: 'tx' })
+
+  // 1) 虚构 sourceId 返回 400 且不污染 SQLite source.health 与 shortCooldownMap
+  const ghostRes = await apiPost('/api/source/health/report', {
+    sourceId: ghostId,
+    isPreview: true,
+    platform: 'tx',
+    actualSec: 2,
+  })
+  assert.equal(ghostRes.status, 400)
+  assert.equal(ghostRes.json?.code, 'SOURCE_NOT_FOUND')
+  assert.equal(getSourceHealth(ghostId), null)
+  assert.equal(getSourceShortCooldown(ghostId, 'tx').active, false)
+
+  // 2) 普通用户对未激活音源上报返回 403 且不清缓存、不写健康记录
+  const forbiddenRes = await apiPost('/api/source/health/report', {
+    sourceId: inactiveId,
+    isPreview: true,
+    platform: 'tx',
+    songId: 'guard_song_3',
+    quality: '320k',
+    actualSec: 2,
+  }, normalToken)
+  assert.equal(forbiddenRes.status, 403)
+  assert.equal(forbiddenRes.json?.code, 'SOURCE_NOT_ACTIVE')
+  assert.equal(getCachedPlayUrl(keyInactive), '/api/play/proxy?url=inactive-tx')
+  assert.equal(getSourceHealth(inactiveId), null)
+
+  // 3) 普通用户对其已激活音源连续 2 次提交空 platform（'' 与 'all'），绝不触发全平台短冷却与跨平台清缓存
+  const empty1 = await apiPost('/api/source/health/report', {
+    sourceId: activeId,
+    isPreview: true,
+    platform: '',
+    actualSec: 1.8,
+  }, normalToken)
+  const empty2 = await apiPost('/api/source/health/report', {
+    sourceId: activeId,
+    isPreview: true,
+    platform: 'all',
+    actualSec: 2.1,
+  }, normalToken)
+  assert.equal(empty1.status, 200)
+  assert.equal(empty2.status, 200)
+  assert.equal(empty2.json.health.shortCooldownRemainingSec, 0)
+  assert.deepEqual(empty2.json.health.shortCooldownPlatforms, [])
+  assert.equal(getSourceShortCooldown(activeId, 'tx').active, false)
+  assert.equal(getSourceShortCooldown(activeId, 'wy').active, false)
+  assert.equal(getSourceShortCooldown(activeId, '').active, false)
+  // 跨平台缓存完全保留未被清空
+  assert.equal(getCachedPlayUrl(keyTx), '/api/play/proxy?url=active-tx')
+  assert.equal(getCachedPlayUrl(keyWy), '/api/play/proxy?url=active-wy')
+
+  // 4) 同普通用户对明确平台 tx 连续 2 次上报 <5s，只冷却 tx 并仅清 tx 缓存，不伤 wy
+  const tx1 = await apiPost('/api/source/health/report', {
+    sourceId: activeId,
+    isPreview: true,
+    platform: 'tx',
+    actualSec: 2.0,
+  }, normalToken)
+  const tx2 = await apiPost('/api/source/health/report', {
+    sourceId: activeId,
+    isPreview: true,
+    platform: 'tx',
+    actualSec: 2.2,
+  }, normalToken)
+  assert.equal(tx1.status, 200)
+  assert.equal(tx2.status, 200)
+  assert.equal(getSourceShortCooldown(activeId, 'tx').active, true)
+  assert.equal(getSourceShortCooldown(activeId, 'wy').active, false)
+  assert.equal(getCachedPlayUrl(keyTx), '')
+  assert.equal(getCachedPlayUrl(keyWy), '/api/play/proxy?url=active-wy')
 })

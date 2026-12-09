@@ -127,7 +127,7 @@ function getSourceShortCooldownSummary(sourceId, opts = {}) {
   const platforms = []
   let maxRemainingSec = 0
   for (const [key, entry] of shortCooldownMap.entries()) {
-    if (entry.sourceId !== id) continue
+    if (entry.sourceId !== id || !entry.platform) continue
     if (entry.cooldownUntil <= 0) continue
     if (nowMs >= entry.cooldownUntil) {
       shortCooldownMap.delete(key)
@@ -136,8 +136,8 @@ function getSourceShortCooldownSummary(sourceId, opts = {}) {
     const remainingSec = Math.max(1, Math.ceil((entry.cooldownUntil - nowMs) / 1000))
     if (remainingSec > maxRemainingSec) maxRemainingSec = remainingSec
     platforms.push({
-      id: entry.platform || 'all',
-      label: entry.platform ? platformLabel(entry.platform) : '全局',
+      id: entry.platform,
+      label: platformLabel(entry.platform),
       remainingSec,
       consecutiveShortCount: entry.consecutiveShortCount || 0,
     })
@@ -151,18 +151,12 @@ function getSourceShortCooldownSummary(sourceId, opts = {}) {
 
 export function getSourceShortCooldown(sourceId, platform = '', opts = {}) {
   const id = String(sourceId || '').trim()
-  if (!id) {
+  const plat = normalizePlatform(platform)
+  if (!id || !plat) {
     return { active: false, remainingSec: 0, cooldownUntil: 0, consecutiveShortCount: 0 }
   }
   const nowMs = resolveNowMs(opts?.now)
-  const plat = normalizePlatform(platform)
-  const exact = readShortCooldownEntry(shortCooldownKey(id, plat), nowMs)
-  const fallback = (!exact || exact.cooldownUntil <= nowMs) && plat
-    ? readShortCooldownEntry(shortCooldownKey(id, ''), nowMs)
-    : null
-  const picked = (exact && exact.cooldownUntil > nowMs)
-    ? exact
-    : ((fallback && fallback.cooldownUntil > nowMs) ? fallback : exact)
+  const picked = readShortCooldownEntry(shortCooldownKey(id, plat), nowMs)
   if (!picked) {
     return { active: false, remainingSec: 0, cooldownUntil: 0, consecutiveShortCount: 0 }
   }
@@ -337,43 +331,45 @@ export function recordSourceHealthOutcome(sourceId, isPreview, platform = '', us
   map[id] = next
   writeAll(map)
 
-  // < 5s 极短占位音频自动短冷却（纯内存状态机）
-  const nowMs = resolveNowMs(opts?.now)
-  const ttlMs = (opts?.cooldownTtlMs != null && Number.isFinite(Number(opts.cooldownTtlMs)) && Number(opts.cooldownTtlMs) > 0)
-    ? Number(opts.cooldownTtlMs)
-    : SHORT_COOLDOWN_TTL_MS
-  const actualSec = opts?.actualSec != null ? Number(opts.actualSec) : NaN
-  const cdKey = shortCooldownKey(id, plat)
-  if (!previewFlag) {
-    shortCooldownMap.delete(cdKey)
-  } else if (Number.isFinite(actualSec) && actualSec > 0 && actualSec < SHORT_AUDIO_THRESHOLD_SEC) {
-    const existing = readShortCooldownEntry(cdKey, nowMs)
-    const consecutiveShortCount = (existing?.consecutiveShortCount || 0) + 1
-    let cooldownUntil = existing?.cooldownUntil || 0
-    if (consecutiveShortCount >= SHORT_COOLDOWN_CONSECUTIVE_THRESHOLD) {
-      cooldownUntil = nowMs + ttlMs
-      clearCachedPlayUrlsBySource(id, plat)
-    }
-    if (shortCooldownMap.has(cdKey)) shortCooldownMap.delete(cdKey)
-    shortCooldownMap.set(cdKey, {
-      sourceId: id,
-      platform: plat,
-      consecutiveShortCount,
-      cooldownUntil,
-      updatedAt: nowMs,
-    })
-    pruneShortCooldownMap(nowMs)
-  } else if (Number.isFinite(actualSec) && actualSec >= SHORT_AUDIO_THRESHOLD_SEC) {
-    const existing = readShortCooldownEntry(cdKey, nowMs)
-    if (existing) {
-      if (existing.cooldownUntil > nowMs) {
-        shortCooldownMap.set(cdKey, {
-          ...existing,
-          consecutiveShortCount: 0,
-          updatedAt: nowMs,
-        })
-      } else {
-        shortCooldownMap.delete(cdKey)
+  // < 5s 极短占位音频自动短冷却（纯内存状态机；仅归属明确平台时生效，杜绝空平台触发全平台全局冷却与跨平台清缓存）
+  if (plat) {
+    const nowMs = resolveNowMs(opts?.now)
+    const ttlMs = (opts?.cooldownTtlMs != null && Number.isFinite(Number(opts.cooldownTtlMs)) && Number(opts.cooldownTtlMs) > 0)
+      ? Number(opts.cooldownTtlMs)
+      : SHORT_COOLDOWN_TTL_MS
+    const actualSec = opts?.actualSec != null ? Number(opts.actualSec) : NaN
+    const cdKey = shortCooldownKey(id, plat)
+    if (!previewFlag) {
+      shortCooldownMap.delete(cdKey)
+    } else if (Number.isFinite(actualSec) && actualSec > 0 && actualSec < SHORT_AUDIO_THRESHOLD_SEC) {
+      const existing = readShortCooldownEntry(cdKey, nowMs)
+      const consecutiveShortCount = (existing?.consecutiveShortCount || 0) + 1
+      let cooldownUntil = existing?.cooldownUntil || 0
+      if (consecutiveShortCount >= SHORT_COOLDOWN_CONSECUTIVE_THRESHOLD) {
+        cooldownUntil = nowMs + ttlMs
+        clearCachedPlayUrlsBySource(id, plat)
+      }
+      if (shortCooldownMap.has(cdKey)) shortCooldownMap.delete(cdKey)
+      shortCooldownMap.set(cdKey, {
+        sourceId: id,
+        platform: plat,
+        consecutiveShortCount,
+        cooldownUntil,
+        updatedAt: nowMs,
+      })
+      pruneShortCooldownMap(nowMs)
+    } else if (Number.isFinite(actualSec) && actualSec >= SHORT_AUDIO_THRESHOLD_SEC) {
+      const existing = readShortCooldownEntry(cdKey, nowMs)
+      if (existing) {
+        if (existing.cooldownUntil > nowMs) {
+          shortCooldownMap.set(cdKey, {
+            ...existing,
+            consecutiveShortCount: 0,
+            updatedAt: nowMs,
+          })
+        } else {
+          shortCooldownMap.delete(cdKey)
+        }
       }
     }
   }

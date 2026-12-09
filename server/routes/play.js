@@ -250,11 +250,16 @@ export async function resolvePlayStreamRel(req) {
   const type = quality || body.quality || 'original'
   const musicInfo = buildMusicInfo({ ...body, source, quality: type })
   const cacheKey = buildPlayUrlCacheKey(source, musicInfo.songId, type)
-  // 指定 sourceApiId 只是优选音源，不应绕过取链缓存（否则插件化后每次点播都重新 musicUrl）
-  const bypassCache = Boolean(refresh)
+  const requestedSourceId = String(sourceApiId || '').trim()
+  // 指定 sourceApiId 与缓存一致（或未指定）时保留取链缓存；若显式切源且缓存归属为其它音源，视为未命中并重取
+  let bypassCache = Boolean(refresh)
     || (Array.isArray(skipSourceIds) && skipSourceIds.length > 0)
   if (refresh) clearCachedPlayUrl(cacheKey)
-  const cached = bypassCache ? null : getCachedPlayUrlEntry(cacheKey)
+  let cached = bypassCache ? null : getCachedPlayUrlEntry(cacheKey)
+  if (cached && requestedSourceId && cached.sourceId && cached.sourceId !== requestedSourceId) {
+    cached = null
+    bypassCache = true
+  }
   if (cached) {
     const cachedSourceInfo = cached.sourceInfo || (cached.sourceId
       ? { id: cached.sourceId, name: cached.sourceId, switched: false, fromId: null, fromName: null }

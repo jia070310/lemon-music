@@ -4,7 +4,9 @@ import { isPlaceholderName } from './filenameParse.js'
 import { getPinyinInitial } from '../../shared/pinyinInitial.js'
 
 export function sanitizePathSegment(name) {
-  return String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim()
+  const cleaned = String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim()
+  if (!cleaned || cleaned === '.' || cleaned === '..') return ''
+  return cleaned
 }
 
 const VARIOUS_ARTISTS_DIR = '群星 (Various Artists)'
@@ -163,7 +165,13 @@ export function joinDownloadGroupSegments(savePath, segments = [], options = {})
     }
   }
 
-  return path.join(root, ...segs)
+  const baseRoot = path.resolve(root)
+  const joined = path.resolve(baseRoot, ...segs)
+  const rootPrefix = baseRoot.endsWith(path.sep) ? baseRoot : `${baseRoot}${path.sep}`
+  if (joined !== baseRoot && !joined.startsWith(rootPrefix)) {
+    return path.resolve(savePath || '.')
+  }
+  return joined
 }
 
 /** 从任务或 meta 取出歌单文件夹名（循序/批量下载可选） */

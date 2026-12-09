@@ -141,3 +141,55 @@ test('expired entry is evicted on read', () => {
   assert.equal(getCachedPlayUrl(key), '')
   assert.equal(getCachedPlayUrlEntry(key), null)
 })
+
+test('per-key epoch prevents slow inflight fetch from overwriting newer bypassCache or cleared cache', async () => {
+  trimPlayUrlCache(0)
+
+  // 场景 1：慢速普通 inflight 期间穿插快速 bypassCache 写入新源，慢请求结束后不得覆盖新缓存
+  const key1 = buildPlayUrlCacheKey('tx', 'epoch-race-1', '320k')
+  let releaseSlow1
+  const slowPromise1 = getOrFetchPlayUrlEntry(key1, () => new Promise((resolve) => {
+    releaseSlow1 = () => resolve({
+      url: '/api/play/proxy?url=stale-src-a',
+      sourceId: 'src_a',
+      platform: 'tx',
+      sourceInfo: { id: 'src_a', name: '源A' },
+    })
+  }))
+
+  // 等待微任务确保慢 inflight 已启动登记
+  await Promise.resolve()
+
+  const fastFresh = await getOrFetchPlayUrlEntry(key1, async () => ({
+    url: '/api/play/proxy?url=fresh-src-b',
+    sourceId: 'src_b',
+    platform: 'tx',
+    sourceInfo: { id: 'src_b', name: '源B' },
+  }), { bypassCache: true })
+  assert.equal(fastFresh.sourceId, 'src_b')
+  assert.equal(getCachedPlayUrlEntry(key1)?.sourceId, 'src_b')
+
+  releaseSlow1()
+  const slowResult1 = await slowPromise1
+  assert.equal(slowResult1.sourceId, 'src_a')
+  // 共享缓存必须仍保留新写入的 src_b
+  assert.equal(getCachedPlayUrlEntry(key1)?.sourceId, 'src_b')
+  assert.equal(getCachedPlayUrl(key1), '/api/play/proxy?url=fresh-src-b')
+
+  // 场景 2：慢速 inflight 期间调用 clearCachedPlayUrl，慢请求结束后不得脏回写已清理缓存
+  const key2 = buildPlayUrlCacheKey('tx', 'epoch-race-2', '320k')
+  let releaseSlow2
+  const slowPromise2 = getOrFetchPlayUrlEntry(key2, () => new Promise((resolve) => {
+    releaseSlow2 = () => resolve({
+      url: '/api/play/proxy?url=cleared-stale',
+      sourceId: 'src_stale',
+      platform: 'tx',
+    })
+  }))
+  await Promise.resolve()
+
+  clearCachedPlayUrl(key2)
+  releaseSlow2()
+  await slowPromise2
+  assert.equal(getCachedPlayUrlEntry(key2), null)
+})

@@ -4739,10 +4739,14 @@ async function autoSwitchFromPreview(item, source, failedSourceId) {
         }
 
         try {
+          const skipForAttempt = playSource === source && failedSourceId && (!sid || sid !== failedSourceId)
+            ? [failedSourceId]
+            : []
           const result = await playUrlAndVerifyFull(playItem, playSource, {
             intent,
             quality: q,
             sourceApiId: sid || undefined,
+            skipSourceIds: skipForAttempt,
           })
           if (token !== previewSwitchToken || intent !== playIntentToken) return false
           if (result.aborted) return false

@@ -1353,6 +1353,27 @@ function safeBaseName(fileName) {
     .slice(0, 200) || 'untitled'
 }
 
+/** 检查目标目录已存在的最深祖先实路径是否仍位于受控根内，防 mkdirSync 沿符号链接越界建目录 */
+function isExistingAncestorWithinRoot(dirPath, rootReal) {
+  let cur = path.resolve(dirPath)
+  const normalizedRoot = String(rootReal || '').replace(/[\\/]+$/, '')
+  if (!normalizedRoot) return false
+  const rootPrefix = normalizedRoot.endsWith(path.sep) ? normalizedRoot : `${normalizedRoot}${path.sep}`
+  while (cur) {
+    let stat = null
+    try { stat = fs.lstatSync(cur) } catch { stat = null }
+    if (stat) {
+      if (stat.isSymbolicLink() && !fs.existsSync(cur)) return false
+      const real = resolveReal(cur).replace(/[\\/]+$/, '')
+      return real === normalizedRoot || real.startsWith(rootPrefix)
+    }
+    const parent = path.dirname(cur)
+    if (!parent || parent === cur) return false
+    cur = parent
+  }
+  return false
+}
+
 /** 目录目标：必须落在用户可访问根（音乐库/下载）之内；禁止文件系统根与库根上层 */
 function assertOrganizeTargetAllowed(targetDir, userId = null) {
   if (!targetDir || typeof targetDir !== 'string') {
@@ -1364,7 +1385,7 @@ function assertOrganizeTargetAllowed(targetDir, userId = null) {
     throw new Error('目标目录不能是文件系统根目录')
   }
   const accessible = (userId ? getUserAccessibleRoots(userId) : getMusicPaths()).filter(Boolean)
-  const underAccessible = accessible.some((dir) => {
+  const matchedAccessible = accessible.filter((dir) => {
     try {
       const base = path.resolve(dir)
       return resolved === base || resolved.startsWith(base.endsWith(path.sep) ? base : `${base}${path.sep}`)
@@ -1372,8 +1393,33 @@ function assertOrganizeTargetAllowed(targetDir, userId = null) {
       return false
     }
   })
-  if (!underAccessible) {
+  if (!matchedAccessible.length) {
     throw new Error('目标目录必须位于已配置的音乐库或下载目录内')
+  }
+  const ancestorSafe = matchedAccessible.some((dir) => {
+    try {
+      const base = path.resolve(dir)
+      if (!fs.existsSync(base)) {
+        // 已配置的白名单根目录本身尚未创建时，仅允许目标等于该根或其纯子路径且不含已存在的符号链接
+        let cur = resolved
+        while (cur && cur !== base) {
+          let st = null
+          try { st = fs.lstatSync(cur) } catch { st = null }
+          if (st?.isSymbolicLink()) return false
+          const parent = path.dirname(cur)
+          if (!parent || parent === cur) break
+          cur = parent
+        }
+        return true
+      }
+      const baseReal = resolveReal(base).replace(/[\\/]+$/, '')
+      return isExistingAncestorWithinRoot(resolved, baseReal)
+    } catch {
+      return false
+    }
+  })
+  if (!ancestorSafe) {
+    throw new Error('目标目录路径包含指向音乐库或下载目录外部的符号链接')
   }
   const musicDirs = (userId ? getMusicPathsForUser(userId) : getMusicPaths()).filter(Boolean)
   for (const dir of musicDirs) {
@@ -1493,22 +1539,6 @@ function resolveOrganizeFiles(body = {}, userId = null) {
     out.push(p)
   }
   return out
-}
-
-/** 检查目标目录已存在的最深祖先实路径是否仍位于受控根内，防 mkdirSync 沿符号链接越界建目录 */
-function isExistingAncestorWithinRoot(dirPath, rootReal) {
-  let cur = path.resolve(dirPath)
-  const rootPrefix = rootReal + path.sep
-  while (cur) {
-    if (fs.existsSync(cur)) {
-      const real = resolveReal(cur)
-      return real === rootReal || real.startsWith(rootPrefix)
-    }
-    const parent = path.dirname(cur)
-    if (!parent || parent === cur) return false
-    cur = parent
-  }
-  return false
 }
 
 /** 整理音乐库：迁移到 目标目录/[首字母/]专辑艺术家(或歌手)/专辑/文件 */
