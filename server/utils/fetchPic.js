@@ -123,13 +123,20 @@ export function probeImageSize(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 16) return null
   try {
     if (buffer[0] === 0xff && buffer[1] === 0xd8) {
-      // JPEG: 找 SOF0/SOF2
+      // JPEG: 找 SOF0..SOF15（跳过连续 0xff 填充与无长度独立标记）
       let i = 2
-      while (i + 9 < buffer.length) {
+      while (i + 1 < buffer.length) {
         if (buffer[i] !== 0xff) { i += 1; continue }
-        const marker = buffer[i + 1]
+        while (i < buffer.length && buffer[i] === 0xff) i += 1
+        if (i >= buffer.length) break
+        const marker = buffer[i]
+        i += 1
+        if (marker === 0x00) continue
         if (marker === 0xd9 || marker === 0xda) break
-        const len = (buffer[i + 2] << 8) | buffer[i + 3]
+        // 无长度字段的独立标记：TEM (0x01)、RST0..RST7 (0xd0..0xd7)、SOI (0xd8)
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue
+        if (i + 2 > buffer.length) break
+        const len = (buffer[i] << 8) | buffer[i + 1]
         if (len < 2) break
         // SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
         if (
@@ -138,15 +145,17 @@ export function probeImageSize(buffer) {
           || (marker >= 0xc9 && marker <= 0xcb)
           || (marker >= 0xcd && marker <= 0xcf)
         ) {
-          const precision = buffer[i + 4]
-          const height = (buffer[i + 5] << 8) | buffer[i + 6]
-          const width = (buffer[i + 7] << 8) | buffer[i + 8]
+          if (i + 7 > buffer.length) break
+          const precision = buffer[i + 2]
+          const height = (buffer[i + 3] << 8) | buffer[i + 4]
+          const width = (buffer[i + 5] << 8) | buffer[i + 6]
           if (width > 0 && height > 0) {
             return { width, height, depth: precision || 8 }
           }
           break
         }
-        i += 2 + len
+        if (i + len > buffer.length) break
+        i += len
       }
       return null
     }

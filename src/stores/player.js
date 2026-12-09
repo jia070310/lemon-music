@@ -7248,6 +7248,7 @@ export async function playTrackAt(index, {
     ) {
       primary = companion.directUrl
     }
+    const probePreviewToken = previewSwitchToken
     try {
       await startPlaybackFromUrl(primary, {
         resumeTime,
@@ -7259,7 +7260,15 @@ export async function playTrackAt(index, {
       // 直连「假成功」探测：约 1s 后仍无进度/已暂停/报错 → 切代理（对齐 lxserver）
       if (!local && isDirectCdnUrl(primary)) {
         await new Promise((r) => setTimeout(r, 1000))
-        if (intent !== playIntentToken || previewSwitchInFlight) return
+        if (
+          intent !== playIntentToken
+          || previewSwitchInFlight
+          || probePreviewToken !== previewSwitchToken
+          || (isPaused.value && !audio?.error)
+          || !urlsMatch(audio?.src || '', primary)
+        ) {
+          return
+        }
         const t0 = Number(audio?.currentTime) || 0
         const failed = Boolean(audio?.error)
           || Boolean(audio?.paused)
@@ -7270,7 +7279,15 @@ export async function playTrackAt(index, {
       }
       return
     } catch (e) {
-      if (e?.aborted || intent !== playIntentToken || previewSwitchInFlight) throw e
+      if (
+        e?.aborted
+        || intent !== playIntentToken
+        || previewSwitchInFlight
+        || probePreviewToken !== previewSwitchToken
+        || (isPaused.value && !audio?.error && e?.code === 'DIRECT_PLAY_FAILED')
+      ) {
+        throw e
+      }
       if (local || isPlayProxyUrl(primary) || isAutoplayBlockedError(e)) throw e
       if (!isRetryablePlayError(e) && e?.code !== 'DIRECT_PLAY_FAILED') throw e
       const proxyUrl = companion?.proxyUrl

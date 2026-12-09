@@ -115,9 +115,8 @@ async function assertPlayRemoteUrl(raw) {
     return await assertPublicHttpUrl(raw)
   } catch (e) {
     if (e instanceof SafeHttpUrlError) {
-      const err = new Error(e.message || '无效播放链接')
+      const err = new SafeHttpUrlError(e.message || '无效播放链接', e.code)
       err.status = 400
-      err.code = e.code
       throw err
     }
     throw e
@@ -150,13 +149,15 @@ function wrapPlayUrl(url, source, cacheKey = '') {
 }
 
 /**
- * 对齐 lxserver：直连排第一（HTTPS CDN）；失败由前端自动切代理。
- * HTTP / 电台 / 播客仍走同源代理（混合内容与特殊头）。
+ * 对齐 lxserver：直连排第一（HTTPS 公网 CDN）；失败由前端自动切代理。
+ * HTTP / 内网地址 / 电台 / 播客仍走同源代理（混合内容、SSRF 隔离与特殊头）。
  */
-function canPreferDirectPlay(rawUrl, source = '') {
+export function canPreferDirectPlay(rawUrl, source = '') {
   const s = String(source || '').toLowerCase().trim()
   if (s === 'radio' || s === 'podcast') return false
-  return /^https:\/\//i.test(String(rawUrl || '').trim())
+  const u = String(rawUrl || '').trim()
+  if (!/^https:\/\//i.test(u)) return false
+  return isLikelyPublicHttpUrl(u)
 }
 
 /** @returns {{ rel: string, extra: object }} */
@@ -991,6 +992,10 @@ async function castCoverHandler(req, res) {
 const MAX_PLAY_PROXIES = 8
 let activePlayProxies = 0
 
+export function getActivePlayProxyCount() {
+  return activePlayProxies
+}
+
 const PLAY_PROXY_OPEN_TIMEOUT_MS = 8000
 const PLAY_PROXY_RESPONSE_TIMEOUT_MS = 15000
 // needle 的 read_timeout 是「整段 body 最长耗时」，不是空闲超时。
@@ -1001,38 +1006,96 @@ const PLAY_PROXY_MAX_REDIRECTS = 4
 const NON_AUDIO_CONTENT_TYPE_RE = /^(text\/html|text\/plain|application\/json|application\/xml|text\/xml)$/i
 
 /**
- * 手动跟随有限次公网跳转（每跳 SSRF 校验），对齐浏览器直连行为。
- * 仍用 follow_max:0 拉最终流，避免自动跳进内网。
+ * 仅探测单跳响应头（收到 header 即 abort，零响应体缓冲），避免对忽略 Range 的 CDN 整曲缓冲进内存。
  */
-async function resolvePlayProxyRedirects(startUrl, headers = {}) {
-  let current = (await assertPlayRemoteUrl(startUrl)).href
+function probePlayRedirectHeader(targetUrl, headers = {}, { signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(Object.assign(new Error('ABORTED'), { code: 'ABORTED' }))
+    }
+    const probeStream = needle.get(targetUrl, {
+      follow_max: 0,
+      headers: {
+        ...headers,
+        Range: 'bytes=0-0',
+      },
+      parse_response: false,
+      open_timeout: Math.min(PLAY_PROXY_OPEN_TIMEOUT_MS, 5000),
+      response_timeout: Math.min(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 8000),
+      read_timeout: 8000,
+    })
+    let settled = false
+    const destroyProbe = () => {
+      // 只销毁底层 HTTP ClientRequest；勿在 header 回调内同步 destroy(probeStream)，
+      // 否则 needle 在 header 后同步执行 pipeline(resp, probeStream) 会抛 ERR_STREAM_UNABLE_TO_PIPE
+      try { probeStream.request?.destroy?.() } catch {}
+      try { probeStream.request?.abort?.() } catch {}
+      try { probeStream.resume?.() } catch {}
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      destroyProbe()
+      reject(Object.assign(new Error('ABORTED'), { code: 'ABORTED' }))
+    }
+    const finish = (fn, val) => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener?.('abort', onAbort)
+      destroyProbe()
+      fn(val)
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+    probeStream.on('header', (statusCode, respHeaders) => {
+      finish(resolve, {
+        statusCode: Number(statusCode) || 0,
+        headers: respHeaders || {},
+      })
+    })
+    probeStream.on('err', (err) => finish(reject, err))
+    probeStream.on('error', (err) => finish(reject, err))
+    probeStream.on('done', (err) => {
+      if (err) finish(reject, err)
+      else finish(resolve, { statusCode: 0, headers: {} })
+    })
+  })
+}
+
+/**
+ * 手动跟随有限次公网跳转（每跳 SSRF 校验，零响应体缓冲），对齐浏览器直连行为。
+ * 遇 SafeHttpUrlError 直接抛出（由调用方返 400）；仍用 follow_max:0 拉最终流，避免自动跳进内网。
+ */
+export async function resolvePlayProxyRedirects(startUrl, headers = {}, opts = {}) {
+  const {
+    signal,
+    assertUrlFn = assertPlayRemoteUrl,
+    probeHeaderFn = probePlayRedirectHeader,
+  } = opts
+  let current = (await assertUrlFn(startUrl)).href
   for (let hop = 0; hop < PLAY_PROXY_MAX_REDIRECTS; hop += 1) {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('ABORTED'), { code: 'ABORTED' })
+    }
     let res
     try {
-      res = await needle('get', current, {
-        follow_max: 0,
-        headers: {
-          ...headers,
-          Range: 'bytes=0-0',
-        },
-        parse_response: false,
-        open_timeout: Math.min(PLAY_PROXY_OPEN_TIMEOUT_MS, 5000),
-        response_timeout: Math.min(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 8000),
-        read_timeout: 8000,
-      })
-    } catch {
+      res = await probeHeaderFn(current, headers, { signal })
+    } catch (e) {
+      if (e?.code === 'ABORTED' || signal?.aborted) throw e
       break
     }
-    const code = Number(res.statusCode) || 0
+    const code = Number(res?.statusCode) || 0
     if (code >= 300 && code < 400) {
-      const loc = String(res.headers?.location || '').trim()
+      const loc = String(res?.headers?.location || '').trim()
       if (!loc) break
+      let nextRaw
       try {
-        current = (await assertPlayRemoteUrl(new URL(loc, current).href)).href
-        continue
+        nextRaw = new URL(loc, current).href
       } catch {
         break
       }
+      // 跳转落点若命中私网/回环/元数据地址，直接抛出 SafeHttpUrlError 阻断并返回 400
+      current = (await assertUrlFn(nextRaw)).href
+      continue
     }
     break
   }
@@ -1064,145 +1127,200 @@ playRouter.post('/smooth-warmup', async (req, res) => {
   }
 })
 
-async function playProxyHandler(req, res) {
-  if (activePlayProxies >= MAX_PLAY_PROXIES) {
-    return res.status(503).json({ error: '播放服务繁忙，请稍后重试' })
-  }
+export function createPlayProxyHandler(deps = {}) {
+  const {
+    isAllowedUrlFn = isAllowedRemoteUrl,
+    assertUrlFn = assertPlayRemoteUrl,
+    resolveRedirectsFn = resolvePlayProxyRedirects,
+    getStreamFn = (targetUrl, opts) => needle.get(targetUrl, opts),
+    clearCacheFn = clearCachedPlayUrl,
+  } = deps
 
-  const url = req.query.url
-  const source = typeof req.query.source === 'string' ? req.query.source : ''
-  const cacheKey = typeof req.query.ck === 'string' ? req.query.ck : ''
-  if (!url || typeof url !== 'string' || !isAllowedRemoteUrl(url)) {
-    return res.status(400).json({ error: '无效播放链接' })
-  }
-
-  let validatedUrl = url
-  try {
-    validatedUrl = (await assertPlayRemoteUrl(url)).href
-  } catch (e) {
-    return res.status(e.status || 400).json({ error: e.message || '无效播放链接', code: e.code })
-  }
-
-  // 网络电台：直播无终点，禁 Range / 禁 ICY 元数据交织，否则浏览器常报「无法解码」
-  const isLiveRadio = source === 'radio'
-
-  activePlayProxies++
-  let released = false
-  const releaseProxy = () => {
-    if (released) return
-    released = true
-    activePlayProxies = Math.max(0, activePlayProxies - 1)
-  }
-
-  const extraHeaders = isLiveRadio
-    ? {
-      'Icy-MetaData': '0',
-      Accept: 'audio/mpeg,audio/aac,audio/ogg,audio/*,*/*;q=0.8',
-      Connection: 'keep-alive',
-      // 部分 Icecast 对无 UA 的代理更苛刻
-      'User-Agent': 'LemonMusic-Radio/1.0',
+  return async function playProxyHandler(req, res) {
+    if (activePlayProxies >= MAX_PLAY_PROXIES) {
+      return res.status(503).json({ error: '播放服务繁忙，请稍后重试' })
     }
-    : (req.headers.range ? { Range: req.headers.range } : {})
-  const headers = buildMusicCdnHeaders(isLiveRadio ? '' : source, extraHeaders)
 
-  // 点播：先安全解开 CDN 302（每跳校验公网），再流式拉取；直播不预跟跳
-  if (!isLiveRadio) {
+    const url = req.query.url
+    const source = typeof req.query.source === 'string' ? req.query.source : ''
+    const cacheKey = typeof req.query.ck === 'string' ? req.query.ck : ''
+    if (!url || typeof url !== 'string' || !isAllowedUrlFn(url)) {
+      return res.status(400).json({ error: '无效播放链接' })
+    }
+
+    let validatedUrl = url
     try {
-      const probeHeaders = { ...headers }
-      delete probeHeaders.Range
-      validatedUrl = await resolvePlayProxyRedirects(validatedUrl, probeHeaders)
-    } catch {
-      /* 跟跳失败仍用原 URL 尝试 */
+      validatedUrl = (await assertUrlFn(url)).href
+    } catch (e) {
+      return res.status(e.status || 400).json({ error: e.message || '无效播放链接', code: e.code })
     }
-  }
 
-  // 直播：首包更慢常见，拉长开连/响应超时；read_timeout 仍为 0（无限流）
-  // follow_max:0 — 禁止自动跳转到未校验的内网地址（SSRF）
-  const upstream = needle.get(validatedUrl, {
-    follow_max: 0,
-    headers,
-    parse_response: false,
-    open_timeout: isLiveRadio ? Math.max(PLAY_PROXY_OPEN_TIMEOUT_MS, 15000) : PLAY_PROXY_OPEN_TIMEOUT_MS,
-    response_timeout: isLiveRadio ? Math.max(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 25000) : PLAY_PROXY_RESPONSE_TIMEOUT_MS,
-    read_timeout: PLAY_PROXY_READ_TIMEOUT_MS,
-  })
-  let aborted = false
-  const abortUpstream = () => {
-    if (aborted) return
-    aborted = true
-    try { upstream.request?.abort?.() } catch {}
-    releaseProxy()
-  }
+    // 网络电台：直播无终点，禁 Range / 禁 ICY 元数据交织，否则浏览器常报「无法解码」
+    const isLiveRadio = source === 'radio'
 
-  /** 上游异常：失效服务端取链缓存，让前端重试时重新取链，而不是复用死链 */
-  const failProxy = (status, message) => {
-    if (cacheKey) clearCachedPlayUrl(cacheKey)
-    if (!res.headersSent) res.status(status).json({ error: message })
-    abortUpstream()
-  }
+    activePlayProxies++
+    let released = false
+    const releaseProxy = () => {
+      if (released) return
+      released = true
+      activePlayProxies = Math.max(0, activePlayProxies - 1)
+    }
 
-  req.on('close', abortUpstream)
-  res.on('close', abortUpstream)
+    let aborted = false
+    let upstream = null
+    const redirectAbort = new AbortController()
+    const abortUpstream = () => {
+      if (aborted) return
+      aborted = true
+      try { redirectAbort.abort() } catch {}
+      try { upstream?.unpipe?.(res) } catch {}
+      try { upstream?.request?.destroy?.() } catch {}
+      try { upstream?.request?.abort?.() } catch {}
+      try { upstream?.resume?.() } catch {}
+      releaseProxy()
+    }
 
-  upstream.on('header', (statusCode, respHeaders) => {
-    if (aborted) return
-    if (statusCode >= 400) {
-      failProxy(statusCode, isLiveRadio ? '电台流暂时不可用' : '远程音频不可用')
+    req.on('close', abortUpstream)
+    res.on('close', abortUpstream)
+    res.on('finish', releaseProxy)
+
+    if (aborted || req.destroyed || res.destroyed || res.writableEnded) {
+      abortUpstream()
       return
     }
-    const rawMime = respHeaders['content-type']?.split(';')[0]?.trim() || ''
-    if (isNonAudioContentType(rawMime)) {
-      failProxy(502, isLiveRadio ? '电台地址未返回音频流' : '远程音频返回了非音频内容')
+
+    const extraHeaders = isLiveRadio
+      ? {
+        'Icy-MetaData': '0',
+        Accept: 'audio/mpeg,audio/aac,audio/ogg,audio/*,*/*;q=0.8',
+        Connection: 'keep-alive',
+        // 部分 Icecast 对无 UA 的代理更苛刻
+        'User-Agent': 'LemonMusic-Radio/1.0',
+      }
+      : (req.headers.range ? { Range: req.headers.range } : {})
+    const headers = buildMusicCdnHeaders(isLiveRadio ? '' : source, extraHeaders)
+
+    // 点播：先安全解开 CDN 302（每跳校验公网，零响应体缓冲），再流式拉取；直播不预跟跳
+    if (!isLiveRadio) {
+      try {
+        const probeHeaders = { ...headers }
+        delete probeHeaders.Range
+        validatedUrl = await resolveRedirectsFn(validatedUrl, probeHeaders, {
+          signal: redirectAbort.signal,
+          assertUrlFn,
+        })
+      } catch (e) {
+        if (e?.code === 'ABORTED' || aborted || req.destroyed || res.destroyed || res.writableEnded) {
+          abortUpstream()
+          return
+        }
+        if (e instanceof SafeHttpUrlError || e?.status === 400) {
+          if (cacheKey) clearCacheFn(cacheKey)
+          if (!res.headersSent) {
+            res.status(e.status || 400).json({ error: e.message || '无效播放链接', code: e.code })
+          }
+          abortUpstream()
+          return
+        }
+        /* 非 SSRF 网络探测异常仍用原 URL 尝试 */
+      }
+      if (aborted || req.destroyed || res.destroyed || res.writableEnded) {
+        abortUpstream()
+        return
+      }
+    }
+
+    /** 上游异常：失效服务端取链缓存，让前端重试时重新取链，而不是复用死链 */
+    const failProxy = (status, message) => {
+      if (cacheKey) clearCacheFn(cacheKey)
+      if (!res.headersSent && !aborted) res.status(status).json({ error: message })
+      abortUpstream()
+    }
+
+    // 直播：首包更慢常见，拉长开连/响应超时；read_timeout 仍为 0（无限流）
+    // follow_max:0 — 禁止自动跳转到未校验的内网地址（SSRF）
+    try {
+      upstream = getStreamFn(validatedUrl, {
+        follow_max: 0,
+        headers,
+        parse_response: false,
+        open_timeout: isLiveRadio ? Math.max(PLAY_PROXY_OPEN_TIMEOUT_MS, 15000) : PLAY_PROXY_OPEN_TIMEOUT_MS,
+        response_timeout: isLiveRadio ? Math.max(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 25000) : PLAY_PROXY_RESPONSE_TIMEOUT_MS,
+        read_timeout: PLAY_PROXY_READ_TIMEOUT_MS,
+      })
+    } catch (err) {
+      failProxy(502, formatUserError(err, isLiveRadio ? '电台流传输失败' : '音频流传输失败'))
       return
     }
-    const mime = rawMime || guessMimeFromUrl(url)
-    // proxy.mp3 仅在上游确实是 mp3/mpeg 时宣称 audio/mpeg；否则沿用真实类型（播客 m4a 等）
-    const forceMp3Name = /proxy\.mp3/i.test(String(req.originalUrl || req.url || ''))
-    const looksMpeg = /mpeg|mp3/i.test(mime) || /\.mp3(\?|#|$)/i.test(String(url))
-    let outMime = forceMp3Name && looksMpeg ? 'audio/mpeg' : (mime || 'audio/mpeg')
-    // Icecast 常给 application/octet-stream；直播统一声明可播类型，避免浏览器拒播
-    if (isLiveRadio && (!rawMime || /octet-stream|binary/i.test(rawMime))) {
-      outMime = looksMpeg || !rawMime ? 'audio/mpeg' : outMime
-    }
-    res.setHeader('Content-Type', outMime)
-    res.setHeader('Cache-Control', isLiveRadio ? 'no-store' : 'private, no-cache')
-    if (wantsDlnaHeaders(req)) applyDlnaStreamHeaders(res, outMime)
 
-    if (isLiveRadio) {
-      // 直播不可 seek：勿声明 Accept-Ranges / Content-Length，避免浏览器发 Range 把流弄坏
+    upstream.on('header', (statusCode, respHeaders) => {
+      if (aborted) return
+      // 非 200/206（含未解开的 3xx 重定向与 4xx/5xx）一律拒接并失效取链缓存
+      if (statusCode !== 200 && statusCode !== 206) {
+        const errStatus = statusCode >= 400 ? statusCode : 502
+        failProxy(errStatus, isLiveRadio ? '电台流暂时不可用' : '远程音频不可用')
+        return
+      }
+      const rawMime = respHeaders['content-type']?.split(';')[0]?.trim() || ''
+      if (isNonAudioContentType(rawMime)) {
+        failProxy(502, isLiveRadio ? '电台地址未返回音频流' : '远程音频返回了非音频内容')
+        return
+      }
+      const mime = rawMime || guessMimeFromUrl(url)
+      // proxy.mp3 仅在上游确实是 mp3/mpeg 时宣称 audio/mpeg；否则沿用真实类型（播客 m4a 等）
+      const forceMp3Name = /proxy\.mp3/i.test(String(req.originalUrl || req.url || ''))
+      const looksMpeg = /mpeg|mp3/i.test(mime) || /\.mp3(\?|#|$)/i.test(String(url))
+      let outMime = forceMp3Name && looksMpeg ? 'audio/mpeg' : (mime || 'audio/mpeg')
+      // Icecast 常给 application/octet-stream；直播统一声明可播类型，避免浏览器拒播
+      if (isLiveRadio && (!rawMime || /octet-stream|binary/i.test(rawMime))) {
+        outMime = looksMpeg || !rawMime ? 'audio/mpeg' : outMime
+      }
+      res.setHeader('Content-Type', outMime)
+      res.setHeader('Cache-Control', isLiveRadio ? 'no-store' : 'private, no-cache')
+      if (wantsDlnaHeaders(req)) applyDlnaStreamHeaders(res, outMime)
+
+      if (isLiveRadio) {
+        // 直播不可 seek：勿声明 Accept-Ranges / Content-Length，避免浏览器发 Range 把流弄坏
+        if (req.method === 'HEAD') {
+          if (!res.headersSent) res.status(200)
+          res.end()
+          abortUpstream()
+        }
+        return
+      }
+
+      res.setHeader('Accept-Ranges', 'bytes')
+      if (respHeaders['content-length']) res.setHeader('Content-Length', respHeaders['content-length'])
+      if (statusCode === 206 && respHeaders['content-range']) {
+        res.status(206)
+        res.setHeader('Content-Range', respHeaders['content-range'])
+      }
       if (req.method === 'HEAD') {
-        if (!res.headersSent) res.status(200)
+        if (!res.headersSent) res.status(statusCode)
         res.end()
         abortUpstream()
       }
-      return
-    }
+    })
 
-    res.setHeader('Accept-Ranges', 'bytes')
-    if (respHeaders['content-length']) res.setHeader('Content-Length', respHeaders['content-length'])
-    if (statusCode === 206 && respHeaders['content-range']) {
-      res.status(206)
-      res.setHeader('Content-Range', respHeaders['content-range'])
-    }
-    if (req.method === 'HEAD') {
-      if (!res.headersSent) res.status(statusCode >= 200 && statusCode < 400 ? statusCode : 200)
-      res.end()
+    const handleUpstreamError = (err) => {
+      if (cacheKey) clearCacheFn(cacheKey)
+      if (!res.headersSent && !aborted) {
+        res.status(502).json({
+          error: formatUserError(err, isLiveRadio ? '电台流传输失败' : '音频流传输失败'),
+        })
+      }
       abortUpstream()
     }
-  })
+    upstream.on('err', handleUpstreamError)
+    upstream.on('error', handleUpstreamError)
+    upstream.on('done', releaseProxy)
+    upstream.on('end', releaseProxy)
 
-  upstream.on('err', (err) => {
-    if (cacheKey) clearCachedPlayUrl(cacheKey)
-    if (!res.headersSent && !aborted) {
-      res.status(502).json({
-        error: formatUserError(err, isLiveRadio ? '电台流传输失败' : '音频流传输失败'),
-      })
-    }
-    abortUpstream()
-  })
-
-  if (req.method !== 'HEAD') upstream.pipe(res)
+    if (req.method !== 'HEAD') upstream.pipe(res)
+  }
 }
+
+const playProxyHandler = createPlayProxyHandler()
 playRouter.get('/proxy', playProxyHandler)
 playRouter.head('/proxy', playProxyHandler)
 playRouter.get('/proxy.mp3', playProxyHandler)

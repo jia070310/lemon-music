@@ -8,11 +8,14 @@ import {
   isGithubOriginUrl,
   rawToJsdelivrUrls,
 } from '../utils/githubAccelerate.js'
-import { assertPublicHttpUrl, safeNeedleGet, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
+import { assertPublicHttpUrl, isLikelyPublicHttpUrl, safeNeedleGet, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
 import { importPluginZip, listPluginCatalog } from './pluginStore.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const LOCAL_CATALOG = path.resolve(__dirname, '../../plugin-packs/catalog.json')
+const PLUGIN_PACKS_DIR = path.resolve(__dirname, '../../plugin-packs')
+const LOCAL_CATALOG = path.resolve(PLUGIN_PACKS_DIR, 'catalog.json')
+/** 在线插件包下载体积硬上限（与本地 /import 保持一致：40 MB） */
+export const MAX_ONLINE_ZIP_BYTES = 40 * 1024 * 1024
 
 const REPO = 'jia070310/lemon-music'
 const BRANCH = 'main'
@@ -366,7 +369,7 @@ function withCacheBust(url) {
   return `${u}${u.includes('?') ? '&' : '?'}${bust}`
 }
 
-function catalogCandidateUrls(storeUrl = DEFAULT_STORE_CATALOG_URL) {
+export function catalogCandidateUrls(storeUrl = DEFAULT_STORE_CATALOG_URL) {
   const primary = normalizeStoreCatalogUrl(storeUrl) || DEFAULT_STORE_CATALOG_URL
   // 非 GitHub：只直连（第三方自建 CDN / 对象存储）
   if (!isGithubOriginUrl(primary)) {
@@ -386,12 +389,14 @@ function catalogCandidateUrls(storeUrl = DEFAULT_STORE_CATALOG_URL) {
     }
   }
 
+  // 仅官方默认商店才允许附带官方仓库兜底地址，严禁第三方 GitHub 商店静默回退到官方目录
+  const officialFallback = primary === DEFAULT_STORE_CATALOG_URL ? CATALOG_GITHUB : ''
   const jsdelivr = rawToJsdelivrUrls(githubRaw)
   const proxies = buildGithubAccelerateUrls(githubRaw).slice(0, 6)
   return [...new Set([
     ...proxies,
     githubRaw,
-    githubPage || CATALOG_GITHUB,
+    githubPage || officialFallback,
     ...jsdelivr,
   ].filter(Boolean))].map(withCacheBust)
 }
@@ -747,45 +752,227 @@ function zipDownloadCandidates(zipUrl, extraUrls = []) {
   ].filter(Boolean))]
 }
 
-function tryLocalZipForUrl(zipUrl) {
-  const origin = String(zipUrl || '')
-  const m = origin.match(/plugin-packs\/([^/?#]+\.zip)/i)
-  if (!m) return ''
-  const local = path.resolve(__dirname, '../../plugin-packs', m[1])
-  return fs.existsSync(local) ? local : ''
+/**
+ * 仅允许官方仓库（jia070310/lemon-music）下的预置 plugin-packs/*.zip 命中本机离线包，
+ * 且严格校验单层文件名与非符号链接，防止第三方商店同名路径误用本机预置包或目录穿越。
+ */
+export function tryLocalZipForUrl(zipUrl) {
+  const u = normalizeStoreCatalogUrl(zipUrl)
+  if (!u) return ''
+  let parsed
+  try {
+    parsed = new URL(u)
+  } catch {
+    return ''
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return ''
+  const host = parsed.hostname.toLowerCase()
+  let pathname = ''
+  try {
+    pathname = decodeURIComponent(parsed.pathname || '')
+  } catch {
+    return ''
+  }
+  let file = ''
+  if (host === 'raw.githubusercontent.com') {
+    const m = pathname.match(/^\/jia070310\/lemon-music\/[^/]+\/plugin-packs\/([^/]+\.zip)$/i)
+    if (m) file = m[1]
+  } else if (host === 'github.com') {
+    const m = pathname.match(/^\/jia070310\/lemon-music\/(?:raw|blob)\/[^/]+\/plugin-packs\/([^/]+\.zip)$/i)
+    if (m) file = m[1]
+  } else if (/(?:^|\.)jsdelivr\.net$/i.test(host)) {
+    const m = pathname.match(/^\/gh\/jia070310\/lemon-music@[^/]+\/plugin-packs\/([^/]+\.zip)$/i)
+    if (m) file = m[1]
+  }
+  if (!file || path.basename(file) !== file || file.includes('..') || file.includes('\\')) return ''
+  const local = path.resolve(PLUGIN_PACKS_DIR, file)
+  if (!local.startsWith(PLUGIN_PACKS_DIR + path.sep)) return ''
+  try {
+    const st = fs.lstatSync(local)
+    if (!st.isFile() || st.isSymbolicLink()) return ''
+    return local
+  } catch {
+    return ''
+  }
 }
 
-async function downloadZipToTemp(zipUrl, extraUrls = []) {
-  const errors = []
+/**
+ * 逐跳 SSRF 校验 + 流式体积硬上限写入临时文件，超限立即中止并删除临时文件。
+ */
+async function downloadUrlToFileWithLimit(url, dest, {
+  maxBytes = MAX_ONLINE_ZIP_BYTES,
+  maxRedirects = 5,
+  openTimeout = 20000,
+  responseTimeout = 60000,
+  headers = { 'User-Agent': 'lemon-music-plugin-store' },
+  assertUrlFn = assertPublicHttpUrl,
+} = {}) {
+  const { default: needle } = await import('needle')
+  let current = String(url || '').trim()
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const validated = await assertUrlFn(current)
+    const outcome = await new Promise((resolve, reject) => {
+      const stream = needle.get(validated.href, {
+        follow_max: 0,
+        parse_response: false,
+        open_timeout: openTimeout,
+        response_timeout: responseTimeout,
+        headers,
+      })
+      let settled = false
+      let ws = null
+      let written = 0
+
+      const cleanupStreams = (unlinkFile) => {
+        // 只销毁底层 ClientRequest；勿在 header 回调内同步 destroy(stream)，避免 needle 内部 pipeline 抛 ERR_STREAM_UNABLE_TO_PIPE
+        try { stream.request?.destroy?.() } catch {}
+        try { stream.request?.abort?.() } catch {}
+        try { stream.resume?.() } catch {}
+        if (ws) {
+          const w = ws
+          ws = null
+          try { w.destroy() } catch {}
+        }
+        if (unlinkFile) {
+          try { fs.unlinkSync(dest) } catch {}
+        }
+      }
+
+      const fail = (err) => {
+        if (settled) return
+        settled = true
+        cleanupStreams(true)
+        reject(err)
+      }
+
+      const succeed = (val) => {
+        if (settled) return
+        settled = true
+        resolve(val)
+      }
+
+      stream.on('header', (code, hdrs) => {
+        if (settled) return
+        const statusCode = Number(code) || 0
+        const respHeaders = hdrs || {}
+        if (statusCode >= 300 && statusCode < 400) {
+          const loc = String(respHeaders.location || '').trim()
+          cleanupStreams(false)
+          if (!loc) return fail(new SafeHttpUrlError('重定向缺少 Location'))
+          try {
+            return succeed({ redirect: new URL(loc, validated).href })
+          } catch {
+            return fail(new SafeHttpUrlError('重定向 Location 无效'))
+          }
+        }
+        if (statusCode < 200 || statusCode >= 400) {
+          return fail(new Error(`HTTP ${statusCode || 'UNKNOWN'}`))
+        }
+        const contentLen = Number(respHeaders['content-length'])
+        if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+          return fail(Object.assign(
+            new Error(`插件包体积超过上限（最大 ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB）`),
+            { code: 'ZIP_TOO_LARGE' },
+          ))
+        }
+        ws = fs.createWriteStream(dest, { mode: 0o600 })
+        ws.on('error', (err) => fail(err))
+        ws.on('finish', () => succeed({ statusCode, bytes: written }))
+      })
+
+      stream.on('data', (chunk) => {
+        if (settled || !ws) return
+        written += chunk.length
+        if (written > maxBytes) {
+          return fail(Object.assign(
+            new Error(`插件包体积超过上限（最大 ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB）`),
+            { code: 'ZIP_TOO_LARGE' },
+          ))
+        }
+        if (!ws.write(chunk)) {
+          stream.pause()
+          ws.once('drain', () => {
+            if (!settled) stream.resume()
+          })
+        }
+      })
+
+      stream.on('end', () => {
+        if (settled) return
+        if (ws) ws.end()
+        else fail(new Error('未收到有效响应体'))
+      })
+
+      stream.on('err', (err) => fail(err))
+      stream.on('error', (err) => fail(err))
+    })
+
+    if (outcome?.redirect) {
+      current = outcome.redirect
+      continue
+    }
+    return outcome
+  }
+  throw new SafeHttpUrlError('重定向次数过多')
+}
+
+export async function downloadZipToTemp(zipUrl, extraUrls = [], opts = {}) {
+  const maxBytes = Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+    ? opts.maxBytes
+    : MAX_ONLINE_ZIP_BYTES
+  const assertUrlFn = typeof opts.assertUrlFn === 'function'
+    ? opts.assertUrlFn
+    : assertPublicHttpUrl
+
+  const normalizedZipUrl = assertHttpUrl(zipUrl, '插件包地址')
+  // 使用默认 SSRF 校验器时，若主地址字面量即为私网/本机则立即拒绝，避免借 extraUrls 绕过
+  if (assertUrlFn === assertPublicHttpUrl && !isLikelyPublicHttpUrl(normalizedZipUrl)) {
+    await assertPublicStoreUrl(normalizedZipUrl, '插件包地址')
+  }
+
   const dest = path.join(
     os.tmpdir(),
     'lemon-plugin-upload',
-    `online-${process.pid}-${Date.now()}.zip`,
+    `online-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.zip`,
   )
   fs.mkdirSync(path.dirname(dest), { recursive: true })
 
-  const localZip = tryLocalZipForUrl(zipUrl) || (
-    Array.isArray(extraUrls)
-      ? extraUrls.map(tryLocalZipForUrl).find(Boolean)
-      : ''
-  )
+  // 仅当主地址本身属于官方预置包路径时，才允许离线命中本机 plugin-packs/*.zip
+  const localZip = tryLocalZipForUrl(normalizedZipUrl)
   if (localZip) {
+    const st = fs.statSync(localZip)
+    if (st.size > maxBytes) {
+      throw Object.assign(
+        new Error(`插件包体积超过上限（最大 ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB）`),
+        { code: 'ZIP_TOO_LARGE' },
+      )
+    }
     fs.copyFileSync(localZip, dest)
     return dest
   }
 
-  for (const url of zipDownloadCandidates(zipUrl, extraUrls)) {
+  // 非本地预置包：入口先强制执行完整公网 SSRF 校验（含 DNS 解析），与 installPluginFromOnline 对齐
+  if (assertUrlFn === assertPublicHttpUrl) {
+    await assertPublicStoreUrl(normalizedZipUrl, '插件包地址')
+  } else {
+    await assertUrlFn(normalizedZipUrl)
+  }
+
+  const errors = []
+  for (const url of zipDownloadCandidates(normalizedZipUrl, extraUrls)) {
     try {
-      const res = await safeNeedleGet(url, {
-        open_timeout: 20000,
-        response_timeout: 60000,
-        output: dest,
-        headers: { 'User-Agent': 'lemon-music-plugin-store' },
-      }, { maxRedirects: 5 })
-      if (res.statusCode && res.statusCode >= 400) {
-        throw new Error(`HTTP ${res.statusCode}`)
-      }
+      await downloadUrlToFileWithLimit(url, dest, {
+        maxBytes,
+        maxRedirects: 5,
+        assertUrlFn,
+      })
       const st = fs.statSync(dest)
+      if (st.size > maxBytes) {
+        throw Object.assign(
+          new Error(`插件包体积超过上限（最大 ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB）`),
+          { code: 'ZIP_TOO_LARGE' },
+        )
+      }
       if (!st.size || st.size < 64) throw new Error('下载文件过小，可能不是 zip')
       // 简单魔数：PK
       const fd = fs.openSync(dest, 'r')
@@ -797,8 +984,9 @@ async function downloadZipToTemp(zipUrl, extraUrls = []) {
       }
       return dest
     } catch (e) {
-      errors.push(`${url}: ${e?.message || e}`)
       try { fs.unlinkSync(dest) } catch {}
+      if (e?.code === 'ZIP_TOO_LARGE') throw e
+      errors.push(`${url}: ${e?.message || e}`)
     }
   }
 

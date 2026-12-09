@@ -60,31 +60,39 @@ function ffmpegBufferToJpeg(bin, input) {
       '-loglevel', 'error',
       '-i', 'pipe:0',
       '-frames:v', '1',
+      '-pix_fmt', 'yuvj420p',
       '-f', 'image2',
       '-c:v', 'mjpeg',
       '-q:v', '3',
       'pipe:1',
     ], { windowsHide: true })
     let settled = false
+    let timer = null
     const done = (buf) => {
       if (settled) return
       settled = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
       resolve(buf)
     }
     child.stdout.on('data', (c) => chunks.push(c))
+    child.stdin?.on?.('error', () => {})
     child.on('error', () => done(null))
     child.on('close', (code) => {
       if (code === 0 && chunks.length) done(Buffer.concat(chunks))
       else done(null)
     })
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      done(null)
+    }, 8000)
+    timer.unref?.()
     try {
       child.stdin.end(input)
     } catch {
       done(null)
     }
-    setTimeout(() => {
-      try { child.kill('SIGKILL') } catch { /* ignore */ }
-      done(null)
-    }, 8000)
   })
 }
