@@ -169,6 +169,8 @@ import {
   updateUserByAdmin,
   updateUserPassword,
 } from '../utils/auth.js'
+import { getUnionActiveSourceIds } from '../utils/activeSources.js'
+import { syncSourceSandboxes } from '../utils/sourcePolicySync.js'
 import { hasCapability } from '../plugin/capabilityRegistry.js'
 import { isDownloadAllowedForUser } from '../utils/downloadPermission.js'
 import { queryMoodCatalog, queryMoodSongsPage } from '../utils/moodCatalog.js'
@@ -3292,7 +3294,7 @@ handlers.createUser = (req, res) => {
   }
 }
 
-handlers.updateUser = (req, res) => {
+handlers.updateUser = async (req, res) => {
   if (req.user.role !== 'admin') {
     return sendSubsonicError(res, req, 50, 'Admin role required')
   }
@@ -3311,7 +3313,11 @@ handlers.updateUser = (req, res) => {
     if (params.adminRole !== undefined) {
       patch.role = parseBoolParam(params.adminRole, false) ? 'admin' : 'user'
     }
-    if (Object.keys(patch).length) updateUserByAdmin(target.id, patch)
+    if (Object.keys(patch).length) {
+      const prevUnion = getUnionActiveSourceIds()
+      updateUserByAdmin(target.id, patch)
+      await syncSourceSandboxes(prevUnion)
+    }
     const rolePatch = {}
     for (const key of [
       'settingsRole', 'streamRole', 'jukeboxRole', 'downloadRole', 'uploadRole',
@@ -3329,7 +3335,7 @@ handlers.updateUser = (req, res) => {
   }
 }
 
-handlers.deleteUser = (req, res) => {
+handlers.deleteUser = async (req, res) => {
   if (req.user.role !== 'admin') {
     return sendSubsonicError(res, req, 50, 'Admin role required')
   }
@@ -3341,7 +3347,9 @@ handlers.deleteUser = (req, res) => {
     return sendSubsonicError(res, req, 0, 'Cannot delete the current user')
   }
   try {
+    const prevUnion = getUnionActiveSourceIds()
     deleteUser(target.id)
+    await syncSourceSandboxes(prevUnion)
     return sendSubsonicOk(res, req, {})
   } catch (e) {
     return sendSubsonicError(res, req, 0, e?.message || 'deleteUser failed')

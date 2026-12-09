@@ -1,5 +1,6 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
 import { getDB } from '../db.js'
+import { getUserSourcePolicy, setUserSourcePolicy } from './activeSources.js'
 import { publicAvatarFields, removeAvatarFilesForUser } from './userAvatar.js'
 
 export const DEFAULT_ADMIN_USERNAME = 'admin123'
@@ -371,6 +372,9 @@ export function updateUserByAdmin(userId, { displayName, email, role } = {}) {
     }
     db.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?')
       .run(nextRole, Math.floor(Date.now() / 1000), userId)
+    if (nextRole === 'admin' && getUserSourcePolicy(userId) === 'disabled') {
+      setUserSourcePolicy(userId, 'default')
+    }
   }
 
   return findUserById(userId)

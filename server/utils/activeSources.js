@@ -299,7 +299,7 @@ export function migrateGlobalActiveSourcesToUsers() {
     const seeded = []
     for (const admin of admins) {
       const ids = parseActiveSourceIds(readUserSettingRaw(admin.id, ACTIVE_SOURCE_KEY))
-        .filter((id) => !validApiSet.size || validApiSet.has(id))
+        .filter((id) => validApiSet.has(id))
       for (const id of ids) {
         if (!seeded.includes(id)) seeded.push(id)
       }

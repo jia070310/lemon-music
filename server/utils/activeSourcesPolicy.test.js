@@ -6,7 +6,8 @@ import path from 'node:path'
 import http from 'node:http'
 import express from 'express'
 import { initDB, getDB } from '../db.js'
-import { createUser, createSession } from './auth.js'
+import { createUser, createSession, findUserById } from './auth.js'
+import { getDisplaySources } from './displaySources.js'
 import {
   ACTIVE_SOURCE_KEY,
   SOURCE_POLICY_KEY,
@@ -28,11 +29,16 @@ import {
 } from './activeSources.js'
 import { getActiveSourceIds, unloadSource } from '../sourceManager.js'
 import { registerCapabilities, unregisterPlugin } from '../plugin/capabilityRegistry.js'
+import { bindOnlineMedia, unbindOnlineMedia } from '../plugin/onlineMediaRegistry.js'
 import { requireAuth } from '../middleware/auth.js'
 import { sourceRouter } from '../routes/source.js'
 import { authRouter } from '../routes/auth.js'
 import { settingsRouter } from '../routes/settings.js'
 import { playRouter } from '../routes/play.js'
+import { searchRouter } from '../routes/search.js'
+import { discoverRouter } from '../routes/discover.js'
+import { backupRouter } from '../routes/backup.js'
+import { subsonicRouter } from '../routes/subsonic.js'
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lemon-lh06-test-'))
 const configDir = path.join(tmpRoot, 'config')
@@ -101,9 +107,17 @@ test.before(async () => {
   seedUserApi('src_two', 'SourceTwo', 'two')
   seedUserApi('src_three', 'SourceThree', 'three')
 
+  bindOnlineMedia({
+    AVAILABLE_SOURCES: {
+      tx: { name: 'QQ音乐', key: 'tx' },
+      wy: { name: '网易云音乐', key: 'wy' },
+    },
+    searchMusic: async () => ({ list: [], total: 0 }),
+    fetchToplists: async () => [],
+  })
   registerCapabilities('test.lh06.online', {
     apiVersion: 1,
-    capabilities: { playUrlResolve: {} },
+    capabilities: { playUrlResolve: {}, onlineSearch: {}, discover: {} },
   })
 
   const app = express()
@@ -112,6 +126,10 @@ test.before(async () => {
   app.use('/api/source', requireAuth, sourceRouter)
   app.use('/api/settings', requireAuth, settingsRouter)
   app.use('/api/play', requireAuth, playRouter)
+  app.use('/api/search', requireAuth, searchRouter)
+  app.use('/api/discover', requireAuth, discoverRouter)
+  app.use('/api/backup', requireAuth, backupRouter)
+  app.use('/rest', subsonicRouter)
 
   await new Promise((resolve) => {
     server = http.createServer(app)
@@ -126,6 +144,7 @@ test.before(async () => {
 test.after(async () => {
   unloadSource()
   unregisterPlugin('test.lh06.online')
+  unbindOnlineMedia()
   if (server) {
     await new Promise((resolve) => server.close(resolve))
   }
@@ -410,4 +429,178 @@ test('LH-06 #4: HTTP 路由全链路：全局默认管理、沙箱同步、个�
   assert.equal(createdCustom.json.user.sourcePolicy, 'custom')
   assert.deepEqual(createdCustom.json.user.customSourceIds, ['src_one'])
   assert.equal(createdCustom.json.user.activeSourceCount, 1)
+})
+
+test('LH-06 #5 (HOST-LH06-001): disabled 策略在 getDisplaySources、搜索与发现路由全链路 fail-closed', async () => {
+  // 确保全局默认有效（src_one 已加载）
+  const setDef = await reqJson('PUT', '/api/source/default-active', adminToken, { ids: ['src_one'] })
+  assert.equal(setDef.status, 200)
+  resetUserActiveSourcesToDefault(memberA.id)
+  setUserSourcePolicy(memberB.id, 'disabled')
+
+  // default 用户正常可见已激活平台
+  const defaultSources = getDisplaySources(memberA.id)
+  assert.ok(defaultSources.tx)
+  assert.ok(defaultSources.wy)
+
+  // disabled 用户 getDisplaySources 严格返回 {}，绝不回退 allAvailableSources()
+  assert.deepEqual(getDisplaySources(memberB.id), {})
+
+  // HTTP: GET /api/search/sources 返回 {}
+  const searchSourcesDisabled = await reqJson('GET', '/api/search/sources', memberBToken)
+  assert.equal(searchSourcesDisabled.status, 200)
+  assert.deepEqual(searchSourcesDisabled.json?.sources, {})
+
+  // HTTP: GET /api/search 与 /api/discover/toplists 对 disabled 用户严格返回 400 拦截
+  const searchBlocked = await reqJson('GET', '/api/search?keyword=%E6%99%B4%E5%A4%A9&source=tx', memberBToken)
+  assert.equal(searchBlocked.status, 400)
+
+  const discoverBlocked = await reqJson('GET', '/api/discover/toplists?source=tx', memberBToken)
+  assert.equal(discoverBlocked.status, 400)
+
+  // 确认 default 用户在全局默认为空时，仍保持既有回退行为不破坏
+  setGlobalDefaultSourceIds([])
+  const fallbackDisplay = getDisplaySources(memberA.id)
+  assert.ok(Object.keys(fallbackDisplay).length > 0)
+  // 而 disabled 用户在全局默认为空时依旧严格为 {}
+  assert.deepEqual(getDisplaySources(memberB.id), {})
+})
+
+test('LH-06 #6 (HOST-LH06-002): 堵住 PUT /api/settings、backup/import 与 Subsonic 用户管理 3 处策略与沙箱旁路', async () => {
+  const db = getDB()
+  // 1) PUT /api/settings 对所有角色（含管理员）一律拒接直写 source.policy 与 source.active
+  const adminTamperPolicy = await reqJson('PUT', '/api/settings', adminToken, { 'source.policy': 'disabled' })
+  assert.equal(adminTamperPolicy.status, 403)
+  assert.equal(adminTamperPolicy.json?.code, 'FORBIDDEN')
+  assert.deepEqual(adminTamperPolicy.json?.keys, ['source.policy'])
+  assert.notEqual(getUserSourcePolicy(adminUser.id), 'disabled')
+
+  const adminTamperActive = await reqJson('PUT', '/api/settings', adminToken, { 'source.active': '["src_three"]' })
+  assert.equal(adminTamperActive.status, 403)
+  assert.equal(adminTamperActive.json?.code, 'FORBIDDEN')
+  assert.deepEqual(adminTamperActive.json?.keys, ['source.active'])
+
+  // 2) POST /api/backup/import 跳过直接写入 source.active 与 source.policy，保留策略单一权威源
+  const setDef = await reqJson('PUT', '/api/source/default-active', adminToken, { ids: ['src_one'] })
+  assert.equal(setDef.status, 200)
+  db.prepare('DELETE FROM user_settings WHERE user_id = ? AND key IN (?, ?)')
+    .run(memberA.id, ACTIVE_SOURCE_KEY, SOURCE_POLICY_KEY)
+  setUserSourcePolicy(memberB.id, 'disabled')
+
+  const importDefault = await reqJson('POST', '/api/backup/import', memberAToken, {
+    mode: 'merge',
+    data: {
+      settings: {
+        'ui.theme': 'dark',
+        'source.active': '["src_two"]',
+        'source.policy': 'custom',
+      },
+    },
+  })
+  assert.equal(importDefault.status, 200)
+  assert.equal(getUserSourcePolicy(memberA.id), 'default')
+  assert.deepEqual(getStoredActiveSourceIds(memberA.id), ['src_one'])
+  const importedActiveRowA = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?')
+    .get(memberA.id, ACTIVE_SOURCE_KEY)
+  assert.equal(importedActiveRowA, undefined)
+  const importedThemeA = db.prepare("SELECT value FROM user_settings WHERE user_id = ? AND key = 'ui.theme'")
+    .get(memberA.id)
+  assert.equal(importedThemeA?.value, 'dark')
+
+  const importDisabled = await reqJson('POST', '/api/backup/import', memberBToken, {
+    mode: 'merge',
+    data: {
+      settings: {
+        'source.active': '["src_one"]',
+        'source.policy': 'default',
+      },
+    },
+  })
+  assert.equal(importDisabled.status, 200)
+  assert.equal(getUserSourcePolicy(memberB.id), 'disabled')
+  assert.deepEqual(getStoredActiveSourceIds(memberB.id), [])
+  const importedActiveRowB = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?')
+    .get(memberB.id, ACTIVE_SOURCE_KEY)
+  assert.equal(importedActiveRowB, undefined)
+
+  // 3) Subsonic updateUser 将 disabled 普通用户提权为 admin 时自动解除 disabled -> default
+  const subPromoteUser = createUser({ username: 'lh06_sub_promote', password: 'password123', role: 'user' })
+  setUserSourcePolicy(subPromoteUser.id, 'disabled')
+  assert.equal(getUserSourcePolicy(subPromoteUser.id), 'disabled')
+
+  const subUpdateRes = await reqJson(
+    'GET',
+    `/rest/updateUser.view?f=json&v=1.16.1&c=lh06test&u=lh06_admin&p=password123&username=lh06_sub_promote&adminRole=true`,
+    null,
+  )
+  assert.equal(subUpdateRes.status, 200)
+  assert.equal(subUpdateRes.json?.['subsonic-response']?.status, 'ok')
+  assert.equal(findUserById(subPromoteUser.id)?.role, 'admin')
+  assert.equal(getUserSourcePolicy(subPromoteUser.id), 'default')
+  assert.deepEqual(getStoredActiveSourceIds(subPromoteUser.id), ['src_one'])
+
+  // 4) Subsonic deleteUser 删除独占 custom 音源用户后，自动触发 syncSourceSandboxes 卸载孤儿沙箱
+  // 先确保 src_two 未被任何其他用户或全局默认占用
+  await reqJson('PUT', '/api/source/default-active', adminToken, { ids: ['src_one'] })
+  resetUserActiveSourcesToDefault(adminUser.id)
+  resetUserActiveSourcesToDefault(memberA.id)
+  setUserSourcePolicy(memberB.id, 'disabled')
+
+  const subCustomCreate = await reqJson('POST', '/api/auth/users', adminToken, {
+    username: 'lh06_sub_custom_del',
+    password: 'password123',
+    role: 'user',
+    sourcePolicy: 'custom',
+    sourceIds: ['src_two'],
+  })
+  assert.equal(subCustomCreate.status, 200)
+  assert.equal(getActiveSourceIds().includes('src_two'), true)
+
+  const subDeleteRes = await reqJson(
+    'GET',
+    `/rest/deleteUser.view?f=json&v=1.16.1&c=lh06test&u=lh06_admin&p=password123&username=lh06_sub_custom_del`,
+    null,
+  )
+  assert.equal(subDeleteRes.status, 200)
+  assert.equal(subDeleteRes.json?.['subsonic-response']?.status, 'ok')
+  assert.equal(getActiveSourceIds().includes('src_two'), false)
+})
+
+test('LH-06 #7 (HOST-LH06-003): refresh-meta 返回 isGlobalDefault 且空 user_apis 迁移不引入无效历史 ID', async () => {
+  const db = getDB()
+  const setDef = await reqJson('PUT', '/api/source/default-active', adminToken, { ids: ['src_one', 'src_three'] })
+  assert.equal(setDef.status, 200)
+
+  const refreshRes = await reqJson('POST', '/api/source/refresh-meta', adminToken)
+  assert.equal(refreshRes.status, 200)
+  assert.equal(Array.isArray(refreshRes.json), true)
+  const itemOne = refreshRes.json.find((x) => x.id === 'src_one')
+  const itemTwo = refreshRes.json.find((x) => x.id === 'src_two')
+  const itemThree = refreshRes.json.find((x) => x.id === 'src_three')
+  assert.equal(itemOne?.isGlobalDefault, true)
+  assert.equal(itemTwo?.isGlobalDefault, false)
+  assert.equal(itemThree?.isGlobalDefault, true)
+
+  // 当 user_apis 为空时，migrateGlobalActiveSourcesToUsers 不得将历史残余无效 ID 迁入全局默认
+  const savedApis = db.prepare('SELECT * FROM user_apis').all()
+  try {
+    db.prepare('DELETE FROM user_apis').run()
+    db.prepare('DELETE FROM settings WHERE key IN (?, ?)').run(ACTIVE_SOURCE_KEY, 'source.defaultInitialized')
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(ACTIVE_SOURCE_KEY, '[]')
+    db.prepare('DELETE FROM user_settings WHERE user_id = ? AND key IN (?, ?)')
+      .run(adminUser.id, ACTIVE_SOURCE_KEY, SOURCE_POLICY_KEY)
+    db.prepare('INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)')
+      .run(adminUser.id, ACTIVE_SOURCE_KEY, JSON.stringify(['legacy_ghost_source']))
+
+    migrateGlobalActiveSourcesToUsers()
+    assert.deepEqual(getGlobalActiveSourceIds(), [])
+  } finally {
+    const restore = db.prepare(`
+      INSERT OR REPLACE INTO user_apis (id, name, description, script, author, version, homepage, sources)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    for (const row of savedApis) {
+      restore.run(row.id, row.name, row.description, row.script, row.author, row.version, row.homepage, row.sources)
+    }
+  }
 })

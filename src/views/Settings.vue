@@ -2934,6 +2934,7 @@ async function removeDisplayRow(row) {
     sourceList.value = sourceList.value.filter((s) => !deleted.has(s.id))
     if (Array.isArray(res.globalDefaultIds)) globalDefaultSourceIds.value = res.globalDefaultIds
     else globalDefaultSourceIds.value = globalDefaultSourceIds.value.filter((id) => !deleted.has(id))
+    defaultSourcesDraft.value = defaultSourcesDraft.value.filter((id) => !deleted.has(id))
     if (Array.isArray(res.activeIds)) activeSourceIds.value = res.activeIds
     else activeSourceIds.value = activeSourceIds.value.filter((id) => !deleted.has(id))
     dropSelectedSourceIds([...deleted])
@@ -6453,6 +6454,7 @@ async function batchRemoveSources() {
     sourceList.value = sourceList.value.filter((s) => !deleted.has(s.id))
     if (Array.isArray(res.globalDefaultIds)) globalDefaultSourceIds.value = res.globalDefaultIds
     else globalDefaultSourceIds.value = globalDefaultSourceIds.value.filter((id) => !deleted.has(id))
+    defaultSourcesDraft.value = defaultSourcesDraft.value.filter((id) => !deleted.has(id))
     if (Array.isArray(res.activeIds)) activeSourceIds.value = res.activeIds
     else activeSourceIds.value = activeSourceIds.value.filter((id) => !deleted.has(id))
     dropSelectedSourceIds([...deleted])

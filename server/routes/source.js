@@ -1190,11 +1190,13 @@ sourceRouter.post('/refresh-meta', requireAdmin, (req, res) => {
   try {
     refreshStoredSourceMeta()
     const activeIds = new Set(getStoredActiveSourceIds(req.user?.id))
+    const globalDefaultIds = new Set(getGlobalActiveSourceIds())
     const rows = getDB().prepare('SELECT id, name, description, author, version, homepage, sources FROM user_apis').all()
     res.json(rows.map(r => ({
       ...r,
       sources: JSON.parse(r.sources),
       active: activeIds.has(r.id),
+      isGlobalDefault: globalDefaultIds.has(r.id),
     })))
   } catch (e) {
     res.status(500).json({ error: e.message })

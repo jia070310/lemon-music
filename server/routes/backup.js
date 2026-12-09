@@ -173,8 +173,10 @@ backupRouter.post('/import', (req, res) => {
       revision: (current.revision || 0) + 1,
     }, { origin: 'backup' })
 
+    const SKIP_BACKUP_IMPORT_SETTING_KEYS = new Set(['source.active', 'source.policy'])
     const toSet = {}
     for (const key of EXPORTABLE_USER_KEYS) {
+      if (SKIP_BACKUP_IMPORT_SETTING_KEYS.has(key)) continue
       if (settingsIn[key] != null && USER_SETTING_KEYS.has(key)) toSet[key] = settingsIn[key]
     }
     if (Object.keys(toSet).length) setUserSettings(req.user.id, toSet)

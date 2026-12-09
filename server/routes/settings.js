@@ -106,6 +106,7 @@ settingsRouter.put('/', (req, res) => {
   const globalEntries = {}
   const userEntries = {}
   const denied = []
+  const deniedSourceManaged = []
   const ignored = []
   const skippedSensitive = []
 
@@ -117,6 +118,13 @@ settingsRouter.put('/', (req, res) => {
 
     if (isInternalSettingKey(key)) {
       denied.push(key)
+      continue
+    }
+
+    if (key === 'source.policy' || key === 'source.active') {
+      // 音源策略与激活列表必须通过专用接口维护，所有角色（含管理员）一律禁止经 PUT /api/settings 直写
+      denied.push(key)
+      deniedSourceManaged.push(key)
       continue
     }
 
@@ -132,13 +140,6 @@ settingsRouter.put('/', (req, res) => {
         continue
       }
       userEntries[key] = value
-    } else if (key === 'source.active') {
-      // 音源激活列表必须通过 /api/source/* 专用接口维护，防止绕过策略护栏与沙箱同步
-      if (getUserSourcePolicy(req.user.id) === 'disabled' || req.user.role !== 'admin') {
-        denied.push(key)
-        continue
-      }
-      userEntries[key] = value
     } else if (isUserSettingKey(key)) {
       userEntries[key] = value
     } else {
@@ -148,8 +149,11 @@ settingsRouter.put('/', (req, res) => {
   }
 
   if (denied.length) {
+    const onlySourceManaged = deniedSourceManaged.length === denied.length
     return res.status(403).json({
-      error: '以下设置需要管理员权限',
+      error: onlySourceManaged
+        ? '音源策略与激活列表请通过 /api/source/* 或 /api/auth/users/:id/source-policy 专用接口修改'
+        : '以下设置需要管理员权限',
       keys: denied,
       code: 'FORBIDDEN',
       ignored,

@@ -604,6 +604,9 @@ authRouter.patch('/users/:id', requireAuth, requireAdmin, async (req, res) => {
       : (req.body?.role === 'user' ? 'user' : existing.role)
     const sourcePolicyUpdate = parseAdminSourcePolicyUpdate(req.body || {}, nextRole)
 
+    const prevUnion = getUnionActiveSourceIds()
+    const prevPolicy = getUserSourcePolicy(existing.id)
+
     const user = updateUserByAdmin(req.params.id, {
       displayName: req.body?.displayName,
       email: req.body?.email,
@@ -621,13 +624,10 @@ authRouter.patch('/users/:id', requireAuth, requireAdmin, async (req, res) => {
 
     let loadErrors = []
     if (sourcePolicyUpdate) {
-      const prevUnion = getUnionActiveSourceIds()
       setUserSourcePolicy(user.id, sourcePolicyUpdate.policy, sourcePolicyUpdate.validIds)
       const synced = await syncSourceSandboxes(prevUnion)
       loadErrors = synced.loadErrors
-    } else if (user.role === 'admin' && getUserSourcePolicy(user.id) === 'disabled') {
-      const prevUnion = getUnionActiveSourceIds()
-      setUserSourcePolicy(user.id, 'default')
+    } else if (user.role === 'admin' && prevPolicy === 'disabled') {
       const synced = await syncSourceSandboxes(prevUnion)
       loadErrors = synced.loadErrors
     }
