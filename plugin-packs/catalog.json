@@ -39,8 +39,8 @@
       "capabilities": ["mv"],
       "badge": "第三方",
       "zipUrl": "https://38.76.209.74:17360/down/D9AhQLkPBl2G.zip"
-    },
-    {
+    },*/
+    /*{
       //第三方：音源插件包
       "id": "community.online-sources",
       "name": "在线音源",
