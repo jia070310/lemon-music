@@ -1,6 +1,6 @@
 {
   "name": "lx-music-nas",
-  "version": "1.2.31",
+  "version": "1.2.32",
   "description": "Lemon Music - 柠檬音乐",
   "private": true,
   "license": "MIT",
@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\"",
     "dev:server": "node --watch-path=server --watch-preserve-output server/index.js",
-    "dev:client": "vite --host 0.0.0.0",
+    "dev:client": "vite --host 0.0.0.0 --bypass-lock",
     "build": "vite build",
     "start": "node server/index.js",
     "openapi:build": "node scripts/build-openapi.mjs",

@@ -36,6 +36,7 @@ import { ensureApePlayWav } from '../utils/apePlay.js'
 import { buildMusicCdnHeaders } from '../utils/musicCdnHeaders.js'
 import { ensureSmoothPlayAac, canSmoothOrRepairTranscode, warmSmoothPlayAac } from '../utils/smoothPlay.js'
 import { m4aNeedsBrowserTranscode } from '../utils/audioFormat.js'
+import { ensureFlacCoverSafeForBrowser } from '../meta.js'
 import { assertPluginCapability } from '../plugin/guards.js'
 import { hasCapability } from '../plugin/capabilityRegistry.js'
 import {
@@ -722,6 +723,21 @@ async function localPlayHandler(req, res) {
           })
         }
         return
+      }
+    }
+
+    // FLAC：历史内嵌封面宽高为 0 / WebP 会导致 Chromium 无法 demux，播放前就地修复
+    if (ext === '.flac') {
+      try {
+        const fix = await ensureFlacCoverSafeForBrowser(exists)
+        if (fix?.repaired) {
+          logRuntime('info', 'play', 'flac-cover-repaired', {
+            filePath: exists,
+            reason: fix.reason,
+          })
+        }
+      } catch (e) {
+        logPlayError('local', req, e, { status: 0, filePath: exists, note: 'flac-cover-repair-skipped' })
       }
     }
 

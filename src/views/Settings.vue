@@ -185,22 +185,63 @@
             <div class="account-block-title">连接箭头音乐</div>
             <p class="account-block-desc">
               箭头深链一次只收一条。请按需分别打开或复制：新增平台、歌词、封面、头像、简介。
-              需已安装箭头；深链含主 API Key，勿转发。
+              需在已安装箭头的设备上打开；电脑浏览器通常无法直接唤起，点「打开」会同时复制深链，可粘贴到手机。
+              深链含主 API Key，勿转发。
             </p>
             <div class="account-actions">
-              <button class="btn-primary btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyAddPlatform">
+              <a
+                class="btn-primary btn-sm"
+                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
+                :href="amcfyDeepLinkDisabled ? undefined : amcfyAddPlatformHref"
+                target="_top"
+                rel="noopener noreferrer"
+                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
+                @click="onOpenAmcfyAddPlatform"
+              >
                 打开：新增平台
-              </button>
-              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="copyAmcfyAddPlatformLink">
+              </a>
+              <button class="btn-ghost btn-sm" type="button" :disabled="amcfyDeepLinkDisabled" @click="copyAmcfyAddPlatformLink">
                 复制：新增平台
               </button>
             </div>
             <div class="account-actions subsonic-amcfy-media-actions">
-              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyMediaDeepLink('lyric')">打开：歌词</button>
-              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyMediaDeepLink('cover')">打开：封面</button>
-              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyMediaDeepLink('avatar')">打开：头像</button>
-              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="openAmcfyMediaDeepLink('info')">打开：简介</button>
-              <button class="btn-ghost btn-sm" type="button" :disabled="subsonicBusy || !subsonicInfo.serverUrl" @click="copyAmcfyMediaDeepLinks">复制四类媒体深链</button>
+              <a
+                class="btn-ghost btn-sm"
+                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
+                :href="amcfyDeepLinkDisabled ? undefined : amcfyMediaHrefs.lyric"
+                target="_top"
+                rel="noopener noreferrer"
+                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
+                @click="onOpenAmcfyMediaDeepLink($event, 'lyric')"
+              >打开：歌词</a>
+              <a
+                class="btn-ghost btn-sm"
+                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
+                :href="amcfyDeepLinkDisabled ? undefined : amcfyMediaHrefs.cover"
+                target="_top"
+                rel="noopener noreferrer"
+                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
+                @click="onOpenAmcfyMediaDeepLink($event, 'cover')"
+              >打开：封面</a>
+              <a
+                class="btn-ghost btn-sm"
+                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
+                :href="amcfyDeepLinkDisabled ? undefined : amcfyMediaHrefs.avatar"
+                target="_top"
+                rel="noopener noreferrer"
+                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
+                @click="onOpenAmcfyMediaDeepLink($event, 'avatar')"
+              >打开：头像</a>
+              <a
+                class="btn-ghost btn-sm"
+                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
+                :href="amcfyDeepLinkDisabled ? undefined : amcfyMediaHrefs.info"
+                target="_top"
+                rel="noopener noreferrer"
+                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
+                @click="onOpenAmcfyMediaDeepLink($event, 'info')"
+              >打开：简介</a>
+              <button class="btn-ghost btn-sm" type="button" :disabled="amcfyDeepLinkDisabled" @click="copyAmcfyMediaDeepLinks">复制四类媒体深链</button>
             </div>
           </div>
 
@@ -2152,6 +2193,8 @@ import { copyToClipboard } from '../utils/clipboard.js'
 import {
   buildAmcfyAddPlatformDeepLink,
   buildLemonAmcfyMediaDeepLinks,
+  likelyAmcfyClientDevice,
+  openAmcfyDeepLink,
 } from '../utils/amcfyDeepLink.js'
 import { canPickFolder, pickFolder } from '../utils/fnos.js'
 import { formatMountHost, normalizeFsPath } from '../utils/pathNormalize.js'
@@ -4157,37 +4200,59 @@ function buildCurrentAmcfyMediaDeepLinks() {
   })
 }
 
-function openAmcfyDeepLinkHref(link, okTip) {
+const amcfyDeepLinkDisabled = computed(() => Boolean(subsonicBusy.value) || !String(subsonicInfo.serverUrl || '').trim())
+const amcfyAddPlatformHref = computed(() => buildCurrentAmcfyAddPlatformLink())
+const amcfyMediaHrefs = computed(() => {
+  const pack = buildCurrentAmcfyMediaDeepLinks()
+  return {
+    lyric: pack?.lyric || '',
+    cover: pack?.cover || '',
+    avatar: pack?.avatar || '',
+    info: pack?.info || '',
+  }
+})
+
+async function openAmcfyDeepLinkHref(link, okTip, { allowNativeNav = false } = {}) {
   if (!link) {
+    showToast('请先刷新 Subsonic 连接信息', 'error')
+    return false
+  }
+  const copied = await copyToClipboard(link)
+  // <a target="_top"> 已由浏览器处理时，不再二次 location 跳转，避免打断当前页
+  if (!allowNativeNav) {
+    openAmcfyDeepLink(link)
+  }
+  const onClient = likelyAmcfyClientDevice()
+  if (copied) {
+    showToast(
+      onClient
+        ? (okTip || '已尝试打开箭头；深链已复制备用')
+        : '深链已复制。电脑浏览器通常唤不起箭头，请到已安装箭头的手机/客户端粘贴打开',
+      'success',
+    )
+  } else {
+    showToast(okTip || '已尝试打开箭头；若无反应请改用复制深链', onClient ? 'info' : 'error')
+  }
+  return true
+}
+
+async function onOpenAmcfyAddPlatform(ev) {
+  if (amcfyDeepLinkDisabled.value) {
+    ev?.preventDefault?.()
     showToast('请先刷新 Subsonic 连接信息', 'error')
     return
   }
-  try {
-    const a = document.createElement('a')
-    a.href = link
-    a.rel = 'noopener'
-    a.style.display = 'none'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    showToast(okTip || '已尝试打开箭头；若无反应请改用复制深链', 'success')
-  } catch {
-    copyToClipboard(link).then((ok) => {
-      showToast(ok ? '无法直接打开，深链已复制' : '打开失败，请复制深链后在手机打开', ok ? 'info' : 'error')
-    })
-  }
-}
-
-async function openAmcfyAddPlatform() {
-  const link = buildCurrentAmcfyAddPlatformLink()
-  if (!link || !subsonicInfo.serverUrl) {
+  const link = amcfyAddPlatformHref.value
+  if (!link) {
+    ev?.preventDefault?.()
     showToast('请先刷新 Subsonic 连接信息', 'error')
     return
   }
   if (!subsonicInfo.apiKey && !(subsonicAppPassword.value || subsonicInfo.appPassword)) {
     showToast('建议先有主 API Key 或已保存的连接密码，否则箭头里还需手动补鉴权', 'info')
   }
-  openAmcfyDeepLinkHref(link, '已尝试打开「新增平台」；若无反应请复制深链')
+  // 有真实 href：交给浏览器原生导航（iframe 用 target=_top），同时复制备用
+  await openAmcfyDeepLinkHref(link, '已尝试打开「新增平台」；深链已复制备用', { allowNativeNav: true })
 }
 
 async function copyAmcfyAddPlatformLink() {
@@ -4204,15 +4269,21 @@ async function copyAmcfyAddPlatformLink() {
   }
 }
 
-async function openAmcfyMediaDeepLink(kind) {
+async function onOpenAmcfyMediaDeepLink(ev, kind) {
+  if (amcfyDeepLinkDisabled.value) {
+    ev?.preventDefault?.()
+    showToast('请先刷新 Subsonic 连接信息', 'error')
+    return
+  }
   const pack = buildCurrentAmcfyMediaDeepLinks()
   const link = pack?.[kind]
   if (!link) {
+    ev?.preventDefault?.()
     showToast('请先刷新 Subsonic 连接信息', 'error')
     return
   }
   const label = pack.labels?.[kind] || kind
-  openAmcfyDeepLinkHref(link, `已尝试打开「${label}」；若无反应请复制媒体深链`)
+  await openAmcfyDeepLinkHref(link, `已尝试打开「${label}」；深链已复制备用`, { allowNativeNav: true })
 }
 
 async function copyAmcfyMediaDeepLinks() {
@@ -8250,6 +8321,28 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
 }
 .subsonic-amcfy-media-actions {
   flex-wrap: wrap;
+}
+.subsonic-amcfy-block a.btn-primary,
+.subsonic-amcfy-block a.btn-ghost {
+  text-decoration: none;
+  cursor: pointer;
+}
+.subsonic-amcfy-block a.btn-ghost {
+  background: color-mix(in srgb, var(--bg-card) 72%, transparent);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  box-shadow: var(--panel-inset);
+}
+.subsonic-amcfy-block a.btn-ghost:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--brand-border-soft);
+}
+.subsonic-amcfy-block a.is-disabled,
+.subsonic-amcfy-block a[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 .subsonic-auth-ways {
   display: grid;

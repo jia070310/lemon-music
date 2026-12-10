@@ -195,7 +195,8 @@
               <circle cx="12" cy="12" r="3.5"/>
             </svg>
             <span class="nav-item-text">插件商店</span>
-            <span class="nav-tooltip">插件商店</span>
+            <span v-if="hasPluginUpdates" class="nav-update-dot" title="有插件可更新"></span>
+            <span class="nav-tooltip">{{ hasPluginUpdates ? '插件商店（有更新）' : '插件商店' }}</span>
           </router-link>
           <router-link
             to="/settings"
@@ -694,7 +695,7 @@
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/>
           </svg>
-          <span v-if="hasUpdate" class="tab-dot"></span>
+          <span v-if="hasUpdate || hasPluginUpdates" class="tab-dot"></span>
         </button>
         <div v-if="showMobileMore" class="mobile-more-sheet card" role="menu">
           <router-link
@@ -768,6 +769,7 @@
               <circle cx="12" cy="12" r="3.5"/>
             </svg>
             <span>插件商店</span>
+            <span v-if="hasPluginUpdates" class="mobile-more-badge">更新</span>
           </router-link>
           <router-link
             to="/settings"
@@ -844,6 +846,7 @@ import {
   resetPlaybackForAuthChange,
 } from './stores/player.js'
 import { checkForUpdate, hasUpdate } from './composables/useUpdateCheck.js'
+import { checkPluginStoreUpdates, hasPluginUpdates } from './composables/usePluginStoreUpdates.js'
 import { api } from './api.js'
 import {
   currentUser, canUseDownload, logout as authLogout, isAuthReady, isSessionValid, getToken,
@@ -1628,6 +1631,7 @@ function resetSessionScopedAppState() {
 function initSessionScopedAppState() {
   if (!getToken() || !isSessionValid.value) return
   refreshPluginBootstrap({ force: true }).catch(() => {})
+  checkPluginStoreUpdates().catch(() => {})
   loadPendingDowngradePrompts()
   loadPendingDownloadSourcePrompts()
   loadPendingExistFilePrompts()
@@ -1723,6 +1727,9 @@ onMounted(() => {
   offLibraryHotReload = initLibraryHotReload(api, { onWS })
   initDownloadBadge()
   checkForUpdate()
+  if (getToken() && isSessionValid.value) {
+    checkPluginStoreUpdates().catch(() => {})
+  }
   document.addEventListener('pointerdown', onMobileMorePointerDown, true)
   offDowngradeWS = onWS('download:status', (d) => {
     if (d?.status === 'await_confirm' && d.downgradeOffer?.toQuality) {

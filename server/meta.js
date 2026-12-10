@@ -547,6 +547,132 @@ function buildVorbisCommentBlock(comments) {
   return { type: 4, data: Buffer.concat(parts) }
 }
 
+/**
+ * 播放前修复 FLAC 内嵌封面：宽高为 0 / 空 MIME 会导致 Chromium demux 失败，只能转码才能播。
+ * 就地改写文件；已检查过的路径按 mtime 跳过。
+ * @param {string} filePath
+ * @returns {Promise<{ repaired: boolean, reason?: string }>}
+ */
+const flacCoverRepairMemo = new Map()
+
+/** 只读 FLAC 元数据头，避免播放前整文件进内存拖死首包 */
+function readFlacMetadataPrefix(filePath, maxBytes = 1024 * 1024) {
+  const st = fs.statSync(filePath)
+  const fd = fs.openSync(filePath, 'r')
+  try {
+    const n = Math.min(st.size, Math.max(64 * 1024, maxBytes))
+    const buf = Buffer.alloc(n)
+    fs.readSync(fd, buf, 0, n, 0)
+    return { buf, size: st.size, mtimeMs: st.mtimeMs }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/** 解析元数据块；若前缀不够完整返回 incomplete */
+function parseFlacMetadataPrefix(data) {
+  if (!data || data.length < 8 || data.slice(0, 4).toString() !== 'fLaC') {
+    throw new Error('不是有效的 FLAC 文件')
+  }
+  const blocks = []
+  let offset = 4
+  let isLast = false
+  while (!isLast && offset + 4 <= data.length) {
+    const header = data[offset]
+    isLast = (header & 0x80) !== 0
+    const type = header & 0x7f
+    const length = (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3]
+    offset += 4
+    if (length < 0 || offset + length > data.length) {
+      return { blocks, incomplete: true, metaEnd: offset - 4 }
+    }
+    if (type > 126) throw new Error('FLAC 元数据损坏')
+    blocks.push({ type, data: data.slice(offset, offset + length) })
+    offset += length
+  }
+  if (!blocks.some((b) => b.type === 0)) throw new Error('FLAC 缺少 STREAMINFO')
+  return { blocks, incomplete: !isLast, metaEnd: offset }
+}
+
+export async function ensureFlacCoverSafeForBrowser(filePath) {
+  const abs = path.resolve(String(filePath || ''))
+  if (!abs || path.extname(abs).toLowerCase() !== '.flac') {
+    return { repaired: false, reason: 'not-flac' }
+  }
+  let st
+  try {
+    st = fs.statSync(abs)
+  } catch {
+    return { repaired: false, reason: 'missing' }
+  }
+  const memo = flacCoverRepairMemo.get(abs)
+  if (memo && memo.mtimeMs === st.mtimeMs && memo.size === st.size) {
+    return { repaired: false, reason: 'cached-ok' }
+  }
+
+  let head
+  try {
+    // 常见封面 <100KB；不够再扩到 4MB，仍远小于整轨读入
+    head = readFlacMetadataPrefix(abs, 1024 * 1024)
+    let meta = parseFlacMetadataPrefix(head.buf)
+    if (meta.incomplete) {
+      head = readFlacMetadataPrefix(abs, 4 * 1024 * 1024)
+      meta = parseFlacMetadataPrefix(head.buf)
+    }
+    if (meta.incomplete) {
+      // 元数据异常大：跳过以免拖死首包；下次标签写入仍会修
+      flacCoverRepairMemo.set(abs, { mtimeMs: st.mtimeMs, size: st.size })
+      return { repaired: false, reason: 'meta-too-large' }
+    }
+
+    const picBlocks = meta.blocks.filter((b) => b.type === 6 && b.data?.length > 16)
+    if (!picBlocks.length) {
+      flacCoverRepairMemo.set(abs, { mtimeMs: st.mtimeMs, size: st.size })
+      return { repaired: false, reason: 'no-picture' }
+    }
+
+    let needRepair = false
+    let firstPic = null
+    for (const b of picBlocks) {
+      const pic = parseFlacPictureBlock(b.data)
+      if (!pic?.buffer?.length) {
+        needRepair = true
+        continue
+      }
+      if (!firstPic) firstPic = pic
+      const mime = String(pic.mime || '').toLowerCase()
+      if (!(pic.width > 0 && pic.height > 0) || !mime || mime === '-->' || /webp|avif/i.test(mime)) {
+        needRepair = true
+      }
+    }
+    if (!needRepair) {
+      flacCoverRepairMemo.set(abs, { mtimeMs: st.mtimeMs, size: st.size })
+      return { repaired: false, reason: 'already-ok' }
+    }
+
+    let picEmbed = null
+    if (firstPic?.buffer?.length) {
+      picEmbed = await prepareFlacEmbedCover(firstPic.buffer)
+      if (!picEmbed?.buffer?.length || !(picEmbed.width > 0 && picEmbed.height > 0)) {
+        picEmbed = null
+      }
+    }
+
+    // 仅修复路径才读整文件重写
+    const full = fs.readFileSync(abs)
+    const parsed = parseFlacBlocks(full)
+    const blocks = parsed.blocks.filter((b) => b.type !== 6)
+    if (picEmbed) blocks.push(buildPictureBlock(picEmbed))
+    const out = rebuildFlacFromBlocks(parsed, blocks)
+    atomicReplaceFile(abs, out)
+    const st2 = fs.statSync(abs)
+    flacCoverRepairMemo.set(abs, { mtimeMs: st2.mtimeMs, size: st2.size })
+    return { repaired: true, reason: picEmbed ? 'rewrote-picture' : 'stripped-picture' }
+  } catch (e) {
+    return { repaired: false, reason: e?.message || 'repair-failed' }
+  }
+}
+
 /** 解析已有 FLAC PICTURE 块（用于修复宽高为 0 的历史封面） */
 function parseFlacPictureBlock(block) {
   if (!Buffer.isBuffer(block) || block.length < 32) return null
@@ -600,8 +726,24 @@ function buildPictureBlock(pic) {
   return { type: 6, data: Buffer.concat([header, picBuf]) }
 }
 
+function rebuildFlacFromBlocks(parsed, blocks) {
+  const parts = [Buffer.from('fLaC')]
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i]
+    const isLast = i === blocks.length - 1
+    const header = Buffer.alloc(4)
+    header[0] = (isLast ? 0x80 : 0) | b.type
+    header[1] = (b.data.length >> 16) & 0xff
+    header[2] = (b.data.length >> 8) & 0xff
+    header[3] = b.data.length & 0xff
+    parts.push(header, b.data)
+  }
+  parts.push(parsed.audioData)
+  return Buffer.concat(parts)
+}
+
 function rebuildFlacBlocks(parsed, comments, pic, { clearPic = false } = {}) {
-  let { blocks, audioData } = parsed
+  let { blocks } = parsed
 
   // 始终替换 Vorbis Comment；封面仅在明确更换/清除时才动，避免「只改标题却删掉封面」
   blocks = blocks.filter((b) => b.type !== 4)
@@ -617,20 +759,7 @@ function rebuildFlacBlocks(parsed, comments, pic, { clearPic = false } = {}) {
     blocks.push(buildPictureBlock(pic))
   }
 
-  const parts = [Buffer.from('fLaC')]
-  for (let i = 0; i < blocks.length; i++) {
-    const b = blocks[i]
-    const isLast = i === blocks.length - 1
-    const header = Buffer.alloc(4)
-    header[0] = (isLast ? 0x80 : 0) | b.type
-    header[1] = (b.data.length >> 16) & 0xff
-    header[2] = (b.data.length >> 8) & 0xff
-    header[3] = b.data.length & 0xff
-    parts.push(header, b.data)
-  }
-  parts.push(audioData)
-
-  return Buffer.concat(parts)
+  return rebuildFlacFromBlocks(parsed, blocks)
 }
 
 function extractCommentText(comments) {

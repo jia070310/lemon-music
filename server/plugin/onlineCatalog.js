@@ -10,6 +10,7 @@ import {
 } from '../utils/githubAccelerate.js'
 import { assertPublicHttpUrl, isLikelyPublicHttpUrl, safeNeedleGet, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
 import { importPluginZip, listPluginCatalog } from './pluginStore.js'
+import { getAppCacheSubdir } from '../utils/appPaths.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_PACKS_DIR = path.resolve(__dirname, '../../plugin-packs')
@@ -28,13 +29,63 @@ const CATALOG_GITHUB = `https://github.com/${REPO}/raw/${BRANCH}/plugin-packs/ca
 const STORE_LIST_SETTING_KEY = 'plugins.storeCatalogs'
 const STORE_URL_LEGACY_KEY = 'plugins.storeCatalogUrl'
 
-const CACHE_TTL_MS = 10 * 60 * 1000
+/** 进页默认不拉远端：内存/磁盘缓存有效期 1 天；点「刷新」仍 force 立即更新 */
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000
 /** @type {{ at: number, data: object, source: string, storeUrl: string } | null} */
 let cache = null
+
+function catalogDiskCachePath() {
+  try {
+    return path.join(getAppCacheSubdir('plugin-store'), 'online-catalog-cache.json')
+  } catch {
+    return path.join(os.tmpdir(), 'lemon-online-catalog-cache.json')
+  }
+}
+
+function readDiskCatalogCache(storeUrl) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(catalogDiskCachePath(), 'utf8'))
+    if (!raw || typeof raw !== 'object') return null
+    if (String(raw.storeUrl || '') !== String(storeUrl || '')) return null
+    const at = Number(raw.at) || 0
+    if (!at || Date.now() - at >= CACHE_TTL_MS) return null
+    if (!Array.isArray(raw?.data?.plugins)) return null
+    return {
+      at,
+      data: raw.data,
+      source: String(raw.source || ''),
+      storeUrl: String(raw.storeUrl || ''),
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeDiskCatalogCache(entry) {
+  if (!entry?.data || !entry.storeUrl) return
+  try {
+    const file = catalogDiskCachePath()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({
+      at: Number(entry.at) || Date.now(),
+      storeUrl: entry.storeUrl,
+      source: entry.source || '',
+      data: entry.data,
+    }), 'utf8')
+  } catch {
+    /* ignore */
+  }
+}
+
+function rememberCatalogCache(entry) {
+  cache = entry
+  writeDiskCatalogCache(entry)
+}
 
 /** 手动刷新时清掉内存缓存，避免一直返回旧目录 */
 export function clearOnlineCatalogCache() {
   cache = null
+  try { fs.unlinkSync(catalogDiskCachePath()) } catch { /* ignore */ }
 }
 
 /**
@@ -606,13 +657,32 @@ async function fetchRemoteCatalogQuick(opts = {}) {
 
 /**
  * 拉取在线插件目录（默认官方仓库；可换成第三方 catalog.json）。
- * force=true：清内存缓存；官方店可与本机 catalog 比新；第三方店只拉配置地址。
+ * force=true：清缓存后立刻拉远端；官方店与本机 catalog 比新。
+ * force=false：官方店始终读本机 plugin-packs/catalog.json（不拦本地改动）；
+ *              第三方店用内存/磁盘缓存（TTL 1 天），进页不自动刷远端。
  * @param {{ force?: boolean }} [opts]
  */
 export async function fetchOnlinePluginCatalog(opts = {}) {
   const force = Boolean(opts.force)
   const store = getPluginStoreCatalogInfo()
   if (force) clearOnlineCatalogCache()
+
+  const errors = []
+  // 仅官方默认店才用本机 plugin-packs/catalog.json，避免盖住第三方商店
+  let local = null
+  if (!store.custom) {
+  try {
+    local = readLocalCatalogFile()
+  } catch (e) {
+    errors.push(`local: ${e?.message || e}`)
+    }
+  }
+
+  // 官方店、非强制：始终用本机目录秒开（避免 24h 磁盘缓存挡住刚改的 catalog.json）
+  if (!store.custom && !force && local && catalogScore(local) > 0) {
+    cache = { at: Date.now(), data: local, source: local.source, storeUrl: store.url }
+    return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
+  }
 
   if (
     !force
@@ -624,24 +694,15 @@ export async function fetchOnlinePluginCatalog(opts = {}) {
     return withStoreMeta({ ...cache.data, source: cache.source, cached: true }, store)
   }
 
-  const errors = []
-  // 仅官方默认店才用本机 plugin-packs/catalog.json，避免盖住第三方商店
-  let local = null
-  if (!store.custom) {
-    try {
-      local = readLocalCatalogFile()
-    } catch (e) {
-      errors.push(`local: ${e?.message || e}`)
+  if (!force) {
+    const disk = readDiskCatalogCache(store.url)
+    if (disk && catalogScore(disk.data) > 0) {
+      cache = disk
+      return withStoreMeta({ ...disk.data, source: disk.source, cached: true }, store)
     }
   }
 
-  // 官方店、非强制：本地已有条目则秒开
-  if (!store.custom && !force && local && catalogScore(local) > 0) {
-    cache = { at: Date.now(), data: local, source: local.source, storeUrl: store.url }
-    return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
-  }
-
-  // 手动刷新 / 第三方店：远端短超时并行
+  // 手动刷新，或第三方店在无有效缓存时拉一次（最多约一天一次）
   if (force || store.custom) {
     const bestRemote = await fetchRemoteCatalogQuick({
       timeout: store.custom ? 8000 : 2500,
@@ -650,18 +711,23 @@ export async function fetchOnlinePluginCatalog(opts = {}) {
     })
     if (store.custom) {
       if (bestRemote) {
-        cache = { at: Date.now(), data: bestRemote, source: bestRemote.source, storeUrl: store.url }
+        rememberCatalogCache({
+          at: Date.now(),
+          data: bestRemote,
+          source: bestRemote.source,
+          storeUrl: store.url,
+        })
         return withStoreMeta({ ...bestRemote, cached: false, refreshed: Boolean(force) }, store)
       }
     } else {
       const picked = pickFresherCatalog(local, bestRemote)
       if (picked?.data) {
-        cache = {
+        rememberCatalogCache({
           at: Date.now(),
           data: picked.data,
           source: picked.data.source,
           storeUrl: store.url,
-        }
+        })
         return withStoreMeta({
           ...picked.data,
           cached: false,
@@ -687,7 +753,12 @@ export async function fetchOnlinePluginCatalog(opts = {}) {
         continue
       }
       bestRemote = data
-      cache = { at: Date.now(), data: bestRemote, source: bestRemote.source, storeUrl: store.url }
+      rememberCatalogCache({
+        at: Date.now(),
+        data: bestRemote,
+        source: bestRemote.source,
+        storeUrl: store.url,
+      })
       return withStoreMeta({ ...bestRemote, cached: false }, store)
     } catch (e) {
       errors.push(`${url}: ${e?.message || e}`)
@@ -695,12 +766,17 @@ export async function fetchOnlinePluginCatalog(opts = {}) {
   }
 
   if (bestRemote && catalogScore(bestRemote) > 0) {
-    cache = { at: Date.now(), data: bestRemote, source: bestRemote.source, storeUrl: store.url }
+    rememberCatalogCache({
+      at: Date.now(),
+      data: bestRemote,
+      source: bestRemote.source,
+      storeUrl: store.url,
+    })
     return withStoreMeta({ ...bestRemote, cached: false }, store)
   }
 
   if (!store.custom && local && catalogScore(local) > 0) {
-    cache = { at: Date.now(), data: local, source: local.source, storeUrl: store.url }
+    rememberCatalogCache({ at: Date.now(), data: local, source: local.source, storeUrl: store.url })
     return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
   }
 
@@ -709,7 +785,7 @@ export async function fetchOnlinePluginCatalog(opts = {}) {
   }
 
   if (!store.custom && local) {
-    cache = { at: Date.now(), data: local, source: local.source, storeUrl: store.url }
+    rememberCatalogCache({ at: Date.now(), data: local, source: local.source, storeUrl: store.url })
     return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
   }
 

@@ -79,6 +79,28 @@ function txDesktopSearchId() {
   return `${guid.toUpperCase()}${String(Math.floor(Math.random() * 100000)).padStart(5, '0')}`
 }
 
+function txRandomGuid() {
+  let guid = ''
+  for (let i = 0; i < 32; i++) guid += Math.floor(Math.random() * 16).toString(16)
+  return guid.toUpperCase()
+}
+
+/** 酷我搜索 JSON：优先直接 parse；仅旧伪 JSON 才把单引号改双引号（勿误伤歌名里的 '） */
+function parseKwSearchJson(raw) {
+  const text = String(raw || '').replace(/^\uFEFF/, '').trim()
+  if (!text) return null
+  try {
+    return JSON.parse(text)
+  } catch {}
+  // 旧接口偶发整段单引号；歌名含撇号时盲目 replace 会把合法 JSON 弄坏
+  const looksLegacy = text.includes("{'") || text.includes("':") || /^'\s*\{/.test(text)
+  if (!looksLegacy && text.startsWith('{')) return null
+  try {
+    return JSON.parse(text.replace(/'/g, '"'))
+  } catch {}
+  return null
+}
+
 // --- 酷我 kw（对齐落雪 search.kuwo.cn，补 mobi/issubtitle） ---
 async function kwSearch(keyword, page = 1, limit = 30) {
   const url = `http://search.kuwo.cn/r.s?client=kt&all=${encodeURIComponent(keyword)}&pn=${page - 1}&rn=${limit}&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1`
@@ -86,8 +108,11 @@ async function kwSearch(keyword, page = 1, limit = 30) {
   for (let retry = 0; retry < 3; retry++) {
     try {
       const raw = await req('get', url)
-      const fixed = String(raw || '').replace(/'/g, '"')
-      const data = JSON.parse(fixed)
+      const data = parseKwSearchJson(raw)
+      if (!data) {
+        lastErr = new Error('酷我搜索返回异常，请稍后重试')
+        continue
+      }
       if (!data?.abslist?.length) {
         if (data && data.TOTAL === '0') break
         lastErr = new Error('酷我搜索空结果')
@@ -211,73 +236,208 @@ async function kgSearchComplex(keyword, page = 1, limit = 30) {
   return buildKgSearchResult(lists.map(mapKgWebSearchItem), data.data.total || 0, limit)
 }
 
-// --- QQ音乐 tx（对齐落雪 DoSearchForQQMusicDesktop + zzcSign；H5 仅兜底） ---
+// --- QQ音乐 tx（对齐落雪 DoSearchForQQMusicDesktop + zzcSign；风控 2001/空列表退避重试） ---
+/** 落雪 signRequest 使用的 UA；Chrome UA 更容易触发偶发 2001 */
+const TX_DESKTOP_UA = 'QQMusic 14090508(android 12)'
 const TX_H5_HEADERS = {
   Referer: 'https://y.qq.com/m/index.html',
   'User-Agent':
     'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1',
 }
+const TX_WEB_HEADERS = {
+  Referer: 'https://y.qq.com/',
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+}
 
-async function txDesktopSearch(keyword, page = 1, limit = 30, searchType = 0, remoteplace = 'txt.newclient.top') {
-  const payload = {
-    comm: {
-      _channelid: '0',
-      _os_version: '6.2.9200-2',
-      ct: '19',
-      cv: '2151',
-      guid: '1F70E520B2EAA7D25E11760783C53CA9',
-      patch: '118',
-      psrf_access_token_expiresAt: 0,
-      psrf_qqaccess_token: '',
-      psrf_qqopenid: '',
-      psrf_qqunionid: '',
-      tmeAppID: 'qqmusic',
-      tmeLoginType: 0,
-      uin: '0',
-      wid: '7223299733393904640',
-    },
-    'music.search.SearchCgiService': {
-      module: 'music.search.SearchCgiService',
-      method: 'DoSearchForQQMusicDesktop',
-      param: {
-        grp: 1,
-        num_per_page: limit,
-        page_num: page,
-        query: keyword,
-        remoteplace,
-        search_type: searchType,
-        searchid: txDesktopSearchId(),
-      },
-    },
+function txSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** 搜歌成功短缓存：避免「刚搜到 → 立刻再搜」被 QQ 风控打成空列表 */
+const TX_SEARCH_CACHE_TTL_MS = 120 * 1000
+/** @type {Map<string, { at: number, result: object }>} */
+const txSearchCache = new Map()
+/** 串行化 Desktop 请求，降低并发触发 2001 */
+let txDesktopChain = Promise.resolve()
+/** 最近一次 2001 时间：切平台连搜时先冷却再打 */
+let txLastRiskAt = 0
+
+function txSearchCacheKey(keyword, page, limit, searchType = 0) {
+  return `${searchType}|${page}|${limit}|${String(keyword || '').trim()}`
+}
+
+function txGetCachedSearch(key) {
+  const hit = txSearchCache.get(key)
+  if (!hit) return null
+  if (Date.now() - hit.at > TX_SEARCH_CACHE_TTL_MS) {
+    txSearchCache.delete(key)
+    return null
   }
-  let lastErr = null
-  for (let retry = 0; retry < 5; retry++) {
-    try {
-      payload['music.search.SearchCgiService'].param.searchid = txDesktopSearchId()
-      const bodyText = JSON.stringify(payload)
-      const sign = zzcSign(bodyText)
-      const raw = await req(
-        'post',
-        `https://u.y.qq.com/cgi-bin/musics.fcg?sign=${sign}`,
-        bodyText,
-        {
-          'Content-Type': 'application/json',
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          Referer: 'https://y.qq.com/',
-        },
-      )
-      const body = parseJSON(raw)
-      const reqBlock = body?.['music.search.SearchCgiService'] ?? body?.req
-      if (!reqBlock || body?.code !== 0 || reqBlock.code !== 0) {
-        lastErr = new Error(`QQ音乐搜索失败(${body?.code ?? reqBlock?.code ?? 'empty'})`)
-        continue
-      }
-      return reqBlock.data
-    } catch (e) {
-      lastErr = e
+  return hit.result
+}
+
+function txSetCachedSearch(key, result) {
+  if (!result?.list?.length) return
+  txSearchCache.set(key, { at: Date.now(), result })
+  if (txSearchCache.size > 40) {
+    const oldest = txSearchCache.keys().next().value
+    if (oldest != null) txSearchCache.delete(oldest)
+  }
+}
+
+function txRunDesktopExclusive(task) {
+  const run = txDesktopChain.then(task, task)
+  txDesktopChain = run.then(() => {}, () => {})
+  return run
+}
+
+async function txWaitRiskCooldown(minMs = 1600) {
+  const elapsed = Date.now() - txLastRiskAt
+  if (!txLastRiskAt || elapsed >= minMs) return
+  await txSleep(minMs - elapsed + Math.floor(Math.random() * 200))
+}
+
+/** 按 search_type 取列表；兼容 Desktop song.list / Mobile item_song */
+function txExtractSearchList(data, searchType = 0) {
+  if (!data?.body) return null
+  if (searchType === 2) return data.body.album?.list ?? null
+  if (searchType === 1) return data.body.singer?.list ?? null
+  if (searchType === 3) return data.body.songlist?.list ?? data.body.playlist?.list ?? null
+  return data.body.song?.list ?? data.body.item_song ?? null
+}
+
+async function txPostSignedDesktop(payload) {
+  const bodyText = JSON.stringify(payload)
+  const sign = zzcSign(bodyText)
+  const raw = await req(
+    'post',
+    `https://u.y.qq.com/cgi-bin/musics.fcg?sign=${sign}`,
+    bodyText,
+    {
+      'Content-Type': 'application/json',
+      'User-Agent': TX_DESKTOP_UA,
+    },
+  )
+  return parseJSON(raw)
+}
+
+/** PC 公共网关兜底：musicu.fcg，正文 JSON，无 zzc 签名 */
+async function txPostMusicuDesktop(payload) {
+  const bodyText = JSON.stringify(payload)
+  const raw = await req(
+    'post',
+    'https://u.y.qq.com/cgi-bin/musicu.fcg',
+    bodyText,
+    {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': TX_DESKTOP_UA,
+      Referer: 'https://y.qq.com/',
+    },
+  )
+  return parseJSON(raw)
+}
+
+function txParseDesktopBody(body) {
+  const reqBlock = body?.['music.search.SearchCgiService'] ?? body?.req
+  const gateway = body?.code
+  const biz = reqBlock?.code
+  if (!reqBlock || gateway !== 0 || biz !== 0) {
+    return {
+      ok: false,
+      code: biz ?? gateway ?? 'empty',
+      err: new Error(`QQ音乐搜索失败(${biz ?? gateway ?? 'empty'})`),
+      data: null,
     }
   }
-  throw lastErr || new Error('QQ音乐搜索失败')
+  return { ok: true, code: 0, err: null, data: reqBlock.data }
+}
+
+/**
+ * 落雪 Desktop 搜歌。
+ * 实测：2001 后短间隔连打会一直 2001；冷却 ~2s 后再请求通常恢复。
+ * 因此改为「少重试 + 长冷却」，避免切平台时卡十几秒仍空。
+ */
+async function txDesktopSearch(keyword, page = 1, limit = 30, searchType = 0, remoteplace = 'txt.newclient.top') {
+  return txRunDesktopExclusive(async () => {
+    const payload = {
+      comm: {
+        _channelid: '0',
+        _os_version: '6.2.9200-2',
+        ct: '19',
+        cv: '2151',
+        guid: '1F70E520B2EAA7D25E11760783C53CA9',
+        patch: '118',
+        psrf_access_token_expiresAt: 0,
+        psrf_qqaccess_token: '',
+        psrf_qqopenid: '',
+        psrf_qqunionid: '',
+        tmeAppID: 'qqmusic',
+        tmeLoginType: 0,
+        uin: '0',
+        wid: '7223299733393904640',
+      },
+      'music.search.SearchCgiService': {
+        module: 'music.search.SearchCgiService',
+        method: 'DoSearchForQQMusicDesktop',
+        param: {
+          grp: 1,
+          num_per_page: limit,
+          page_num: page,
+          query: keyword,
+          remoteplace,
+          search_type: searchType,
+          searchid: txDesktopSearchId(),
+        },
+      },
+    }
+    let lastErr = null
+    const maxRetry = 3
+    const failCodes = []
+    await txWaitRiskCooldown(1600)
+    for (let retry = 0; retry < maxRetry; retry++) {
+      try {
+        payload.comm.guid = retry === 0 ? '1F70E520B2EAA7D25E11760783C53CA9' : txRandomGuid()
+        payload['music.search.SearchCgiService'].param.searchid = txDesktopSearchId()
+        // 第 2 次起改走 musicu；仍 2001 则长冷却后再打 musics
+        const useMusicu = retry === 1
+        const body = useMusicu
+          ? await txPostMusicuDesktop(payload)
+          : await txPostSignedDesktop(payload)
+        const parsed = txParseDesktopBody(body)
+        if (!parsed.ok) {
+          const code = parsed.code
+          failCodes.push(`${useMusicu ? 'musicu' : 'musics'}:${code}`)
+          lastErr = parsed.err
+          if (code === 2001 || String(code) === '2001') txLastRiskAt = Date.now()
+          if (retry < maxRetry - 1) {
+            await txSleep(1800 + retry * 700 + Math.floor(Math.random() * 400))
+          }
+          continue
+        }
+        const list = txExtractSearchList(parsed.data, searchType)
+        if ((!Array.isArray(list) || !list.length) && retry < maxRetry - 1) {
+          failCodes.push(`${useMusicu ? 'musicu' : 'musics'}:empty`)
+          lastErr = new Error('QQ音乐搜索空结果')
+          txLastRiskAt = Date.now()
+          await txSleep(1800 + retry * 700 + Math.floor(Math.random() * 400))
+          continue
+        }
+        if (failCodes.length) {
+          console.warn(`[tx-search] recovered q=${keyword} after ${failCodes.join(',')}`)
+        }
+        return parsed.data
+      } catch (e) {
+        failCodes.push(`err:${e?.message || e}`)
+        lastErr = e
+        if (retry < maxRetry - 1) {
+          await txSleep(1600 + retry * 600 + Math.floor(Math.random() * 300))
+        }
+      }
+    }
+    console.warn(`[tx-search] desktop fail q=${keyword} tries=${failCodes.join('|') || 'none'}`)
+    throw lastErr || new Error('QQ音乐搜索失败')
+  })
 }
 
 /** H5 搜索兜底（旧接口，部分出口仍可用） t: 0 歌曲 / 8 专辑 */
@@ -294,29 +454,134 @@ async function txH5Search(keyword, page = 1, limit = 30, type = 0) {
   return data
 }
 
-async function txSearch(keyword, page = 1, limit = 30) {
-  try {
-    const data = await txDesktopSearch(keyword, page, limit, 0, 'txt.newclient.top')
-    const list = data?.body?.song?.list
-    if (Array.isArray(list) && list.length) {
-      const total = data?.meta?.sum || list.length
-      return {
-        list: list.map(mapTxSongItem),
-        allPage: Math.max(1, Math.ceil(total / limit)),
-        total,
-      }
-    }
-  } catch {
-    // fall through to H5
-  }
-  const data = await txH5Search(keyword, page, limit, 0)
+/** 网页 client_search_cp 兜底（未登录搜歌） */
+async function txClientSearchCp(keyword, page = 1, limit = 30) {
+  const url =
+    `https://c.y.qq.com/soso/fcgi-bin/client_search_cp` +
+    `?remoteplace=txt.yqq.center&t=0&aggr=1&cr=1&catZhida=1&lossless=0&flag_qc=0` +
+    `&p=${page}&n=${limit}&w=${encodeURIComponent(keyword)}&format=json`
+  const raw = await req('get', url, null, TX_WEB_HEADERS)
+  const data = parseJSON(raw)
+  if (!data || data.code !== 0) return null
   const list = data?.data?.song?.list
-  if (!Array.isArray(list)) return { list: [], allPage: 0, total: 0 }
+  if (!Array.isArray(list) || !list.length) return null
   const total = data.data.song.totalnum || list.length
   return {
     list: list.map(mapTxSongItem),
     allPage: Math.max(1, Math.ceil(total / limit)),
     total,
+  }
+}
+
+/** smartbox 联想兜底：Desktop 被 2001 时至少返回可点的歌曲 mid */
+async function txSmartboxSearch(keyword, limit = 30) {
+  const url =
+    `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg` +
+    `?is_xml=0&format=json&key=${encodeURIComponent(keyword)}&platform=yqq.json`
+  const raw = await req('get', url, null, TX_WEB_HEADERS)
+  const data = parseJSON(raw)
+  if (!data || data.code !== 0) return null
+  const items = data?.data?.song?.itemlist
+  if (!Array.isArray(items) || !items.length) return null
+  const list = items.slice(0, limit).map((item) => {
+    const songmid = String(item.mid || '')
+    const songId = String(item.id || item.docid || songmid)
+    const singer = formatArtists(item.singer || '')
+    return withTypes({
+      id: songmid || songId,
+      name: cleanHtml(item.name || ''),
+      singer,
+      album: '',
+      albumName: '',
+      interval: '',
+      source: 'tx',
+      songId,
+      songmid,
+      strMediaMid: songmid,
+      musicId: songId,
+      albumId: '',
+      albumMid: '',
+      albummid: '',
+      img: '',
+      picUrl: '',
+    }, [])
+  }).filter((s) => s.songmid || s.name)
+  if (!list.length) return null
+  return {
+    list,
+    allPage: 1,
+    total: list.length,
+  }
+}
+
+async function txSearch(keyword, page = 1, limit = 30) {
+  const cacheKey = txSearchCacheKey(keyword, page, limit, 0)
+  const cached = txGetCachedSearch(cacheKey)
+  if (cached) {
+    console.warn(`[tx-search] cache hit q=${keyword} n=${cached.list.length}`)
+    return cached
+  }
+
+  let lastReason = 'unknown'
+  try {
+    const data = await txDesktopSearch(keyword, page, limit, 0, 'txt.newclient.top')
+    const list = txExtractSearchList(data, 0)
+    if (Array.isArray(list) && list.length) {
+      const total = data?.meta?.sum || list.length
+      const result = {
+        list: list.map(mapTxSongItem),
+        allPage: Math.max(1, Math.ceil(total / limit)),
+        total,
+      }
+      txSetCachedSearch(cacheKey, result)
+      return result
+    }
+    lastReason = 'desktop-empty'
+  } catch (e) {
+    lastReason = e?.message || 'desktop-error'
+  }
+
+  // Desktop 被风控时优先 smartbox（比 H5/client_search_cp 更稳）
+  try {
+    const box = await txSmartboxSearch(keyword, limit)
+    if (box?.list?.length) {
+      console.warn(`[tx-search] fallback smartbox q=${keyword} n=${box.list.length} reason=${lastReason}`)
+      txSetCachedSearch(cacheKey, box)
+      return box
+    }
+  } catch {
+    // fall through
+  }
+
+  try {
+    const cp = await txClientSearchCp(keyword, page, limit)
+    if (cp?.list?.length) {
+      console.warn(`[tx-search] fallback client_search_cp q=${keyword} n=${cp.list.length}`)
+      txSetCachedSearch(cacheKey, cp)
+      return cp
+    }
+  } catch {
+    // fall through
+  }
+  try {
+    const data = await txH5Search(keyword, page, limit, 0)
+    const list = data?.data?.song?.list
+    if (!Array.isArray(list) || !list.length) {
+      console.warn(`[tx-search] empty q=${keyword} reason=${lastReason}|h5-empty`)
+      return { list: [], allPage: 0, total: 0 }
+    }
+    const total = data.data.song.totalnum || list.length
+    const result = {
+      list: list.map(mapTxSongItem),
+      allPage: Math.max(1, Math.ceil(total / limit)),
+      total,
+    }
+    console.warn(`[tx-search] fallback h5 q=${keyword} n=${result.list.length}`)
+    txSetCachedSearch(cacheKey, result)
+    return result
+  } catch (e) {
+    console.warn(`[tx-search] empty q=${keyword} reason=${lastReason}|h5:${e?.message || e}`)
+    return { list: [], allPage: 0, total: 0 }
   }
 }
 

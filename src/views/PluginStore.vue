@@ -57,7 +57,6 @@
             <template v-if="onlinePlugins.length"> · {{ onlinePlugins.length }} 项</template>
           </template>
         </span>
-        <a class="section-meta" :href="onlineCatalogLink" target="_blank" rel="noopener">catalog.json</a>
       </div>
 
       <!-- 已有目录数据时不要挡「均已安装」空态；仅首次无数据才显示拉取中 -->
@@ -296,12 +295,12 @@ import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
 import { loadPluginUi } from '../stores/pluginUi.js'
+import { syncPluginUpdatesFromCatalog } from '../composables/usePluginStoreUpdates.js'
 
 defineOptions({ name: 'PluginStore' })
 
 const pluginDocUrl = `${REPO_URL}/blob/main/docs/plugin-tutorial.md`
 const DEFAULT_FALLBACK_STORE = 'https://raw.githubusercontent.com/jia070310/lemon-music/main/plugin-packs/catalog.json'
-const defaultCatalogDocUrl = `${REPO_URL}/blob/main/plugin-packs/catalog.json`
 
 const loading = ref(false)
 const onlineLoading = ref(false)
@@ -355,11 +354,6 @@ watch(storeModalOpen, (open) => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onStoreModalKeydown)
-})
-
-const onlineCatalogLink = computed(() => {
-  const u = String(storeUrl.value || DEFAULT_FALLBACK_STORE).trim()
-  return u || defaultCatalogDocUrl
 })
 
 function applyStoreInfo(info) {
@@ -433,6 +427,7 @@ async function reloadOnline(force = false) {
     const res = await api.plugins.online({ refresh: force })
     const data = res?.data || res
     online.value = data
+    syncPluginUpdatesFromCatalog(data)
     if (data?.stores || data?.storeUrl) applyStoreInfo(data)
   } catch (e) {
     onlineError.value = formatUserError(e, '获取在线插件列表失败（请检查网络或稍后重试）')
