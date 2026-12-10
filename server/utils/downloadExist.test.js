@@ -35,7 +35,7 @@ const {
 } = await import('./downloadExist.js')
 const { qualityRank, isQualityWithinFloor } = await import('./downloadQuality.js')
 const { detectPreviewClip, resolveExpectedDurationSeconds } = await import('./audioDuration.js')
-const { parseTrackDurationSec } = await import('../../shared/songIdentity.js')
+const { parseTrackDurationSec } = await import('../shared/songIdentity.js')
 
 addMusicPath(musicDir)
 setDownloadSavePath(downloadDir)

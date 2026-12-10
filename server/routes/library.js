@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
-import { getPinyinInitial } from '../../shared/pinyinInitial.js'
+import { getPinyinInitial } from '../shared/pinyinInitial.js'
 import { requireAdmin } from '../middleware/auth.js'
 import {
   getMusicPaths,

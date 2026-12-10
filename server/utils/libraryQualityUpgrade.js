@@ -20,8 +20,8 @@ import {
   isTruePlaceholderTitledTrack,
   parseFilename,
 } from './filenameParse.js'
-import { canonicalizeTitle } from '../../shared/songIdentity.js'
-import { toSimplified } from '../../shared/zhT2s.js'
+import { canonicalizeTitle } from '../shared/songIdentity.js'
+import { toSimplified } from '../shared/zhT2s.js'
 import { getActiveSource, getMergedSources } from '../sourceManager.js'
 import { getStoredActiveSourceIds } from './activeSources.js'
 

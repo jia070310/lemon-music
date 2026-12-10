@@ -2,7 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { splitArtists } from './artistTag.js'
 import { isPlaceholderName } from './filenameParse.js'
-import { getPinyinInitial } from '../../shared/pinyinInitial.js'
+import { getPinyinInitial } from '../shared/pinyinInitial.js'
 
 export function sanitizePathSegment(name) {
   const cleaned = String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim()

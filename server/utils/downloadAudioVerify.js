@@ -2,8 +2,8 @@
  * 下载期成品身份校验：防止上游聚合音源返回完全无关的错歌音频
  * （如请求 A 曲却吐出自带 `未知 / 容祖儿` 标签且时长显著偏离的 B 曲）。
  */
-import { canonicalizeTitle } from '../../shared/songIdentity.js'
-import { toSimplified } from '../../shared/zhT2s.js'
+import { canonicalizeTitle } from '../shared/songIdentity.js'
+import { toSimplified } from '../shared/zhT2s.js'
 import { isArtistConsistent } from './crossPlatformMatch.js'
 import { isPlaceholderName } from './filenameParse.js'
 

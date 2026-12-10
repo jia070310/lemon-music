@@ -6,7 +6,7 @@ import { getDisplaySources } from './displaySources.js'
 import { buildMusicInfo } from './musicInfo.js'
 import { splitArtists } from './artistTag.js'
 import { isPlaceholderName } from './filenameParse.js'
-import { toSimplified } from '../../shared/zhT2s.js'
+import { toSimplified } from '../shared/zhT2s.js'
 import {
   isSourcePlatformEnabled,
   platformsDeclaredBySource,

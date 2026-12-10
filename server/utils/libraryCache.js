@@ -10,7 +10,7 @@ import { mapWithConcurrency } from './asyncPool.js'
 import { splitArtists } from './artistTag.js'
 import { bumpLibraryIndexRevision, getLibraryIndexRevision } from './libraryIndexState.js'
 import { isSameSongForLibraryMatch, normalizeSongTitle, normalizeSongArtist } from './sameSong.js'
-import { INITIAL_LETTERS, getPinyinInitial, isValidInitial } from '../../shared/pinyinInitial.js'
+import { INITIAL_LETTERS, getPinyinInitial, isValidInitial } from '../shared/pinyinInitial.js'
 
 let tableReady = false
 let columnsReady = false
