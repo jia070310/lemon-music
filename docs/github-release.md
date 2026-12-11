@@ -1,14 +1,11 @@
-# 柠檬音乐 v1.2.32
+# 柠檬音乐 v1.2.33
 
 ## 本版重点
 
-- 在线音源插件升至 0.1.3：对齐落雪 QQ Desktop 搜歌（UA / 退避重试），缓解偶发空结果；酷我搜索 JSON 解析更稳
-- 搜索历史跨平台共享；切换音源时保留列表并自动重搜，失败时提示而非卡住
-- 插件商店：已安装插件有新版本时，侧栏与移动端「更多」显示更新提示
-- 箭头音乐深链：用真实链接 + 顶层跳转唤起，并自动复制备用（电脑浏览器通常无法直接打开 amcfy://）
-- 商店目录：online-sources 0.1.3 与 zip 地址同步
+- 修复 FPK 启用失败：`shared/pinyinInitial.js` 等未打进包，进程报 `ERR_MODULE_NOT_FOUND`；已并入 `server/shared` 随服务端打包
+- 承接 v1.2.32：搜歌稳定性、插件更新提示、箭头深链修复
 
 ## 安装包
 
-- x86：`lemon-music-1.2.32-x86.fpk`
-- ARM：`lemon-music-1.2.32-arm.fpk`
+- x86：`lemon-music-1.2.33-x86.fpk`
+- ARM：`lemon-music-1.2.33-arm.fpk`
