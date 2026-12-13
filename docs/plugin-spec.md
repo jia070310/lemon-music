@@ -146,7 +146,8 @@
 | 权限 | 允许的行为 |
 | --- | --- |
 | `net` | 经核心提供的 HTTP 客户端出站请求（禁止插件私自 `require('http')` 绕过） |
-| `routes` | 向 Express 注册 `/api/plugins/<pluginId>/…` 子路由 |
+| `routes` | 向 Express 注册 `/api/plugins/ext/<pluginId>/…` 需会话鉴权子路由 |
+| `routes.public` | 向 Express 注册 `/api/plugins/pub/<pluginId>/…` 免 Web 会话鉴权公开子路由（并允许调用 `api.services.authenticateRequest(req)` 按需验签 Web 会话或 Subsonic 凭据） |
 | `ui.routes` | 声明前端路由/菜单贡献（由核心按能力门控合并） |
 | `library.read` | 只读访问当前用户可见的曲库索引元数据（路径列表、标签字段） |
 | `library.write` | 写曲库相关数据（一期官方大包不需要；自定义插件慎用） |
