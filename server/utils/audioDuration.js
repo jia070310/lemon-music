@@ -5,7 +5,7 @@
 import needle from 'needle'
 import { buildMusicCdnHeaders } from './musicCdnHeaders.js'
 import { assertSafeDownloadUrl } from './downloadQuality.js'
-import { assertPublicHttpUrl, SafeHttpUrlError } from './safeHttpUrl.js'
+import { assertPublicHttpUrl, createPinnedAgent, SafeHttpUrlError } from './safeHttpUrl.js'
 
 export function parseDurationMsToSeconds(value) {
   if (value == null || value === '') return 0
@@ -133,13 +133,14 @@ export async function probeFileDurationSeconds(filePath) {
  * - 3xx 仅读 Location 立即中止底层请求（零体缓冲），由外层逐跳做 SSRF + 加密容器校验；
  * - 200/206 最多收集 maxBytes 即中止请求，避免忽略 Range 的 CDN 撑爆内存。
  */
-function fetchProbeHop(url, { headers, timeoutMs, maxBytes }) {
+function fetchProbeHop(url, { headers, timeoutMs, maxBytes, agent }) {
   return new Promise((resolve, reject) => {
     let settled = false
     let statusCode = 0
     let respHeaders = {}
     const chunks = []
     let collected = 0
+    const lookup = agent?.options?.lookup
 
     const stream = needle.get(url, {
       headers,
@@ -148,6 +149,8 @@ function fetchProbeHop(url, { headers, timeoutMs, maxBytes }) {
       response_timeout: timeoutMs,
       read_timeout: timeoutMs,
       compressed: true,
+      ...(agent ? { agent } : {}),
+      ...(lookup ? { lookup } : {}),
     })
 
     const stopReq = () => {
@@ -245,7 +248,11 @@ export async function probeRemoteAudioDurationSeconds(url, {
     ...extraHeaders,
   })
 
-  let current = await assertSafeDownloadUrl(url, { assertUrlFn })
+  let validatedObj = null
+  let current = await assertSafeDownloadUrl(url, {
+    assertUrlFn,
+    onValidated: (v) => { validatedObj = v },
+  })
   let finalResp = null
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -255,6 +262,7 @@ export async function probeRemoteAudioDurationSeconds(url, {
         headers: reqHeaders,
         timeoutMs,
         maxBytes: cap,
+        agent: createPinnedAgent(validatedObj),
       })
     } catch {
       return 0
@@ -273,7 +281,11 @@ export async function probeRemoteAudioDurationSeconds(url, {
       } catch {
         throw new SafeHttpUrlError('重定向目标 URL 无效')
       }
-      current = await assertSafeDownloadUrl(nextUrl, { assertUrlFn })
+      validatedObj = null
+      current = await assertSafeDownloadUrl(nextUrl, {
+        assertUrlFn,
+        onValidated: (v) => { validatedObj = v },
+      })
       continue
     }
     finalResp = resp

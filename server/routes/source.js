@@ -510,6 +510,7 @@ sourceRouter.post('/check-updates', requireAdmin, async (req, res) => {
 /** 按 @updateUrl / homepage 拉取并原地更新音源（保留 id 与激活状态） */
 sourceRouter.post('/update/:id', requireAdmin, async (req, res) => {
   try {
+    assertSourceImportTrusted(req)
     const id = req.params.id
     const row = getDB().prepare('SELECT * FROM user_apis WHERE id = ?').get(id)
     if (!row) return res.status(404).json({ error: '音源不存在' })
@@ -540,7 +541,8 @@ sourceRouter.post('/update/:id', requireAdmin, async (req, res) => {
     }
     res.json({ ok: true, updated: true, reloaded, ...result })
   } catch (e) {
-    res.status(500).json({ error: e.message })
+    const status = Number(e.status) || 500
+    res.status(status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
   }
 })
 
@@ -656,8 +658,11 @@ sourceRouter.get('/fault', (_req, res) => {
   res.json(getSourceFault())
 })
 
-sourceRouter.post('/fault/dismiss', (_req, res) => {
-  clearSourceFault()
+sourceRouter.post('/fault/dismiss', (req, res) => {
+  // 仅管理员可清除全站故障状态；普通用户仍返回 ok 以便关闭本地弹窗提示
+  if (req.user?.role === 'admin') {
+    clearSourceFault()
+  }
   res.json({ ok: true })
 })
 
@@ -722,9 +727,37 @@ export function resolveReportCacheKey(body = {}) {
   return buildPlayUrlCacheKey(rawPlat, rawSongId, quality)
 }
 
+const HEALTH_REPORT_RATE_WINDOW_MS = 60 * 1000
+const HEALTH_REPORT_RATE_LIMIT = 60
+const HEALTH_REPORT_RATE_MAX_USERS = 1000
+const healthReportRateMap = new Map()
+
+function checkHealthReportRateLimit(userId, nowMs = Date.now()) {
+  const key = String(userId || 'anon')
+  const cutoff = nowMs - HEALTH_REPORT_RATE_WINDOW_MS
+  const prev = healthReportRateMap.get(key)
+  const kept = Array.isArray(prev) ? prev.filter((ts) => ts > cutoff) : []
+  if (kept.length >= HEALTH_REPORT_RATE_LIMIT) {
+    healthReportRateMap.set(key, kept)
+    return false
+  }
+  kept.push(nowMs)
+  if (healthReportRateMap.has(key)) healthReportRateMap.delete(key)
+  healthReportRateMap.set(key, kept)
+  while (healthReportRateMap.size > HEALTH_REPORT_RATE_MAX_USERS) {
+    const oldest = healthReportRateMap.keys().next().value
+    if (!oldest) break
+    healthReportRateMap.delete(oldest)
+  }
+  return true
+}
+
 /** 客户端上报试听片段检测结果（播放侧） */
 sourceRouter.post('/health/report', (req, res) => {
   try {
+    if (!checkHealthReportRateLimit(req.user?.id)) {
+      return res.status(429).json({ error: '健康度上报过于频繁，请稍后再试', code: 'RATE_LIMITED' })
+    }
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const sourceId = typeof body.sourceId === 'string' ? body.sourceId.trim() : ''
     if (!sourceId || sourceId.length > 120 || REPORT_CONTROL_OR_SPACE_RE.test(sourceId)) {
@@ -734,12 +767,24 @@ sourceRouter.post('/health/report', (req, res) => {
     if (!existsRow) {
       return res.status(400).json({ error: '音源不存在', code: 'SOURCE_NOT_FOUND' })
     }
-    if (req.user?.role !== 'admin') {
+    const isAdmin = req.user?.role === 'admin'
+    if (!isAdmin) {
       const userActiveIds = getStoredActiveSourceIds(req.user?.id)
       if (!Array.isArray(userActiveIds) || !userActiveIds.includes(sourceId)) {
         return res.status(403).json({ error: '无权上报未激活音源的健康状态', code: 'SOURCE_NOT_ACTIVE' })
       }
+      // 非管理员上报仅返回当前只读视图（安全空操作）：绝不修改全站持久化健康度、不触发全局冷却、不清全站播放缓存
+      const currentEntry = getAllSourceHealth()[sourceId] || null
+      return res.json({
+        ok: true,
+        scope: 'noop',
+        health: {
+          ...(sourceHealthPublicView(currentEntry, sourceId) || {}),
+          autoClosedPlatforms: getAutoClosedPlatformsPublic(req.user?.id, sourceId),
+        },
+      })
     }
+
     const isPreview = Boolean(body.isPreview)
     const rawPlatform = String(body.platform || body.source || '').trim().toLowerCase()
     const platform = rawPlatform && REPORT_PLATFORM_RE.test(rawPlatform) ? rawPlatform : ''
@@ -770,6 +815,7 @@ sourceRouter.post('/health/report', (req, res) => {
     )
     res.json({
       ok: true,
+      scope: 'global',
       health: {
         ...(sourceHealthPublicView(entry, sourceId) || {}),
         autoClosedPlatforms: getAutoClosedPlatformsPublic(req.user?.id, sourceId),
@@ -784,7 +830,10 @@ sourceRouter.post('/health/dismiss', (req, res) => {
   try {
     const { sourceId } = req.body || {}
     if (!sourceId) return res.status(400).json({ error: '缺少 sourceId' })
-    const entry = dismissSourceHealth(sourceId)
+    // 仅管理员可清除全站音源健康告警；普通用户仅清除其个人自动关闭平台标记
+    const entry = req.user?.role === 'admin'
+      ? dismissSourceHealth(sourceId)
+      : (getAllSourceHealth()[sourceId] || null)
     dismissAutoClosedPlatforms(req.user?.id, sourceId)
     res.json({
       ok: true,
@@ -1160,12 +1209,16 @@ sourceRouter.get('/active', (req, res) => {
 
 sourceRouter.post('/request', async (req, res) => {
   try {
+    assertUserSourceNotDisabled(req.user?.id)
     const { source, action, info } = req.body
     const result = await requestSource(source, action, info, {
       allowedSourceIds: getStoredActiveSourceIds(req.user?.id),
     })
     res.json({ ok: true, data: result })
   } catch (e) {
+    if (e.status === 403) {
+      return res.status(403).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+    }
     const { formatUserError } = await import('../utils/userError.js')
     res.status(500).json({ error: formatUserError(e, '音源请求失败，请稍后重试') })
   }
