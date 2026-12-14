@@ -53,6 +53,7 @@ import { albumSyncRouter } from '../routes/albumSync.js'
 import { qualityUpgradeRouter } from '../routes/qualityUpgrade.js'
 import { pluginsRouter } from '../routes/plugins.js'
 import { backupRouter } from '../routes/backup.js'
+import { radioRouter } from '../routes/radio.js'
 import { subsonicRouter } from '../routes/subsonic.js'
 import { getPluginBootstrap } from '../plugin/pluginStore.js'
 import { fetchTrackLyric, fetchTrackCover } from './trackMeta.js'
@@ -182,6 +183,7 @@ test.before(async () => {
   app.use('/api/library/quality-upgrade', requireAuth, qualityUpgradeRouter)
   app.use('/api/plugins', requireAuth, pluginsRouter)
   app.use('/api/backup', requireAuth, backupRouter)
+  app.use('/api/radio', requireAuth, radioRouter)
   app.use('/rest', subsonicRouter)
 
   await new Promise((resolve) => {
@@ -1197,12 +1199,19 @@ test('Plan B #11 (SRC-POLICY-001 R3): 电台未登记公共 URL 无法经签发�
     assert.equal(catRes.statusCode, 200)
     assert.equal(upstreamCalls, 1)
 
-    // 4) 正向：用户已收藏电台频道 → disabled 账号可走真实签发入口并经代理放行
+    // 4) 正向：用户收藏的公共目录电台（URL 未篡改且命中 radio_browser_index）→ disabled 账号可走真实签发入口并经代理放行
     const savedStationId = 'st-r3-saved-1'
-    const savedStationUrl = 'https://8.8.8.8/saved-station.mp3'
+    const savedStationUrl = 'https://8.8.8.8/saved-catalog-station.mp3'
+    upsertRadioBrowserStations([{
+      stationuuid: 'rb-r3-saved-catalog-uuid',
+      name: 'Saved Catalog FM',
+      url: savedStationUrl,
+      countrycode: 'CN',
+      votes: 88,
+    }])
     db.prepare(`
-      INSERT OR REPLACE INTO radio_stations (id, user_id, name, url, source)
-      VALUES (?, ?, 'Saved FM', ?, 'user')
+      INSERT OR REPLACE INTO radio_stations (id, user_id, name, url, source, external_id)
+      VALUES (?, ?, 'Saved Catalog FM', ?, 'radio-browser', 'rb-r3-saved-catalog-uuid')
     `).run(savedStationId, memberB.id, savedStationUrl)
 
     const savedSign = await reqJson('POST', '/api/play/url', memberBToken, {
@@ -1518,5 +1527,244 @@ test('Plan B #13 (SRC-POLICY-004 R3): 数据库未知/损坏原始策略值按 f
   } finally {
     unbindOnlineMedia()
     setUserSourcePolicy(memberA.id, 'default')
+  }
+})
+
+test('Plan B #14 (SRC-POLICY-001 R4): 个人收藏电台自填/改址绝不豁免 disabled 门控，仅公共目录索引验真匹配才放行', async () => {
+  ensureRadioTables()
+  registerCapabilities('test.sp.radio.r4', {
+    apiVersion: 1,
+    capabilities: { radio: {} },
+  })
+
+  let upstreamCalls = 0
+  const proxyHandler = createPlayProxyHandler({
+    isAllowedUrlFn: () => true,
+    assertUrlFn: async (u) => new URL(u),
+    resolveRedirectsFn: async (u) => u,
+    getStreamFn: () => {
+      upstreamCalls += 1
+      const handlers = {}
+      const fakeStream = {
+        on(ev, fn) {
+          handlers[ev] = fn
+          if (ev === 'response') {
+            queueMicrotask(() => {
+              fn({ statusCode: 200, headers: { 'content-type': 'audio/mpeg' } })
+              handlers.end?.()
+            })
+          }
+          return fakeStream
+        },
+        pipe(dest) {
+          dest.end()
+          return dest
+        },
+        destroy() {},
+      }
+      return fakeStream
+    },
+  })
+
+  function makeMockRes() {
+    return {
+      statusCode: 200,
+      headersSent: false,
+      headers: {},
+      body: null,
+      status(code) { this.statusCode = code; return this },
+      json(payload) { this.body = payload; this.headersSent = true; return this },
+      setHeader(k, v) { this.headers[k.toLowerCase()] = v },
+      writeHead(code, hdrs = {}) {
+        this.statusCode = code
+        Object.assign(this.headers, hdrs)
+        this.headersSent = true
+      },
+      on() { return this },
+      end() { this.headersSent = true },
+    }
+  }
+
+  try {
+    setUserSourcePolicy(memberB.id, 'disabled')
+    setUserSourcePolicy(memberA.id, 'default')
+
+    // 1) disabled 账号经 POST /api/radio/stations 写入未登记外部 URL，调 POST /api/play/url 与 GET /api/play/proxy 均被拒 403 SOURCE_POLICY_DISABLED
+    const customUrl = 'https://8.8.8.8/r4-user-custom-bypass.mp3'
+    const addCustom = await reqJson('POST', '/api/radio/stations', memberBToken, {
+      name: 'User Custom Bypass FM',
+      url: customUrl,
+      source: 'user',
+    })
+    assert.equal(addCustom.status, 200)
+    const customStationId = addCustom.json?.data?.id
+    assert.ok(customStationId)
+
+    const customSign = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      radioStationId: customStationId,
+    })
+    assert.equal(customSign.status, 403)
+    assert.equal(customSign.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    const customProxy = await reqJson(
+      'GET',
+      `/api/play/proxy?url=${encodeURIComponent(customUrl)}&source=radio`,
+      memberBToken,
+    )
+    assert.equal(customProxy.status, 403)
+    assert.equal(customProxy.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    // 即使客户端在 POST /api/radio/stations 时伪造 source='radio-browser' 与合法 externalId 但填未登记 URL，也必须被拒 403
+    const validCatalogUuid = 'rb-r4-legit-catalog-uuid-1'
+    const validCatalogUrl = 'https://8.8.8.8/r4-legit-catalog-stream.mp3'
+    upsertRadioBrowserStations([{
+      stationuuid: validCatalogUuid,
+      name: 'R4 Legit Public FM',
+      url: validCatalogUrl,
+      countrycode: 'CN',
+      votes: 120,
+    }])
+
+    const spoofedUrl = 'https://8.8.8.8/r4-spoofed-external-id.mp3'
+    const addSpoofed = await reqJson('POST', '/api/radio/stations', memberBToken, {
+      name: 'Spoofed Catalog FM',
+      url: spoofedUrl,
+      source: 'radio-browser',
+      externalId: validCatalogUuid,
+    })
+    assert.equal(addSpoofed.status, 200)
+    const spoofedSign = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      radioStationId: addSpoofed.json?.data?.id,
+    })
+    assert.equal(spoofedSign.status, 403)
+    assert.equal(spoofedSign.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    // 2) 用户先收藏合法公共目录电台，再经 PATCH /api/radio/stations/:id 改址为外部 URL（保留原 externalId），disabled 下签发与代理均被拒 403
+    const addLegit = await reqJson('POST', '/api/radio/stations', memberBToken, {
+      name: 'R4 Legit Public FM',
+      url: validCatalogUrl,
+      source: 'radio-browser',
+      externalId: validCatalogUuid,
+    })
+    assert.equal(addLegit.status, 200)
+    const legitStationId = addLegit.json?.data?.id
+    assert.equal(addLegit.json?.data?.externalId, validCatalogUuid)
+
+    // 先验证未篡改前合法公共目录收藏在 disabled 下正常放行（场景 4）
+    const legitSign = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      radioStationId: legitStationId,
+    })
+    assert.equal(legitSign.status, 200)
+    assert.equal(legitSign.json?.radio, true)
+    const legitProxyParsed = new URL(legitSign.json.url, baseUrl)
+    assert.equal(legitProxyParsed.searchParams.get('url'), validCatalogUrl)
+
+    const legitRes = makeMockRes()
+    await proxyHandler({
+      method: 'GET',
+      originalUrl: '/api/play/proxy',
+      query: { url: legitProxyParsed.searchParams.get('url'), source: 'radio' },
+      headers: {},
+      user: memberB,
+      on: () => {},
+    }, legitRes)
+    assert.equal(legitRes.statusCode, 200)
+    assert.equal(upstreamCalls, 1)
+
+    // 再经 PATCH 改址为未登记外部 URL（保留原 externalId）→ 立即按 403 SOURCE_POLICY_DISABLED 拒绝
+    const tamperedUrl = 'https://8.8.8.8/r4-patched-evil-audio.mp3'
+    const patched = await reqJson('PATCH', `/api/radio/stations/${encodeURIComponent(legitStationId)}`, memberBToken, {
+      url: tamperedUrl,
+    })
+    assert.equal(patched.status, 200)
+    assert.equal(patched.json?.data?.url, tamperedUrl)
+    assert.equal(patched.json?.data?.externalId, validCatalogUuid, 'PATCH 改址后原 externalId 仍在记录中')
+
+    const tamperedSign = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      radioStationId: legitStationId,
+    })
+    assert.equal(tamperedSign.status, 403)
+    assert.equal(tamperedSign.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    const tamperedProxy = await reqJson(
+      'GET',
+      `/api/play/proxy?url=${encodeURIComponent(tamperedUrl)}&source=radio`,
+      memberBToken,
+    )
+    assert.equal(tamperedProxy.status, 403)
+    assert.equal(tamperedProxy.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    // 3) default 态播放个人自定义电台收藏后切换为 disabled，再用签发出的代理 URL 访问 /api/play/proxy 被拒 403
+    const memberACustomUrl = 'https://8.8.8.8/r4-default-custom-favorite.mp3'
+    const addMemberACustom = await reqJson('POST', '/api/radio/stations', memberAToken, {
+      name: 'Default User Custom FM',
+      url: memberACustomUrl,
+      source: 'user',
+    })
+    assert.equal(addMemberACustom.status, 200)
+    const memberACustomId = addMemberACustom.json?.data?.id
+    assert.ok(memberACustomId)
+
+    const defaultCustomSign = await reqJson('POST', '/api/play/url', memberAToken, {
+      source: 'radio',
+      radioStationId: memberACustomId,
+    })
+    assert.equal(defaultCustomSign.status, 200, 'default 账号应保持兼容正常播放个人自定义电台收藏')
+    assert.match(String(defaultCustomSign.json?.url || ''), /\/api\/play\/proxy\?/)
+
+    setUserSourcePolicy(memberA.id, 'disabled')
+    const defaultCustomParsed = new URL(defaultCustomSign.json.url, baseUrl)
+    const afterDisableCustomProxy = await reqJson(
+      'GET',
+      `${defaultCustomParsed.pathname}?url=${encodeURIComponent(defaultCustomParsed.searchParams.get('url'))}&source=radio`,
+      memberAToken,
+    )
+    assert.equal(afterDisableCustomProxy.status, 403)
+    assert.equal(afterDisableCustomProxy.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    // 4-extra) 根路径 URL 规范化兼容（索引无末尾斜杠，addStation 规范化带末尾斜杠）在 disabled 下零误伤
+    const rootUuid = 'rb-r4-root-url-uuid'
+    const rootIndexUrl = 'https://8.8.8.8:8000'
+    upsertRadioBrowserStations([{
+      stationuuid: rootUuid,
+      name: 'R4 Root Path Public FM',
+      url: rootIndexUrl,
+      countrycode: 'CN',
+      votes: 95,
+    }])
+    const addRootLegit = await reqJson('POST', '/api/radio/stations', memberBToken, {
+      name: 'R4 Root Path Public FM',
+      url: rootIndexUrl,
+      source: 'radio-browser',
+      externalId: rootUuid,
+    })
+    assert.equal(addRootLegit.status, 200)
+    assert.equal(addRootLegit.json?.data?.url, 'https://8.8.8.8:8000/')
+
+    const rootSign = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      radioStationId: addRootLegit.json?.data?.id,
+    })
+    assert.equal(rootSign.status, 200)
+    const rootProxyParsed = new URL(rootSign.json.url, baseUrl)
+    const rootRes = makeMockRes()
+    await proxyHandler({
+      method: 'GET',
+      originalUrl: '/api/play/proxy',
+      query: { url: rootProxyParsed.searchParams.get('url'), source: 'radio' },
+      headers: {},
+      user: memberB,
+      on: () => {},
+    }, rootRes)
+    assert.equal(rootRes.statusCode, 200)
+    assert.equal(upstreamCalls, 2)
+  } finally {
+    unregisterPlugin('test.sp.radio.r4')
+    setUserSourcePolicy(memberA.id, 'default')
+    setUserSourcePolicy(memberB.id, 'disabled')
   }
 })
