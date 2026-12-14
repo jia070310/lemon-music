@@ -1151,6 +1151,39 @@ function stopBackgroundKeepAlive() {
   } catch {}
 }
 
+/**
+ * 黑屏连播 play：先正常 play；失败则静音试播再取消静音（部分 WebView 可借此续权）。
+ */
+async function playAudioWithBackgroundRetry(el = audio) {
+  if (!el) throw new Error('无音频元素')
+  try {
+    await el.play()
+    return
+  } catch (firstErr) {
+    if (!isAutoplayBlockedError(firstErr) || !(isDocumentHidden() || autoAdvanceInFlight)) {
+      throw firstErr
+    }
+    const wasMuted = Boolean(el.muted)
+    try {
+      el.muted = true
+      await el.play()
+      el.muted = wasMuted
+      return
+    } catch (mutedErr) {
+      try { el.muted = wasMuted } catch {}
+      // 再短等一拍（黑屏定时器会被节流，控制在较小次数）
+      for (let i = 0; i < 2; i++) {
+        await new Promise((r) => setTimeout(r, 180))
+        try {
+          await el.play()
+          return
+        } catch {}
+      }
+      throw mutedErr
+    }
+  }
+}
+
 function stopPlaybackAhead() {
   const keep = (() => {
     try {
@@ -5101,6 +5134,7 @@ function resolveNextIndex(fromAuto = false) {
 
 /**
  * 黑屏下 ended 常延迟/丢失：曲终前主动切下一曲，缩小空窗保住自动播放权限。
+ * 锁屏时先切到静音 loop（仍处在「正在播放」会话内），再异步取链，避免 NotAllowedError。
  */
 function maybeAdvanceNearEnd() {
   if (endedHandling || autoAdvanceInFlight || dlnaCastingUdn.value) return
@@ -5112,8 +5146,14 @@ function maybeAdvanceNearEnd() {
   const remain = dur - t
   if (remain < -0.5) return
   // 黑屏更早切入；前台仍靠近曲终再切，避免听感截尾
-  const threshold = isDocumentHidden() ? 0.9 : 0.28
+  const threshold = isDocumentHidden() ? 1.2 : 0.28
   if (remain > threshold) return
+  if (isDocumentHidden() && !backgroundKeepAliveActive) {
+    startBackgroundKeepAlive()
+      .catch(() => false)
+      .finally(() => { onTrackEnded() })
+    return
+  }
   onTrackEnded()
 }
 
@@ -5405,7 +5445,7 @@ async function playNextRoamAuto() {
     return
   }
 
-  if (isDocumentHidden() && audio && (audio.ended || audio.paused)) {
+  if (isDocumentHidden() && audio && !backgroundKeepAliveActive) {
     await startBackgroundKeepAlive()
   }
 
@@ -5530,8 +5570,8 @@ async function playNextAuto() {
       isPaused.value = true
       return
     }
-    // 黑屏：曲终后取链前用静音 loop 保活，避免 Media Session 被系统掐掉
-    if (isDocumentHidden() && audio && (audio.ended || audio.paused)) {
+    // 黑屏：无论当前是否已 ended，取链前都切静音 loop 保活（须在长 await 之前）
+    if (isDocumentHidden() && audio && !backgroundKeepAliveActive) {
       await startBackgroundKeepAlive()
     }
     const radioMode = queueSource.value === 'radio'
@@ -6172,8 +6212,6 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
 
   clearPlaybackKickWatch()
   stopPlaybackAhead()
-  // 换真实曲目前结束静音保活（勿带着 loop 进正片）
-  stopBackgroundKeepAlive()
   // 先把 UI 进度归零，避免上一曲 ended 后进度条仍停在末尾
   if (!resumeTime) currentTime.value = 0
   duration.value = 0
@@ -6213,6 +6251,9 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     }
     applyAudioCrossOrigin(audio, url)
     try { audio.muted = false } catch {}
+    // 与保活无缝衔接：关 loop 后立刻换真实 src 并 early play，勿先 pause 保活片
+    backgroundKeepAliveActive = false
+    try { audio.loop = false } catch {}
     audio.src = authedUrl
     hasMediaSrc = true
     // Edge：显式 load，避免只改 src 仍停在旧媒体管道
@@ -6284,7 +6325,9 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
       try {
         const earlyEl = audio
         ownedEl = earlyEl
-        const early = earlyEl.play()
+        const early = (isDocumentHidden() || autoAdvanceInFlight)
+          ? playAudioWithBackgroundRetry(earlyEl)
+          : earlyEl.play()
         if (!stillCurrentIntent()) {
           try { earlyEl.pause() } catch {}
           try { earlyEl.muted = true } catch {}
@@ -6347,7 +6390,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
       if (audio.paused || audio.ended) {
         suppressAudioFocusPause += 1
         try {
-          await audio.play()
+          await playAudioWithBackgroundRetry(audio)
           if (stillCurrentIntent()) markHtmlMediaUnlocked()
           else {
             try { ownedEl?.pause() } catch {}
@@ -6363,7 +6406,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     } catch (playErr) {
       if (!stillCurrentIntent()) return
       if (isAutoplayBlockedError(playErr)) {
-        // 媒体已就绪：保留缓冲态；黑屏连播则回前台自动续，切勿重建 <audio>
+        // 媒体已就绪：保留缓冲态；黑屏连播静默挂起，回前台自动续，勿弹「拦截」打扰
         beginPlaybackBuffer()
         isPaused.value = true
         if (autoAdvanceInFlight || isDocumentHidden()) {
@@ -8102,20 +8145,23 @@ export async function playTrackAt(index, {
   } catch (e) {
     if (intent === playIntentToken) {
       if (e.aborted) return
-      // 缓冲已就绪但被浏览器拦 play：保留媒体与缓冲态，提示再点一次；切勿重建
+      // 缓冲已就绪但被浏览器拦 play：保留媒体与缓冲态；切勿重建
       if (isAutoplayBlockedError(e)) {
         beginPlaybackBuffer()
         isPaused.value = true
-        playerError.value = e.message || '浏览器拦截了自动播放，请再点一次播放'
-        showPlayerNotice(playerError.value, 6000)
-        // 自动连播必须抛出，否则 playNextAuto 会当成「已开播」直接 return
-        if (fromAutoAdvance) {
-          const err = new Error(playerError.value)
+        // 黑屏/自动连播：不弹「浏览器拦截」（下一曲其实已就绪，回前台会续播）
+        if (fromAutoAdvance || isDocumentHidden()) {
+          pendingBackgroundAutoplayResume = true
+          playerError.value = ''
+          clearPlayerNotice()
+          const err = new Error('浏览器拦截了自动播放，请再点一次播放')
           err.name = 'NotAllowedError'
           err.autoplayBlocked = true
           err.autoAdvanceBlocked = true
           throw err
         }
+        playerError.value = e.message || '浏览器拦截了自动播放，请再点一次播放'
+        showPlayerNotice(playerError.value, 6000)
         return
       }
       endPlaybackBuffer()
