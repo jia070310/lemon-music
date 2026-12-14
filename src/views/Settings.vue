@@ -944,8 +944,8 @@
       <!-- 音源管理 -->
       <div v-if="activeTab === 'source'" class="panel-body">
         <div class="source-settings-stack">
-          <p v-if="isAdminUser" class="source-tip">可同时激活多个音源；列表已激活优先。同平台取链按监测耗时择优；试听过多或连续失败会自动关闭该平台解析。</p>
-          <p v-else class="source-tip">音源由管理员导入。默认跟随全员默认激活源，手动启停后切为个人自定义；同平台取链按监测耗时择优。</p>
+          <p v-if="isAdminUser" class="source-tip">可同时激活多个音源。播放取链默认按监测速度排序（快的先试，失败再试下一档），不以音源列表顺序；试听过多或连续失败会自动关闭该平台解析。</p>
+          <p v-else class="source-tip">音源由管理员导入。默认跟随全员默认激活源，手动启停后切为个人自定义；播放取链按监测速度排序（快→慢）。</p>
 
           <section class="source-settings-block" :class="`policy-${currentSourcePolicy}`">
             <div class="source-settings-row source-policy-row">
@@ -1040,7 +1040,7 @@
             <section class="source-option-card source-settings-panel">
               <div class="source-option-card-text">
                 <h4 class="source-option-card-title">全部音源监测</h4>
-                <p class="source-option-card-desc">定时探测已激活源的搜索与取链，结果参与同平台择优</p>
+                <p class="source-option-card-desc">定时探测已激活源的搜索与取链，结果决定播放默认取链顺序（快→慢）</p>
               </div>
               <div class="source-option-card-action source-probe-config-actions">
                 <label class="source-probe-inline-toggle" title="关闭后不再定时全量检测（仍可手动全部检测）">
@@ -1305,18 +1305,19 @@
         </div>
         <div v-else class="empty-hint">暂未导入音源</div>
 
+        <div v-if="isAdminUser" class="source-option-card source-import-bar">
+          <div class="source-option-card-text">
+            <h4 class="source-option-card-title">导入功能</h4>
+            <p class="source-option-card-desc">第三方脚本与柠檬同进程运行（非安全沙箱），请只导入可信来源。</p>
+          </div>
+          <label class="source-trust-check source-import-trust">
+            <input v-model="sourceImportTrusted" type="checkbox" />
+            <span>确认来源可信，导入后与本机同权</span>
+          </label>
+        </div>
         <div v-if="isAdminUser" class="import-tabs">
           <button :class="['pill-tab', { active: importMode === 'file' }]" @click="importMode = 'file'">本地导入</button>
           <button :class="['pill-tab', { active: importMode === 'url' }]" @click="importMode = 'url'">在线导入</button>
-        </div>
-        <div v-if="isAdminUser" class="source-trust-box">
-          <p class="source-trust-warn">
-            第三方音源脚本与柠檬音乐运行在同一进程内（Node <code>vm</code> 不是安全沙箱）。恶意脚本可能访问本机资源或发起网络请求。请只导入你信任的来源。
-          </p>
-          <label class="source-trust-check">
-            <input v-model="sourceImportTrusted" type="checkbox" />
-            <span>我确认脚本来自可信来源，并知悉导入后与本机同权运行</span>
-          </label>
         </div>
         <div class="import-area" v-if="isAdminUser && importMode === 'file'">
           <input type="file" ref="fileInput" accept=".js,text/javascript" multiple @change="importFile" style="display:none" />
@@ -1619,233 +1620,290 @@
         </div>
       </div>
 
-      <!-- 试听 / 下载 -->
-      <div v-if="activeTab === 'download'" class="panel-body">
-        <div class="settings-group-title">试听</div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">试听音质</div>
-            <div class="setting-item-desc">在线试听优先使用的音质。「原音质」按曲目可用最高档取链（源站给什么听什么）。查找顺序：当前音源先试各平台同档 → 再换其它激活音源各平台 → 仍没有再降档。本地文件不受影响</div>
-          </div>
-          <div class="setting-item-action">
-            <AppSelect
-              v-model="settings[PLAY_QUALITY_KEY]"
-              :options="playQualityOptions"
-              min-width="160px"
-              @change="savePlayQuality"
-            />
-          </div>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">跨平台补源</div>
-            <div class="setting-item-desc">开启后：每个激活音源会先在当前平台取链，再搜其它平台同名曲尝试同档；该音源各平台都失败后再换下一个激活音源。关闭则只在当前曲目平台上轮换音源。试听与下载共用</div>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" :checked="settings['download.isUseOtherSource'] !== 'false'" @change="toggleCrossPlatformSupplement" />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">本地转码（弱网 / 车机）</div>
-            <div class="setting-item-desc">
-              默认直出原格式（FLAC/WAV 等）。开启后：公网访问本地高码率会优先转约 128k AAC，更稳（适合车机/弱网）。
-              关闭时仍听原格式；若公网经网关加载过慢或中断，会自动临时转码重试，不改本开关。
-              局域网一般直出原文件。在线试听不受影响。APE / DSD 始终转码。需要 ffmpeg。iPhone/iPad 默认开启。
+      <!-- 试听 / 下载：与账号页同款「一区一框」 -->
+      <div v-if="activeTab === 'download'" class="panel-body account-panel-body">
+        <section class="account-zone">
+          <header class="account-zone-head">
+            <div>
+              <h4 class="account-zone-title">试听</h4>
+              <p class="account-zone-desc">
+                按当前网络自动选用音质（原格式 / FLAC / MP3 320K / MP3 128K）。当前：{{ playNetworkProfileLabel }}
+              </p>
             </div>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" :checked="settings['player.smoothStream'] !== 'false'" @change="toggleSmoothStreamSetting" />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">本机试听缓存</div>
-            <div class="setting-item-desc">
-              仅缓存在当前浏览器（与服务端发现页/封面等预缓存完全独立，互不影响）。
-              成功试听后写入本机；下次同曲、同音质（含是否转码）直接本地播，省流量。
-              音质或转码开关不一致会重新拉取。{{ audioCacheStatsText }}
-            </div>
-          </div>
-          <label class="toggle">
-            <input
-              type="checkbox"
-              :checked="settings[AUDIO_CACHE_ENABLED_KEY] !== 'false'"
-              @change="toggleAudioCacheSetting"
-            />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">本机试听缓存上限</div>
-            <div class="setting-item-desc">只限制本机浏览器占用；不改变 NAS 上服务端磁盘缓存大小。超出按最久未用淘汰</div>
-          </div>
-          <div class="setting-item-action">
-            <AppSelect
-              v-model="settings[AUDIO_CACHE_MAX_MB_KEY]"
-              :options="audioCacheMaxMbOptions"
-              min-width="140px"
-              :disabled="settings[AUDIO_CACHE_ENABLED_KEY] === 'false'"
-              @change="saveAudioCacheMaxMB"
-            />
-          </div>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">清空本机试听缓存</div>
-            <div class="setting-item-desc">只删本机浏览器里的试听音频，不会清服务端发现页/封面预缓存</div>
-          </div>
-          <div class="setting-item-action">
-            <button type="button" class="btn-ghost btn-sm" :disabled="audioCacheClearing" @click="clearAudioCacheAction">
-              {{ audioCacheClearing ? '清理中…' : '清空' }}
-            </button>
-          </div>
-        </div>
-        <template v-if="isAdminUser">
-          <div class="settings-group-title">下载</div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">保存路径</div>
-              <div class="setting-item-desc">
-                下载文件的默认保存目录。可在「文件路径」中单独配置，与音乐库目录无关。
+          </header>
+          <div class="account-block settings-block-rows">
+            <div class="account-block-title">试听音质</div>
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">WiFi 网络</div>
+                <div class="setting-item-desc">WiFi / 有线时的在线试听格式</div>
+              </div>
+              <div class="setting-item-action">
+                <AppSelect
+                  v-model="settings[PLAY_QUALITY_WIFI_KEY]"
+                  :options="playQualityOptions"
+                  min-width="140px"
+                  @change="savePlayQualityWifi"
+                />
               </div>
             </div>
-            <div class="setting-item-action path-readonly">
-              <code class="download-path-code">{{ downloadPath || '未设置' }}</code>
-              <button type="button" class="btn-sm btn-ghost" @click="activeTab = 'paths'">去修改</button>
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">移动流量</div>
+                <div class="setting-item-desc">蜂窝网络时的在线试听格式</div>
+              </div>
+              <div class="setting-item-action">
+                <AppSelect
+                  v-model="settings[PLAY_QUALITY_MOBILE_KEY]"
+                  :options="playQualityOptions"
+                  min-width="140px"
+                  @change="savePlayQualityMobile"
+                />
+              </div>
             </div>
           </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">文件名格式</div>
-              <div class="setting-item-desc">下载文件的命名规则</div>
+          <div class="account-block settings-block-rows">
+            <div class="account-block-title">播放与取链</div>
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">跨平台补源</div>
+                <div class="setting-item-desc">按测速排序取链；当前平台失败时再搜其它平台同名曲；试听与下载共用</div>
+              </div>
+              <div class="setting-item-action">
+                <label class="toggle">
+                  <input type="checkbox" :checked="settings['download.isUseOtherSource'] !== 'false'" @change="toggleCrossPlatformSupplement" />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.fileName']"
-                :options="fileNameOptions"
-                min-width="200px"
-                @change="saveSetting('download.fileName')"
-              />
-            </div>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">最大并发</div>
-              <div class="setting-item-desc">同时下载的任务数量</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.maxDownloadNum']"
-                :options="maxDownloadOptions"
-                min-width="100px"
-                @change="saveSetting('download.maxDownloadNum')"
-              />
-            </div>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">同名文件处理</div>
-              <div class="setting-item-desc">按文件名（忽略扩展名）检测本地已有文件；询问时会显示本地音质。「下载并并存」不删已有文件，同扩展名冲突时加音质后缀另存（如 [320K]）</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.existFileMode']"
-                :options="existFileModeOptions"
-                min-width="160px"
-                @change="saveExistFileMode"
-              />
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">本地转码</div>
+                <div class="setting-item-desc">公网本地高码率直出易卡顿时转约 128k AAC；局域网多直出原文件。APE / DSD 始终转码</div>
+              </div>
+              <div class="setting-item-action">
+                <label class="toggle">
+                  <input type="checkbox" :checked="settings['player.smoothStream'] !== 'false'" @change="toggleSmoothStreamSetting" />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
           </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">下载分组</div>
-              <div class="setting-item-desc">在下载目录下创建子文件夹；按歌手时多位歌手归档到「群星 (Various Artists)」；歌手/专辑为两级目录；按首字母（A–Z / #）会在歌手前增加一层拼音首字母目录（如 Z/周杰伦）。专辑名为空或「未知专辑」时不单独建专辑文件夹（落到歌手目录或下载根）。请把「下载目录」设在分组根（如 download），不要选进已生成的专辑/歌手子文件夹，否则容易一层层套娃</div>
+          <div class="account-block settings-block-rows">
+            <div class="account-block-title">本机试听缓存</div>
+            <p class="account-block-desc">仅缓存在当前浏览器；同曲同音质可直接本地播。{{ audioCacheStatsText }}</p>
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">启用缓存</div>
+                <div class="setting-item-desc">成功试听后写入本机</div>
+              </div>
+              <div class="setting-item-action">
+                <label class="toggle">
+                  <input
+                    type="checkbox"
+                    :checked="settings[AUDIO_CACHE_ENABLED_KEY] !== 'false'"
+                    @change="toggleAudioCacheSetting"
+                  />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings[DOWNLOAD_GROUP_BY_KEY]"
-                :options="downloadGroupOptions"
-                min-width="220px"
-                @change="saveDownloadGroupBy"
-              />
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">缓存上限</div>
+                <div class="setting-item-desc">仅限制本机浏览器占用，超出按最久未用淘汰</div>
+              </div>
+              <div class="setting-item-action">
+                <AppSelect
+                  v-model="settings[AUDIO_CACHE_MAX_MB_KEY]"
+                  :options="audioCacheMaxMbOptions"
+                  min-width="140px"
+                  :disabled="settings[AUDIO_CACHE_ENABLED_KEY] === 'false'"
+                  @change="saveAudioCacheMaxMB"
+                />
+              </div>
             </div>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">大批量下载：每批数量</div>
-              <div class="setting-item-desc">歌单、批量勾选、音质升级、专辑检测默认一次入队多少首；可在确认窗临时修改。一次过多可能触发音源风控</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.playlistBatchSize']"
-                :options="playlistBatchSizeOptions"
-                min-width="120px"
-                @change="saveSetting('download.playlistBatchSize')"
-              />
-            </div>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">大批量下载：间隔</div>
-              <div class="setting-item-desc">下一批自动入队的等待时间。等待期间可查看剩余、立即继续或取消后续批次</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.playlistIntervalHours']"
-                :options="playlistIntervalOptions"
-                min-width="120px"
-                @change="saveSetting('download.playlistIntervalHours')"
-              />
-            </div>
-          </div>
-          <div class="settings-group-title">写入文件</div>
-          <div class="setting-item" v-for="item in embedItems" :key="item.key">
-            <div class="setting-item-info">
-              <div class="setting-item-label">{{ item.label }}</div>
-              <div class="setting-item-desc">{{ item.desc }}</div>
-            </div>
-            <label class="toggle"><input type="checkbox" :checked="settings[item.key] === 'true'" @change="toggleSetting(item.key)" /><span class="slider"></span></label>
-          </div>
-          <div class="settings-group-title">歌词文件</div>
-          <div class="setting-item" v-for="item in lrcToggleItems" :key="item.key">
-            <div class="setting-item-info">
-              <div class="setting-item-label">{{ item.label }}</div>
-              <div class="setting-item-desc">{{ item.desc }}</div>
-            </div>
-            <label class="toggle"><input type="checkbox" :checked="settings[item.key] === 'true'" @change="toggleSetting(item.key)" /><span class="slider"></span></label>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">歌词样式</div>
-              <div class="setting-item-desc">内嵌与下载 .lrc 共用；逐词会拉取增强时间轴（无则回退逐行）</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.lyricStyle']"
-                :options="lyricStyleOptions"
-                min-width="120px"
-                @change="saveSetting('download.lyricStyle')"
-              />
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">清空缓存</div>
+                <div class="setting-item-desc">只删本机浏览器里的试听音频</div>
+              </div>
+              <div class="setting-item-action">
+                <button type="button" class="btn-ghost btn-sm" :disabled="audioCacheClearing" @click="clearAudioCacheAction">
+                  {{ audioCacheClearing ? '清理中…' : '清空' }}
+                </button>
+              </div>
             </div>
           </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">歌词编码</div>
-              <div class="setting-item-desc">独立歌词文件的字符编码</div>
+        </section>
+
+        <template v-if="isAdminUser">
+          <section class="account-zone">
+            <header class="account-zone-head">
+              <div>
+                <h4 class="account-zone-title">下载</h4>
+                <p class="account-zone-desc">下载目录、命名与批量策略；路径可在「文件路径」中修改。</p>
+              </div>
+            </header>
+            <div class="account-block settings-block-rows">
+              <div class="account-block-title">目录与命名</div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">保存路径</div>
+                  <div class="setting-item-desc">默认下载目录，与音乐库目录无关</div>
+                </div>
+                <div class="setting-item-action path-readonly">
+                  <code class="download-path-code">{{ downloadPath || '未设置' }}</code>
+                  <button type="button" class="btn-sm btn-ghost" @click="activeTab = 'paths'">去修改</button>
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">文件名格式</div>
+                  <div class="setting-item-desc">下载文件的命名规则</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.fileName']"
+                    :options="fileNameOptions"
+                    min-width="200px"
+                    @change="saveSetting('download.fileName')"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">下载分组</div>
+                  <div class="setting-item-desc">在下载目录下按歌手 / 专辑等建子文件夹；目录请设在分组根，避免套娃</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings[DOWNLOAD_GROUP_BY_KEY]"
+                    :options="downloadGroupOptions"
+                    min-width="220px"
+                    @change="saveDownloadGroupBy"
+                  />
+                </div>
+              </div>
             </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.lrcFormat']"
-                :options="lrcFormatOptions"
-                min-width="120px"
-                @change="saveSetting('download.lrcFormat')"
-              />
+            <div class="account-block settings-block-rows">
+              <div class="account-block-title">任务策略</div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">最大并发</div>
+                  <div class="setting-item-desc">同时下载的任务数量</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.maxDownloadNum']"
+                    :options="maxDownloadOptions"
+                    min-width="100px"
+                    @change="saveSetting('download.maxDownloadNum')"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">同名文件处理</div>
+                  <div class="setting-item-desc">按文件名检测本地已有文件；「下载并并存」冲突时加音质后缀</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.existFileMode']"
+                    :options="existFileModeOptions"
+                    min-width="160px"
+                    @change="saveExistFileMode"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">大批量：每批数量</div>
+                  <div class="setting-item-desc">歌单 / 批量入队默认每批多少首</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.playlistBatchSize']"
+                    :options="playlistBatchSizeOptions"
+                    min-width="120px"
+                    @change="saveSetting('download.playlistBatchSize')"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">大批量：间隔</div>
+                  <div class="setting-item-desc">下一批自动入队的等待时间</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.playlistIntervalHours']"
+                    :options="playlistIntervalOptions"
+                    min-width="120px"
+                    @change="saveSetting('download.playlistIntervalHours')"
+                  />
+                </div>
+              </div>
             </div>
-          </div>
+            <div class="account-block settings-block-rows">
+              <div class="account-block-title">写入文件</div>
+              <div class="setting-item" v-for="item in embedItems" :key="item.key">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">{{ item.label }}</div>
+                  <div class="setting-item-desc">{{ item.desc }}</div>
+                </div>
+                <div class="setting-item-action">
+                  <label class="toggle">
+                    <input type="checkbox" :checked="settings[item.key] === 'true'" @change="toggleSetting(item.key)" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="account-block settings-block-rows">
+              <div class="account-block-title">歌词文件</div>
+              <div class="setting-item" v-for="item in lrcToggleItems" :key="item.key">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">{{ item.label }}</div>
+                  <div class="setting-item-desc">{{ item.desc }}</div>
+                </div>
+                <div class="setting-item-action">
+                  <label class="toggle">
+                    <input type="checkbox" :checked="settings[item.key] === 'true'" @change="toggleSetting(item.key)" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">歌词样式</div>
+                  <div class="setting-item-desc">内嵌与下载 .lrc 共用；逐词会拉取增强时间轴</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.lyricStyle']"
+                    :options="lyricStyleOptions"
+                    min-width="120px"
+                    @change="saveSetting('download.lyricStyle')"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">歌词编码</div>
+                  <div class="setting-item-desc">独立歌词文件的字符编码</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.lrcFormat']"
+                    :options="lrcFormatOptions"
+                    min-width="120px"
+                    @change="saveSetting('download.lrcFormat')"
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
         </template>
       </div>
     </main>
@@ -2112,12 +2170,15 @@ import {
   setAutoMatchOnPlay,
   PLAYER_AUTO_MATCH_ON_PLAY_KEY,
   PLAYER_PLAY_QUALITY_KEY,
+  PLAYER_PLAY_QUALITY_WIFI_KEY,
+  PLAYER_PLAY_QUALITY_MOBILE_KEY,
   PLAYER_SMOOTH_STREAM_KEY,
   PLAYER_AUDIO_CACHE_ENABLED_KEY,
   PLAYER_AUDIO_CACHE_MAX_MB_KEY,
   AUDIO_CACHE_MAX_MB_OPTIONS,
   PLAY_QUALITY_OPTIONS,
-  normalizePlayQuality,
+  normalizeListenQuality,
+  playNetworkProfile,
   getAudioCacheStats,
   clearAudioCache,
   formatCacheBytes,
@@ -2259,6 +2320,11 @@ const playlistIntervalOptions = [
 ]
 const playQualityOptions = PLAY_QUALITY_OPTIONS
 const PLAY_QUALITY_KEY = PLAYER_PLAY_QUALITY_KEY
+const PLAY_QUALITY_WIFI_KEY = PLAYER_PLAY_QUALITY_WIFI_KEY
+const PLAY_QUALITY_MOBILE_KEY = PLAYER_PLAY_QUALITY_MOBILE_KEY
+const playNetworkProfileLabel = computed(() => (
+  playNetworkProfile.value === 'mobile' ? '移动流量' : 'WiFi / 有线'
+))
 const AUDIO_CACHE_ENABLED_KEY = PLAYER_AUDIO_CACHE_ENABLED_KEY
 const AUDIO_CACHE_MAX_MB_KEY = PLAYER_AUDIO_CACHE_MAX_MB_KEY
 const audioCacheMaxMbOptions = AUDIO_CACHE_MAX_MB_OPTIONS
@@ -4537,7 +4603,28 @@ onMounted(async () => {
     if (!allowedMb.includes(String(settings[AUDIO_CACHE_MAX_MB_KEY] || ''))) {
       settings[AUDIO_CACHE_MAX_MB_KEY] = '512'
     }
-    settings[PLAY_QUALITY_KEY] = normalizePlayQuality(settings[PLAY_QUALITY_KEY])
+    {
+      const legacy = normalizeListenQuality(settings[PLAY_QUALITY_KEY])
+      const hasWifi = settings[PLAY_QUALITY_WIFI_KEY] != null && String(settings[PLAY_QUALITY_WIFI_KEY]).trim() !== ''
+      const hasMobile = settings[PLAY_QUALITY_MOBILE_KEY] != null && String(settings[PLAY_QUALITY_MOBILE_KEY]).trim() !== ''
+      settings[PLAY_QUALITY_WIFI_KEY] = hasWifi
+        ? normalizeListenQuality(settings[PLAY_QUALITY_WIFI_KEY])
+        : legacy
+      settings[PLAY_QUALITY_MOBILE_KEY] = hasMobile
+        ? normalizeListenQuality(settings[PLAY_QUALITY_MOBILE_KEY])
+        : (hasWifi ? '128k' : legacy)
+      // 兼容旧单键：同步为当前网络档，供 Subsonic 等仍读 player.playQuality 的路径
+      settings[PLAY_QUALITY_KEY] = playNetworkProfile.value === 'mobile'
+        ? settings[PLAY_QUALITY_MOBILE_KEY]
+        : settings[PLAY_QUALITY_WIFI_KEY]
+      if (!hasWifi || !hasMobile) {
+        api.settings.update({
+          [PLAY_QUALITY_WIFI_KEY]: settings[PLAY_QUALITY_WIFI_KEY],
+          [PLAY_QUALITY_MOBILE_KEY]: settings[PLAY_QUALITY_MOBILE_KEY],
+          [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
+        }).catch(() => {})
+      }
+    }
     refreshAudioCacheStats()
     if (settings['download.isUseOtherSource'] == null) settings['download.isUseOtherSource'] = 'true'
     if (!settings[THEME_KEY]) settings[THEME_KEY] = currentTheme.value
@@ -5223,7 +5310,13 @@ async function saveSetting(key) {
     await api.settings.update({ [key]: settings[key] })
     if (key === 'player.coverStyle') loadCoverStyle()
     if (key === PLAYER_SMOOTH_STREAM_KEY) loadPlayerSettings()
-    if (key === PLAY_QUALITY_KEY) loadPlayerSettings()
+    if (
+      key === PLAY_QUALITY_KEY
+      || key === PLAY_QUALITY_WIFI_KEY
+      || key === PLAY_QUALITY_MOBILE_KEY
+    ) {
+      loadPlayerSettings()
+    }
     if (key === AUDIO_CACHE_ENABLED_KEY || key === AUDIO_CACHE_MAX_MB_KEY) loadPlayerSettings()
     if (key === 'download.isUseOtherSource') loadPlayerSettings()
     if (key === THEME_KEY) {
@@ -5238,9 +5331,36 @@ async function saveSetting(key) {
   } catch (e) { showToast(e.message, 'error') }
 }
 
-async function savePlayQuality() {
-  settings[PLAY_QUALITY_KEY] = normalizePlayQuality(settings[PLAY_QUALITY_KEY])
-  await saveSetting(PLAY_QUALITY_KEY)
+async function savePlayQualityWifi() {
+  settings[PLAY_QUALITY_WIFI_KEY] = normalizeListenQuality(settings[PLAY_QUALITY_WIFI_KEY])
+  if (playNetworkProfile.value !== 'mobile') {
+    settings[PLAY_QUALITY_KEY] = settings[PLAY_QUALITY_WIFI_KEY]
+  }
+  try {
+    await api.settings.update({
+      [PLAY_QUALITY_WIFI_KEY]: settings[PLAY_QUALITY_WIFI_KEY],
+      [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
+    })
+    loadPlayerSettings()
+  } catch (e) {
+    showToast(e.message, 'error')
+  }
+}
+
+async function savePlayQualityMobile() {
+  settings[PLAY_QUALITY_MOBILE_KEY] = normalizeListenQuality(settings[PLAY_QUALITY_MOBILE_KEY])
+  if (playNetworkProfile.value === 'mobile') {
+    settings[PLAY_QUALITY_KEY] = settings[PLAY_QUALITY_MOBILE_KEY]
+  }
+  try {
+    await api.settings.update({
+      [PLAY_QUALITY_MOBILE_KEY]: settings[PLAY_QUALITY_MOBILE_KEY],
+      [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
+    })
+    loadPlayerSettings()
+  } catch (e) {
+    showToast(e.message, 'error')
+  }
 }
 
 async function toggleCrossPlatformSupplement(e) {
@@ -6607,9 +6727,15 @@ function showToast(text, type = 'info') {
 .setting-item-label { font-size: 14px; font-weight: 500; margin-bottom: 2px; }
 .setting-item-label-hint { font-weight: 400; color: var(--text-muted); font-size: 12px; }
 .setting-item-desc { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
-.setting-item-action { flex-shrink: 0; }
+.setting-item-action {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .setting-item-action .app-select {
-  min-width: 180px;
+  min-width: 140px;
   max-width: min(280px, 38vw);
 }
 
@@ -6819,12 +6945,18 @@ function showToast(text, type = 'info') {
 }
 .block-label { font-size: 12px; color: var(--text-muted); margin-bottom: 8px; }
 .settings-group-title {
-  margin: 20px 0 8px;
+  margin: 20px 0 6px;
   padding-top: 12px;
   border-top: 1px solid var(--border-light);
   font-size: 13px;
   font-weight: 600;
-  color: var(--text-secondary);
+  color: var(--text);
+}
+.settings-group-desc {
+  margin: 0 0 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
 }
 .panel-body > .settings-group-title:first-child {
   margin-top: 0;
@@ -7612,24 +7744,18 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
   color: var(--text-secondary);
   line-height: 1.4;
 }
-.source-trust-box {
-  margin: 10px 0 12px;
-  padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--danger, #e35d6a) 35%, var(--border));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--danger, #e35d6a) 8%, var(--bg-elevated, var(--bg)));
+.source-import-bar {
+  margin: 12px 0 10px;
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
 }
-.source-trust-warn {
-  margin: 0 0 10px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-.source-trust-warn code {
-  font-size: 12px;
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+.source-import-trust {
+  flex-shrink: 0;
+  margin-left: auto;
+  max-width: min(320px, 46%);
+  justify-content: flex-end;
+  text-align: left;
 }
 .source-trust-check {
   display: flex;
@@ -8046,6 +8172,14 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
     flex-shrink: 0;
   }
   .import-area { flex-direction: column; align-items: stretch; }
+  .source-import-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .source-import-trust {
+    margin-left: 0;
+    max-width: none;
+  }
   .url-input { min-width: 0; width: 100%; }
   .toast {
     left: 12px;
@@ -8243,6 +8377,27 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
   border-radius: 10px;
   background: var(--bg-card, var(--bg));
   border: 1px solid var(--border-light);
+}
+/* 试听/下载：框内设置行 */
+.settings-block-rows {
+  gap: 0;
+}
+.settings-block-rows > .account-block-title {
+  margin-bottom: 4px;
+}
+.settings-block-rows > .account-block-desc {
+  margin-bottom: 8px;
+}
+.settings-block-rows > .setting-item {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-light);
+}
+.settings-block-rows > .setting-item:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.settings-block-rows > .setting-item:first-of-type {
+  padding-top: 8px;
 }
 .account-block-title {
   font-size: 13px;

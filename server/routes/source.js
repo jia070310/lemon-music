@@ -61,7 +61,7 @@ import {
   updateProbeScheduleConfig,
   isSourceProbeRunning,
 } from '../utils/sourceProbeRunner.js'
-import { getProbeCell } from '../utils/sourceProbeStore.js'
+import { getProbeCell, getProbePublicBySource } from '../utils/sourceProbeStore.js'
 export const sourceRouter = Router()
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -1133,10 +1133,17 @@ sourceRouter.get('/active', (req, res) => {
   const list = getActiveSources()
     .filter((s) => ids.includes(s.id))
     .map((s) => ({ id: s.id, sources: s.sources }))
+  let probeBySource = {}
+  try {
+    probeBySource = getProbePublicBySource(ids)?.sources || {}
+  } catch {
+    probeBySource = {}
+  }
   const metaFields = {
     sourcePolicy: summary.sourcePolicy,
     isFollowingDefault: summary.isFollowingDefault,
     globalDefaultIds: summary.globalDefaultIds,
+    probe: probeBySource,
   }
   if (!list.length) {
     return res.json({ id: null, ids, sources: {}, list: [], ...metaFields })

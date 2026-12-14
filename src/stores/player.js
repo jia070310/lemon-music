@@ -75,6 +75,7 @@ import { isPwaStandalone } from '../utils/pwa.js'
 import { logRuntime, snapshotAudioError } from '../utils/runtimeLog.js'
 import {
   isConstrainedNetwork,
+  isCellularNetwork,
   isTouchMobileDevice,
   isLocalNetworkAccess,
 } from '../utils/device.js'
@@ -1099,6 +1100,18 @@ let playbackAhead = null
 let playbackAheadUrl = ''
 let playbackAheadEstimatedSec = 0
 let playbackAheadPromoting = false
+
+/** 下一曲取链预取（缩短 ended 后空窗，利于黑屏/锁屏连播） */
+let nextUrlPrefetchKey = ''
+let nextUrlPrefetchInFlight = false
+
+function isDocumentHidden() {
+  try {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  } catch {
+    return false
+  }
+}
 
 function stopPlaybackAhead() {
   const keep = (() => {
@@ -2146,6 +2159,11 @@ function cancelPlaybackIntent() {
 /** 切歌瞬间先掐断当前出声，再做 stash / 新链，降低双声窗口 */
 function muteCurrentAudioForSwitch() {
   if (!audio) return
+  // 已 ended：不必再 pause，减少黑屏下多余 pause 事件与会话打断
+  if (audio.ended) {
+    try { audio.muted = true } catch {}
+    return
+  }
   try { audio.pause() } catch {}
   try { audio.muted = true } catch {}
 }
@@ -2241,21 +2259,35 @@ function recreateMainAudioElement() {
 
 const DEFAULT_PLAY_QUALITY = PLAY_QUALITY_ORIGINAL
 export const PLAYER_PLAY_QUALITY_KEY = 'player.playQuality'
+export const PLAYER_PLAY_QUALITY_WIFI_KEY = 'player.playQualityWifi'
+export const PLAYER_PLAY_QUALITY_MOBILE_KEY = 'player.playQualityMobile'
 export { PLAY_QUALITY_ORIGINAL }
+
+/** 试听可选：原格式 / FLAC / MP3 320K / MP3 128K（不再提供母带、杜比等档） */
+export const LISTEN_QUALITY_VALUES = [PLAY_QUALITY_ORIGINAL, 'flac', '320k', '128k']
 export const PLAY_QUALITY_OPTIONS = [
-  { value: PLAY_QUALITY_ORIGINAL, label: QUALITY_LABELS.original || '原音质' },
-  ...QUALITY_ORDER.map((value) => ({
-    value,
-    label: QUALITY_LABELS[value] || value,
-  })),
+  { value: PLAY_QUALITY_ORIGINAL, label: '原格式' },
+  { value: 'flac', label: 'FLAC' },
+  { value: '320k', label: 'MP3 320K' },
+  { value: '128k', label: 'MP3 128K' },
 ]
 
-/** 用户设置的试听音质偏好（默认原音质） */
+/** @deprecated 兼容旧引用，等同 PLAY_QUALITY_OPTIONS */
+export const LISTEN_QUALITY_OPTIONS = PLAY_QUALITY_OPTIONS
+
+/** 当前网络下生效的试听音质（由 WiFi / 移动流量偏好推导） */
 export const playQuality = ref(DEFAULT_PLAY_QUALITY)
+/** Wi‑Fi / 有线偏好（默认原格式） */
+export const playQualityWifi = ref(DEFAULT_PLAY_QUALITY)
+/** 移动流量偏好（默认 128，省流量） */
+export const playQualityMobile = ref('128k')
+/** 当前试听网络档：wifi | mobile */
+export const playNetworkProfile = ref('wifi')
 /** 跨平台同音质补源（默认开） */
 export const crossPlatformSupplement = ref(true)
 /** >0 时静默换平台/音源（推荐歌单取歌等），前台只显示「取歌中」类提示 */
 let quietPlayDepth = 0
+let networkPlayQualityBound = false
 
 function noticeUnlessQuiet(text, ms = 10000) {
   if (quietPlayDepth > 0) return
@@ -2264,13 +2296,61 @@ function noticeUnlessQuiet(text, ms = 10000) {
 
 export function normalizePlayQuality(raw) {
   const q = String(raw || '').trim()
-  if (q === PLAY_QUALITY_ORIGINAL || q === '原音质' || q === 'source') return PLAY_QUALITY_ORIGINAL
+  if (q === PLAY_QUALITY_ORIGINAL || q === '原音质' || q === '原格式' || q === 'source') {
+    return PLAY_QUALITY_ORIGINAL
+  }
   return QUALITY_ORDER.includes(q) ? q : DEFAULT_PLAY_QUALITY
 }
 
+/** 试听下拉仅四档；旧的母带/Hi-Res/杜比等映射为原格式 */
+export function normalizeListenQuality(raw) {
+  const q = normalizePlayQuality(raw)
+  if (LISTEN_QUALITY_VALUES.includes(q)) return q
+  if (['flac24bit', 'hires', 'master', 'atmos', 'atmos_plus'].includes(q)) {
+    return PLAY_QUALITY_ORIGINAL
+  }
+  return DEFAULT_PLAY_QUALITY
+}
+
+function refreshPlayNetworkProfile() {
+  const cellular = isCellularNetwork()
+  playNetworkProfile.value = cellular ? 'mobile' : 'wifi'
+  playQuality.value = normalizeListenQuality(
+    cellular ? playQualityMobile.value : playQualityWifi.value,
+  )
+  return playQuality.value
+}
+
 export function getPlayQuality() {
-  // 试听音质只跟用户设置走；「本地转码」只作用于本地文件转 AAC，不再强行把在线压成 128k
-  return normalizePlayQuality(playQuality.value)
+  // 按当前网络选用 WiFi / 移动流量偏好；「本地转码」只作用于本地文件
+  return normalizeListenQuality(
+    playNetworkProfile.value === 'mobile' ? playQualityMobile.value : playQualityWifi.value,
+  )
+}
+
+function bindNetworkPlayQualityWatcher() {
+  if (networkPlayQualityBound || typeof navigator === 'undefined') return
+  networkPlayQualityBound = true
+  const onChange = () => {
+    const prev = playQuality.value
+    const next = refreshPlayNetworkProfile()
+    if (prev !== next) {
+      // 仅提示，不打断当前曲；下一首起按新偏好取链
+      noticeUnlessQuiet(
+        playNetworkProfile.value === 'mobile'
+          ? `已切换移动流量试听：${playQualityLabel(next)}`
+          : `已切换 WiFi 试听：${playQualityLabel(next)}`,
+        3500,
+      )
+    }
+  }
+  try {
+    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection
+    c?.addEventListener?.('change', onChange)
+  } catch {}
+  try {
+    window.addEventListener('online', onChange)
+  } catch {}
 }
 
 function listTrackQualities(item) {
@@ -2291,7 +2371,7 @@ export function resolveOriginalTrackQuality(item) {
 
 /** 按偏好在曲目可用音质中选一档：优先精确，其次更低，再次更高 */
 export function resolveTrackPlayQuality(item, preferred = getPlayQuality()) {
-  const pref = normalizePlayQuality(preferred)
+  const pref = normalizeListenQuality(preferred)
   if (pref === PLAY_QUALITY_ORIGINAL) return resolveOriginalTrackQuality(item)
   const available = listTrackQualities(item)
   if (!available.length) return pref
@@ -2312,7 +2392,10 @@ export function resolveTrackPlayQuality(item, preferred = getPlayQuality()) {
 }
 
 export function playQualityLabel(q = getPlayQuality(), types) {
-  if (normalizePlayQuality(q) === PLAY_QUALITY_ORIGINAL) return QUALITY_LABELS.original || '原音质'
+  if (normalizeListenQuality(q) === PLAY_QUALITY_ORIGINAL) return '原格式'
+  if (q === 'flac') return 'FLAC'
+  if (q === '320k') return 'MP3 320K'
+  if (q === '128k') return 'MP3 128K'
   return getQualityLabel(q, types)
 }
 
@@ -2392,6 +2475,7 @@ function bindAudioElementEvents(el) {
     if (getPodcastEpisodeId(currentPlaying.value) && now - lastPodcastProgressSaveAt > 5000) {
       flushPodcastProgress()
     }
+    maybePrefetchNextPlayUrl()
   })
   el.addEventListener('loadedmetadata', () => {
     if (audio !== el) return
@@ -4600,6 +4684,15 @@ let activeSourceStateCache = null
 let activeSourceStateCacheAt = 0
 const ACTIVE_SOURCE_STATE_TTL_MS = 20_000
 
+/** 探针等级：越靠前越优先参与取链 */
+const PROBE_LEVEL_RANK = {
+  ok: 0,
+  watch: 1,
+  unknown: 2,
+  fail: 3,
+  down: 4,
+}
+
 async function fetchActiveSourceState({ force = false } = {}) {
   const now = Date.now()
   if (
@@ -4614,48 +4707,18 @@ async function fetchActiveSourceState({ force = false } = {}) {
     activeSourceStateCache = {
       ids: Array.isArray(res?.ids) ? res.ids.map(String).filter(Boolean) : [],
       list: Array.isArray(res?.list) ? res.list : [],
+      probe: (res?.probe && typeof res.probe === 'object') ? res.probe : {},
     }
     activeSourceStateCacheAt = now
     return activeSourceStateCache
   } catch {
     if (activeSourceStateCache) return activeSourceStateCache
-    return { ids: [], list: [] }
+    return { ids: [], list: [], probe: {} }
   }
-}
-
-/** 激活音源顺序：优先当前/指定源，再按用户激活列表 */
-function orderActiveSourceIds(ids, preferId = '') {
-  const ordered = [...new Set((ids || []).map(String).filter(Boolean))]
-  const prefer = String(preferId || '').trim()
-  if (prefer && ordered.includes(prefer)) {
-    return [prefer, ...ordered.filter((id) => id !== prefer)]
-  }
-  return ordered
 }
 
 /**
- * 选定「当前源」：指定/上次成功 > 声明了该平台的首个激活源 > 激活列表首项
- */
-function pickPreferredSourceId(activeState, platform = '', explicitPrefer = '') {
-  const ids = Array.isArray(activeState?.ids) ? activeState.ids.map(String).filter(Boolean) : []
-  if (!ids.length) return ''
-  const explicit = String(explicitPrefer || '').trim()
-  if (explicit && ids.includes(explicit)) return explicit
-  const plat = String(platform || '').trim()
-  if (plat && plat !== 'local') {
-    const hit = ids.find((id) => {
-      const entry = (activeState?.list || []).find((s) => String(s?.id) === id)
-      const sources = entry?.sources || {}
-      return Object.prototype.hasOwnProperty.call(sources, plat)
-    })
-    if (hit) return hit
-  }
-  return ids[0] || ''
-}
-
-/**
- * 某音源应尝试的平台列表：当前曲目平台优先，再其余声明平台。
- * onlyCurrent=true 时只试当前平台（关闭跨平台补源）。
+ * 某音源应尝试的平台列表（未排序）：声明平台；onlyCurrent 时仅当前曲目平台。
  */
 function platformsForActiveSource(activeState, sourceId, {
   currentPlatform = '',
@@ -4671,15 +4734,88 @@ function platformsForActiveSource(activeState, sourceId, {
     : Object.keys(PLATFORM_LABELS).filter((k) => k && k !== 'local')
   const rest = base.filter((k) => k !== cur)
   if (cur && cur !== 'local') {
-    // 当前平台即使未出现在声明里也先试（脚本声明可能不完整）
+    // 当前平台即使未出现在声明里也纳入（脚本声明可能不完整）；最终顺序由测速决定
     return [cur, ...rest]
   }
   return rest
 }
 
+function probeCellFor(activeState, sourceId, platform) {
+  const plats = activeState?.probe?.[String(sourceId || '')]?.platforms
+  if (!Array.isArray(plats) || !plats.length) return null
+  const key = String(platform || '').trim().toLowerCase()
+  return plats.find((p) => String(p?.id || '').toLowerCase() === key) || null
+}
+
+function probeLatencyMs(cell) {
+  if (!cell) return Number.MAX_SAFE_INTEGER
+  const level = String(cell.level || 'unknown')
+  if (level === 'fail' || level === 'down') return Number.MAX_SAFE_INTEGER
+  const last = Number(cell.lastMs) || 0
+  const avg = Number(cell.avgMs) || 0
+  if (cell.recentOk && last > 0) return last
+  if (avg > 0) return avg
+  if (last > 0) return last
+  return Number.MAX_SAFE_INTEGER
+}
+
+/**
+ * 播放取链默认顺序：按监测取链耗时（快→慢），不以激活列表/音源人为排序。
+ * 无测速数据时：当前曲目平台优先，再按激活列表次序。
+ */
+function buildSpeedOrderedPlayAttempts(activeState, {
+  currentPlatform = '',
+  onlyCurrent = false,
+  enabledPlatSet = null,
+} = {}) {
+  const ids = Array.isArray(activeState?.ids) ? activeState.ids.map(String).filter(Boolean) : []
+  const cur = String(currentPlatform || '').trim()
+  const attempts = []
+
+  for (let ai = 0; ai < ids.length; ai++) {
+    const sourceApiId = ids[ai]
+    let platforms = platformsForActiveSource(activeState, sourceApiId, {
+      currentPlatform: cur,
+      onlyCurrent,
+    })
+    if (!platforms.length && isMusicFreePlatformKey(cur)) continue
+    if (!platforms.length) platforms = cur && cur !== 'local' ? [cur] : []
+    if (enabledPlatSet) {
+      platforms = platforms.filter((p) => enabledPlatSet.has(p))
+      // 当前曲目平台已关：勿再撞关闭平台
+      if (cur && !enabledPlatSet.has(cur)) {
+        platforms = platforms.filter((p) => p !== cur)
+      }
+    }
+    for (const platform of platforms) {
+      if (!platform || platform === 'local') continue
+      const cell = probeCellFor(activeState, sourceApiId, platform)
+      const level = String(cell?.level || 'unknown')
+      attempts.push({
+        sourceApiId,
+        platform,
+        level,
+        levelRank: PROBE_LEVEL_RANK[level] ?? PROBE_LEVEL_RANK.unknown,
+        ms: probeLatencyMs(cell),
+        isCurrent: platform === cur,
+        activationIdx: ai,
+      })
+    }
+  }
+
+  attempts.sort((a, b) => {
+    if (a.levelRank !== b.levelRank) return a.levelRank - b.levelRank
+    if (a.ms !== b.ms) return a.ms - b.ms
+    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
+    if (a.activationIdx !== b.activationIdx) return a.activationIdx - b.activationIdx
+    return String(a.platform).localeCompare(String(b.platform))
+  })
+  return attempts
+}
+
 function buildPlayQualityLadder(preferred = getPlayQuality(), item = null) {
-  const pref = normalizePlayQuality(preferred)
-  // 原音质：优先曲目声明的最高档，再按阶梯回退（并保留 320k/128k 兜底）
+  const pref = normalizeListenQuality(preferred)
+  // 原格式：优先曲目声明的最高档，再按阶梯回退（并保留 320k/128k 兜底）
   if (pref === PLAY_QUALITY_ORIGINAL) {
     const available = listTrackQualities(item)
     if (available.length) {
@@ -4687,13 +4823,14 @@ function buildPlayQualityLadder(preferred = getPlayQuality(), item = null) {
       const tail = ['320k', '128k'].filter((q) => !ordered.includes(q))
       return [...ordered, ...tail]
     }
-    return QUALITY_ORDER.filter((q) => !['master', 'atmos_plus', 'atmos'].includes(q))
+    // 无声明时从 FLAC 起试，不再默认冲母带/杜比
+    return ['flac', '320k', '128k']
   }
-  const prefIdx = QUALITY_ORDER.indexOf(pref)
-  const lowers = prefIdx >= 0
-    ? QUALITY_ORDER.slice(prefIdx + 1)
-    : ['320k', '128k'].filter((q) => q !== pref)
-  return [pref, ...lowers]
+  // 固定档：只在 FLAC → 320 → 128 内向下回退
+  const listenLadder = ['flac', '320k', '128k']
+  const prefIdx = listenLadder.indexOf(pref)
+  if (prefIdx < 0) return [pref, ...listenLadder]
+  return listenLadder.slice(prefIdx)
 }
 
 async function playUrlAndVerifyFull(item, source, {
@@ -4769,81 +4906,79 @@ function applyOnlineQueueSwitch(match, plat) {
 
 /**
  * 试听片段自动切换：保持试听音质优先；
- * 当前源先穷尽各平台 → 再换其它激活源穷尽各平台 → 再降档。
+ * 按监测取链速度（快→慢）遍历音源×平台，再降档。
  */
 async function autoSwitchFromPreview(item, source, failedSourceId) {
   const token = ++previewSwitchToken
   const intent = playIntentToken
   const preferred = getPlayQuality()
   const qualityLadder = buildPlayQualityLadder(preferred, item)
-  showPlayerNotice('检测到试听时长，正在按音源切换平台查找…', 10000)
+  showPlayerNotice('检测到试听时长，正在按取链速度切换查找…', 10000)
 
   const activeState = await fetchActiveSourceState()
-  let sourceOrder = orderActiveSourceIds(activeState.ids, failedSourceId || currentPlaySourceApiId)
-  if (!sourceOrder.length && failedSourceId) sourceOrder = [failedSourceId]
-  if (!sourceOrder.length) sourceOrder = [null]
+  let attempts = buildSpeedOrderedPlayAttempts(activeState, {
+    currentPlatform: source,
+    onlyCurrent: !crossPlatformSupplement.value,
+  })
+  if (!attempts.length && failedSourceId) {
+    attempts = [{ sourceApiId: failedSourceId, platform: source }]
+  }
+  if (!attempts.length) {
+    attempts = [{ sourceApiId: '', platform: source }]
+  }
 
   for (const q of qualityLadder) {
-    for (let si = 0; si < sourceOrder.length; si++) {
-      const sid = sourceOrder[si]
+    let noticedSlowFallback = false
+    for (let ai = 0; ai < attempts.length; ai++) {
+      const sid = attempts[ai].sourceApiId
+      const plat = attempts[ai].platform
       if (token !== previewSwitchToken || intent !== playIntentToken) return false
+      // 已确认试听的组合跳过
+      if (sid && sid === failedSourceId && plat === source && q === preferred) continue
 
-      const platforms = platformsForActiveSource(activeState, sid, {
-        currentPlatform: source,
-        onlyCurrent: !crossPlatformSupplement.value,
-      })
-      // MusicFree：其它音源未声明该 mf 平台时返回 []，跳过，避免回退成内置平台乱搜
-      if (!platforms.length && isMusicFreePlatformKey(source)) continue
-      const platformsToTry = platforms.length ? platforms : [source].filter(Boolean)
-
-      for (const plat of platformsToTry) {
-        if (token !== previewSwitchToken || intent !== playIntentToken) return false
-        // 已确认试听的组合跳过
-        if (sid && sid === failedSourceId && plat === source && q === preferred) continue
-
-        let playItem = item
-        let playSource = source
-        if (plat !== source) {
-          if (shouldSkipCrossPlatformMatch(source, plat)) continue
-          const match = await findCrossPlatformMatch(item, plat)
-          if (!match) continue
-          playItem = match
-          playSource = plat
-        }
-
-        try {
-          const skipForAttempt = playSource === source && failedSourceId && (!sid || sid !== failedSourceId)
-            ? [failedSourceId]
-            : []
-          const result = await playUrlAndVerifyFull(playItem, playSource, {
-            intent,
-            quality: q,
-            sourceApiId: sid || undefined,
-            skipSourceIds: skipForAttempt,
-          })
-          if (token !== previewSwitchToken || intent !== playIntentToken) return false
-          if (result.aborted) return false
-          if (!result.ok) continue
-
-          if (playSource !== source) {
-            const { cleaned, key } = applyOnlineQueueSwitch(playItem, playSource)
-            previewWarnedTrackKey = key
-            ensureLyricsForTrack(cleaned, playSource, key)
-            saveQueueState()
-            showPlayerNotice(`已切换至 ${platformLabel(playSource)}，完整播放（${playQualityLabel(q)}）`, 6000)
-          } else {
-            setCurrentPlayMeta({ platform: playSource, quality: q })
-            previewWarnedTrackKey = getTrackKey(item, source)
-            showPlayerNotice(`已切换音源，完整播放（${platformLabel(playSource)} · ${playQualityLabel(q)}）`, 5000)
-          }
-          return true
-        } catch {
-          // try next platform / source / quality
-        }
+      let playItem = item
+      let playSource = source
+      if (plat !== source) {
+        if (shouldSkipCrossPlatformMatch(source, plat)) continue
+        const match = await findCrossPlatformMatch(item, plat)
+        if (!match) continue
+        playItem = match
+        playSource = plat
       }
 
-      if (si === 0 && q === preferred && crossPlatformSupplement.value) {
-        showPlayerNotice('当前音源各平台不可用，正在切换其它音源…', 6000)
+      try {
+        const skipForAttempt = playSource === source && failedSourceId && (!sid || sid !== failedSourceId)
+          ? [failedSourceId]
+          : []
+        const result = await playUrlAndVerifyFull(playItem, playSource, {
+          intent,
+          quality: q,
+          sourceApiId: sid || undefined,
+          skipSourceIds: skipForAttempt,
+        })
+        if (token !== previewSwitchToken || intent !== playIntentToken) return false
+        if (result.aborted) return false
+        if (!result.ok) continue
+
+        if (playSource !== source) {
+          const { cleaned, key } = applyOnlineQueueSwitch(playItem, playSource)
+          previewWarnedTrackKey = key
+          ensureLyricsForTrack(cleaned, playSource, key)
+          saveQueueState()
+          showPlayerNotice(`已切换至 ${platformLabel(playSource)}，完整播放（${playQualityLabel(q)}）`, 6000)
+        } else {
+          setCurrentPlayMeta({ platform: playSource, quality: q })
+          previewWarnedTrackKey = getTrackKey(item, source)
+          showPlayerNotice(`已切换音源，完整播放（${platformLabel(playSource)} · ${playQualityLabel(q)}）`, 5000)
+        }
+        return true
+      } catch {
+        // try next faster→slower attempt / quality
+      }
+
+      if (!noticedSlowFallback && ai === 0 && q === preferred && attempts.length > 1) {
+        noticedSlowFallback = true
+        showPlayerNotice('较快音源不可用，正在按测速依次尝试…', 6000)
       }
     }
   }
@@ -4925,6 +5060,62 @@ function resolveNextIndex(fromAuto = false) {
   return next
 }
 
+/** 临近曲终时预取下一曲播放链，缩短 ended→play 空窗（黑屏连播关键） */
+function maybePrefetchNextPlayUrl() {
+  if (nextUrlPrefetchInFlight || dlnaCastingUdn.value) return
+  if (isPaused.value || !audio || audio.paused || audio.ended) return
+  if (playMode.value === 'single') return
+  if (loadingPlay.value || endedHandling) return
+
+  const dur = Number(audio.duration) || Number(duration.value) || 0
+  const t = Number(audio.currentTime) || 0
+  if (!(dur > 12) || t < Math.max(6, dur - 50)) return
+
+  const nextIdx = resolveNextIndex(true)
+  if (nextIdx < 0) return
+  const entry = playQueue.value[nextIdx]
+  if (!entry?.item) return
+  if (queueEntryPluginBlockReason(entry)) return
+
+  const item = entry.item
+  const source = entry.source || item.source || ''
+  const trackKey = getTrackKey(item, source)
+  if (nextUrlPrefetchKey === trackKey) return
+
+  const preferredQuality = getPlayQuality()
+  const isLocal = isLocalTrack(item, source)
+  const isRadio = isRadioItem(item, source)
+  const isPodcast = !isRadio && isPodcastItem(item, source)
+  const quality = (isLocal || isRadio || isPodcast)
+    ? preferredQuality
+    : resolveTrackPlayQuality(item, preferredQuality)
+  const localSmooth = isLocal && shouldTranscodeLocalExt(
+    fileExtOf(getTrackFilePath(item)),
+    {},
+  )
+  const cacheQuality = localSmooth ? `${String(quality || '').replace(/:smooth$/, '')}:smooth` : quality
+  if (getCachedPlayUrl(item, source, cacheQuality) || getCachedPlayUrl(item, source, quality)) {
+    nextUrlPrefetchKey = trackKey
+    return
+  }
+
+  nextUrlPrefetchKey = trackKey
+  nextUrlPrefetchInFlight = true
+  const intentAtStart = playIntentToken
+  resolvePlayUrl(item, source, quality, { intent: intentAtStart })
+    .then((url) => {
+      if (!url || intentAtStart !== playIntentToken) return
+      rememberLoadedPlayUrl(item, source, url, cacheQuality)
+      if (cacheQuality !== quality) rememberLoadedPlayUrl(item, source, url, quality)
+    })
+    .catch(() => {
+      if (nextUrlPrefetchKey === trackKey) nextUrlPrefetchKey = ''
+    })
+    .finally(() => {
+      nextUrlPrefetchInFlight = false
+    })
+}
+
 export function getTrackKey(item, source) {
   const filePath = getTrackFilePath(item)
   if (filePath) return `local:${filePath}`
@@ -4978,6 +5169,8 @@ export function initPlayer() {
 
   restoreSessionState()
   loadPlayerSettings()
+  bindNetworkPlayQualityWatcher()
+  refreshPlayNetworkProfile()
 
   window.addEventListener('beforeunload', () => {
     saveQueueState({ immediate: true })
@@ -5147,10 +5340,11 @@ async function playNextRoamAuto() {
     }
     tried.add(next)
     try {
-      await playTrackAt(next)
+      await playTrackAt(next, { fromAutoAdvance: true })
       return
     } catch (e) {
       if (e?.aborted) return
+      if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) return
       if (i === 0) showPlayerNotice('当前曲目无法播放，已跳过', 4000)
     }
   }
@@ -5287,10 +5481,12 @@ async function playNextAuto() {
       continue
     }
     try {
-      await playTrackAt(next)
+      await playTrackAt(next, { fromAutoAdvance: true })
       return
     } catch (e) {
       if (e?.aborted) return
+      // 黑屏/锁屏下自动播放被拦：下一曲已切上并就绪，勿再连跳（锁屏点播放即可）
+      if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) return
       skipCount += 1
       // 自动连播时跳过无法播放的曲目，继续下一首
       if (i === 0) {
@@ -5342,7 +5538,27 @@ export async function applyPlayerSettingsFromMap(settings = {}) {
   if (s['player.visualizer'] !== 'false') {
     try { await api.settings.update({ 'player.visualizer': 'false' }) } catch {}
   }
-  playQuality.value = normalizePlayQuality(s[PLAYER_PLAY_QUALITY_KEY])
+  {
+    const legacy = normalizeListenQuality(s[PLAYER_PLAY_QUALITY_KEY])
+    const hasWifi = s[PLAYER_PLAY_QUALITY_WIFI_KEY] != null && String(s[PLAYER_PLAY_QUALITY_WIFI_KEY]).trim() !== ''
+    const hasMobile = s[PLAYER_PLAY_QUALITY_MOBILE_KEY] != null && String(s[PLAYER_PLAY_QUALITY_MOBILE_KEY]).trim() !== ''
+    playQualityWifi.value = hasWifi
+      ? normalizeListenQuality(s[PLAYER_PLAY_QUALITY_WIFI_KEY])
+      : legacy
+    playQualityMobile.value = hasMobile
+      ? normalizeListenQuality(s[PLAYER_PLAY_QUALITY_MOBILE_KEY])
+      : (hasWifi ? '128k' : legacy)
+    refreshPlayNetworkProfile()
+    if (!hasWifi || !hasMobile) {
+      try {
+        await api.settings.update({
+          [PLAYER_PLAY_QUALITY_WIFI_KEY]: playQualityWifi.value,
+          [PLAYER_PLAY_QUALITY_MOBILE_KEY]: playQualityMobile.value,
+          [PLAYER_PLAY_QUALITY_KEY]: playQuality.value,
+        })
+      } catch {}
+    }
+  }
   crossPlatformSupplement.value = s['download.isUseOtherSource'] !== 'false'
 
   if (s[PLAYER_SMOOTH_STREAM_KEY] == null) {
@@ -5398,10 +5614,19 @@ export async function loadVisualizerSetting() {
 export async function loadPlayQualitySetting() {
   try {
     const settings = await api.settings.get()
-    playQuality.value = normalizePlayQuality(settings[PLAYER_PLAY_QUALITY_KEY])
+    const legacy = normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_KEY])
+    playQualityWifi.value = settings[PLAYER_PLAY_QUALITY_WIFI_KEY] != null
+      ? normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_WIFI_KEY])
+      : legacy
+    playQualityMobile.value = settings[PLAYER_PLAY_QUALITY_MOBILE_KEY] != null
+      ? normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_MOBILE_KEY])
+      : (settings[PLAYER_PLAY_QUALITY_WIFI_KEY] != null ? '128k' : legacy)
+    refreshPlayNetworkProfile()
     crossPlatformSupplement.value = settings['download.isUseOtherSource'] !== 'false'
   } catch {
-    playQuality.value = DEFAULT_PLAY_QUALITY
+    playQualityWifi.value = DEFAULT_PLAY_QUALITY
+    playQualityMobile.value = '128k'
+    refreshPlayNetworkProfile()
     crossPlatformSupplement.value = true
   }
 }
@@ -5799,6 +6024,15 @@ function recoverPlaybackPipeline(trackKey, item, source, quality = getPlayQualit
   clearCachedPlayUrl(item, source, `${quality}:smooth`)
   if (trackKey) destroyMediaAudioCacheEntry(trackKey)
   hasMediaSrc = false
+  // 黑屏下重建会丢掉自动播放权限，下一曲连播必挂；优先原地复位
+  if (isDocumentHidden() && audio && !audio.error) {
+    try {
+      teardownPlaybackGraph({ closeContext: true })
+      resetAudioBeforeLoad(audio)
+    } catch {}
+    applyAudioOutput()
+    return
+  }
   recreateMainAudioElement()
   applyAudioOutput()
 }
@@ -5850,10 +6084,12 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     || (durHint > 1 && tHint / durHint >= 0.97)
   const mustReloadSameSrc = !srcChanged && !(resumeTime > 0) && stuckNearEnd
   // MediaElementSource 绑定过的元素上改 src：Chromium/Edge 易出现「假播放、进度 00:00」
-  const mustRecreate = Boolean(
-    audio.error
-    || ((srcChanged || mustReloadSameSrc) && (isMainAudioTapped() || isMediaElementBound(audio))),
+  const graphDirty = Boolean(
+    (srcChanged || mustReloadSameSrc) && (isMainAudioTapped() || isMediaElementBound(audio)),
   )
+  // 黑屏/锁屏：绝不为换源重建 <audio>（会丢掉自动播放权限导致无法连播下一曲）
+  // 仅元素已 error 时才重建；图绑定则拆 Web Audio 后在同一元素上改 src
+  const mustRecreate = Boolean(audio.error || (graphDirty && !isDocumentHidden()))
 
   suppressAudioFocusPause += 1
   try {
@@ -5864,6 +6100,9 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
       applyAudioOutput()
       silenceOrphanHostAudioElements({ exceptEl: audio })
     } else if (srcChanged || mustReloadSameSrc) {
+      if (graphDirty) {
+        teardownPlaybackGraph({ closeContext: true })
+      }
       invalidatePlaybackGraph()
       resetAudioBeforeLoad(audio)
     }
@@ -7136,6 +7375,8 @@ export async function playTrackAt(index, {
   podcastProgress = 'auto',
   /** 用户确认开转码后的单次强制 /local-smooth（不静默默认转码） */
   forceSmoothLocalOnce = false,
+  /** 自动连播：自动播放被拦时抛错，避免 playNextAuto 误判成功 */
+  fromAutoAdvance = false,
 } = {}) {
   if (index < 0 || index >= playQueue.value.length) return
 
@@ -7153,6 +7394,7 @@ export async function playTrackAt(index, {
   const trackKey = getTrackKey(item, source)
   // 尽早作废 pointerdown 静音 WAV 解锁，并标 loading，避免 finishUnlock 清掉真实 src
   const intent = ++playIntentToken
+  nextUrlPrefetchKey = ''
   loadingPlay.value = item.id
   beginPlaybackBuffer()
 
@@ -7211,7 +7453,7 @@ export async function playTrackAt(index, {
   playerError.value = ''
   clearPlayerNotice()
   previewWarnedTrackKey = ''
-  // 清空前保留上次成功音源，供「当前源优先」排序（否则首轮永远落到激活列表第一项）
+  // 清空前保留上次成功音源，乐观直取仍可指定；阶梯回退按测速排序
   const previousPlaySourceApiId = currentPlaySourceApiId
   currentPlaySourceApiId = ''
   previewSwitchToken++
@@ -7300,7 +7542,8 @@ export async function playTrackAt(index, {
         quality,
       })
       // 直连「假成功」探测：约 1s 后仍无进度/已暂停/报错 → 切代理（对齐 lxserver）
-      if (!local && isDirectCdnUrl(primary)) {
+      // 黑屏下定时器会被严重节流，易误判失败并触发重建管道，破坏锁屏连播
+      if (!local && isDirectCdnUrl(primary) && !isDocumentHidden()) {
         await new Promise((r) => setTimeout(r, 1000))
         if (
           intent !== playIntentToken
@@ -7640,73 +7883,88 @@ export async function playTrackAt(index, {
     }
 
     const activeState = await fetchActiveSourceState()
-    const preferSourceId = pickPreferredSourceId(activeState, source, previousPlaySourceApiId)
-    const sourceOrder = orderActiveSourceIds(activeState.ids, preferSourceId)
-    const pluginPasses = sourceOrder.length ? sourceOrder : [null]
+    const enabledKeys = Object.keys(discoverState.sources || {})
+    const enabledPlatSet = (discoverSourcesLoaded.value || enabledKeys.length)
+      ? new Set(enabledKeys)
+      : null
+    const playAttempts = buildSpeedOrderedPlayAttempts(activeState, {
+      currentPlatform: source,
+      onlyCurrent: !crossPlatformSupplement.value,
+      enabledPlatSet,
+    })
+    if (!playAttempts.length) {
+      lastError = new Error('没有可用的音乐平台，请在设置 → 音源管理中开启')
+    }
 
     for (let qi = 0; qi < qualityLadder.length; qi++) {
       const quality = qualityLadder[qi]
       if (intent !== playIntentToken) return
+      if (qi > 0) {
+        noticeUnlessQuiet(`正在以 ${playQualityLabel(quality)} 继续查找…`, 6000)
+      }
 
-      for (let si = 0; si < pluginPasses.length; si++) {
-        const sourceApiId = pluginPasses[si]
+      for (let ai = 0; ai < playAttempts.length; ai++) {
+        const sourceApiId = playAttempts[ai].sourceApiId
+        const plat = playAttempts[ai].platform
         if (intent !== playIntentToken) return
 
-        if (qi === 0 && si > 0) {
-          noticeUnlessQuiet('当前音源各平台不可用，正在切换其它音源…', 6000)
-        } else if (qi > 0 && si === 0) {
-          noticeUnlessQuiet(`正在以 ${playQualityLabel(quality)} 继续查找…`, 6000)
+        if (qi === 0 && ai === 1) {
+          noticeUnlessQuiet('较快取链不可用，正在按测速依次尝试…', 6000)
         }
 
-        const platforms = platformsForActiveSource(activeState, sourceApiId, {
-          currentPlatform: source,
-          onlyCurrent: !crossPlatformSupplement.value,
-        })
-        // MusicFree：其它音源未声明该 mf 平台时返回 []，跳过，避免回退成内置平台乱搜
-        if (!platforms.length && isMusicFreePlatformKey(source)) continue
-        const enabledKeys = Object.keys(discoverState.sources || {})
-        const enabledPlatSet = new Set(enabledKeys)
-        const rawPlatforms = platforms.length ? platforms : [source].filter(Boolean)
-        // 已加载过平台列表时：只试开启中的；未加载则保持原行为
-        const platformsToTry = (discoverSourcesLoaded.value || enabledKeys.length)
-          ? rawPlatforms.filter((p) => enabledPlatSet.has(p))
-          : rawPlatforms
-        if (!platformsToTry.length) {
-          lastError = new Error('没有可用的音乐平台，请在设置 → 音源管理中开启')
-          continue
-        }
-        // 当前曲目平台已关：从已开启平台里找，勿先撞关闭平台
-        const platformsOrdered = enabledPlatSet.has(source)
-          ? platformsToTry
-          : platformsToTry.filter((p) => p !== source)
-        if (!platformsOrdered.length) {
-          lastError = new Error('没有可用的音乐平台，请在设置 → 音源管理中开启')
-          continue
-        }
-
-        for (let pi = 0; pi < platformsOrdered.length; pi++) {
-          const plat = platformsOrdered[pi]
-          if (intent !== playIntentToken) return
-
-          let playItem = enrichedItem
-          let playSource = source
-          if (plat !== source) {
-            if (shouldSkipCrossPlatformMatch(source, plat)) continue
-            if (qi === 0 && si === 0 && pi === 0) {
-              noticeUnlessQuiet('当前平台无此音质，正在同源跨平台查找…', 8000)
-            }
-            const match = await findCrossPlatformMatch(enrichedItem, plat)
-            if (!match) continue
-            playItem = match
-            playSource = plat
+        let playItem = enrichedItem
+        let playSource = source
+        if (plat !== source) {
+          if (shouldSkipCrossPlatformMatch(source, plat)) continue
+          if (qi === 0 && ai === 0) {
+            noticeUnlessQuiet('当前平台无此音质，正在按测速跨平台查找…', 8000)
           }
+          const match = await findCrossPlatformMatch(enrichedItem, plat)
+          if (!match) continue
+          playItem = match
+          playSource = plat
+        }
 
-          const comboKey = playComboKey(sourceApiId, playSource, quality)
-          if (failedPlayCombos.has(comboKey)) continue
+        const comboKey = playComboKey(sourceApiId, playSource, quality)
+        if (failedPlayCombos.has(comboKey)) continue
 
-          for (let attempt = 0; attempt < maxAttempts; attempt++) {
-            if (intent !== playIntentToken) return
-            if (attempt > 0 || (qi === 0 && si === 0 && pi === 0 && audioBrokenAtStart)) {
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (intent !== playIntentToken) return
+          if (attempt > 0 || (qi === 0 && ai === 0 && audioBrokenAtStart)) {
+            recoverPlaybackPipeline(
+              getTrackKey(playItem, playSource),
+              playItem,
+              playSource,
+              quality,
+            )
+          }
+          try {
+            await tryPlayAtQuality(playItem, playSource, quality, {
+              forceRefresh: attempt > 0
+                || playSource !== source
+                || skipFailedCombos
+                || (qi === 0 && ai === 0 && audioBrokenAtStart),
+              sourceApiId: sourceApiId || undefined,
+            })
+            if (playSource !== source) {
+              const { cleaned } = applyOnlineQueueSwitch(playItem, playSource)
+              if (await finishOnlinePlay(cleaned, playSource)) {
+                noticeUnlessQuiet(`已切换至 ${platformLabel(playSource)}（${playQualityLabel(quality)}）`, 5000)
+                failedPlayCombos.clear()
+                return
+              }
+              return
+            }
+            if (await finishOnlinePlay(playItem, playSource)) {
+              failedPlayCombos.clear()
+              return
+            }
+            return
+          } catch (e) {
+            if (e.aborted || intent !== playIntentToken) throw e
+            lastError = e
+            failedPlayCombos.add(comboKey)
+            if (!isAutoplayBlockedError(e)) {
               recoverPlaybackPipeline(
                 getTrackKey(playItem, playSource),
                 playItem,
@@ -7714,42 +7972,7 @@ export async function playTrackAt(index, {
                 quality,
               )
             }
-            try {
-              await tryPlayAtQuality(playItem, playSource, quality, {
-                forceRefresh: attempt > 0
-                  || playSource !== source
-                  || skipFailedCombos
-                  || (qi === 0 && si === 0 && pi === 0 && audioBrokenAtStart),
-                sourceApiId: sourceApiId || undefined,
-              })
-              if (playSource !== source) {
-                const { cleaned } = applyOnlineQueueSwitch(playItem, playSource)
-                if (await finishOnlinePlay(cleaned, playSource)) {
-                  noticeUnlessQuiet(`已切换至 ${platformLabel(playSource)}（${playQualityLabel(quality)}）`, 5000)
-                  failedPlayCombos.clear()
-                  return
-                }
-                return
-              }
-              if (await finishOnlinePlay(playItem, playSource)) {
-                failedPlayCombos.clear()
-                return
-              }
-              return
-            } catch (e) {
-              if (e.aborted || intent !== playIntentToken) throw e
-              lastError = e
-              failedPlayCombos.add(comboKey)
-              if (!isAutoplayBlockedError(e)) {
-                recoverPlaybackPipeline(
-                  getTrackKey(playItem, playSource),
-                  playItem,
-                  playSource,
-                  quality,
-                )
-              }
-              if (attempt + 1 >= maxAttempts || !isRetryablePlayError(e) || isAutoplayBlockedError(e)) break
-            }
+            if (attempt + 1 >= maxAttempts || !isRetryablePlayError(e) || isAutoplayBlockedError(e)) break
           }
         }
       }
@@ -7772,6 +7995,14 @@ export async function playTrackAt(index, {
         isPaused.value = true
         playerError.value = e.message || '浏览器拦截了自动播放，请再点一次播放'
         showPlayerNotice(playerError.value, 6000)
+        // 自动连播必须抛出，否则 playNextAuto 会当成「已开播」直接 return
+        if (fromAutoAdvance) {
+          const err = new Error(playerError.value)
+          err.name = 'NotAllowedError'
+          err.autoplayBlocked = true
+          err.autoAdvanceBlocked = true
+          throw err
+        }
         return
       }
       endPlaybackBuffer()
