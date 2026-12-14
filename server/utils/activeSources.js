@@ -6,6 +6,15 @@ const DEFAULT_INITIALIZED_KEY = 'source.defaultInitialized'
 
 export const SOURCE_POLICIES = new Set(['default', 'disabled'])
 
+const sourcePolicyChangedListeners = new Set()
+
+/** 注册用户音源策略变更监听（例如禁用在线源时实时中止该账号在途下载） */
+export function onUserSourcePolicyChanged(listener) {
+  if (typeof listener !== 'function') return () => {}
+  sourcePolicyChangedListeners.add(listener)
+  return () => sourcePolicyChangedListeners.delete(listener)
+}
+
 /** 规范化用户音源策略（仅接受 default / disabled） */
 export function normalizeSourcePolicy(raw, fallback = 'default') {
   const v = String(raw || '').trim().toLowerCase()
@@ -191,6 +200,11 @@ export function setUserSourcePolicy(userId, policy) {
   }
   writeUserSetting(userId, SOURCE_POLICY_KEY, normalized)
   deleteUserSetting(userId, ACTIVE_SOURCE_KEY)
+  for (const listener of sourcePolicyChangedListeners) {
+    try {
+      listener({ userId, policy: normalized })
+    } catch {}
+  }
   return getUserSourceAccessSummary(userId)
 }
 

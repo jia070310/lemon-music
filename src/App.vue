@@ -857,7 +857,7 @@ import {
   currentUser, canUseDownload, logout as authLogout, isAuthReady, isSessionValid, getToken,
   isAuthenticated, needsSetup,
 } from './utils/auth.js'
-import { pluginFlags, refreshPluginBootstrap, thirdPartyNavItems } from './stores/plugins.js'
+import { pluginFlags, refreshPluginBootstrap, resetPluginBootstrap, thirdPartyNavItems } from './stores/plugins.js'
 import { ensurePluginUiSync, pluginContentFixed, pluginHidePlayerBar } from './stores/pluginUi.js'
 import { useRouter } from 'vue-router'
 import { applyTheme, theme, THEME_KEY, COLOR_SCHEME_KEY, CUSTOM_COLOR_KEY, colorScheme } from './utils/theme.js'
@@ -1622,6 +1622,7 @@ function toggleTheme() {
 }
 
 function resetSessionScopedAppState() {
+  try { resetPluginBootstrap() } catch {}
   try { cancelSourceFallback() } catch {}
   try { resetPlaybackForAuthChange() } catch {}
   downgradePrompt.value = null
@@ -1710,12 +1711,13 @@ watch(
     const prevId = prev?.[2]
     if (valid && userId) {
       if (prevId && prevId !== userId) resetSessionScopedAppState()
+      else if (!prevId) resetPluginBootstrap()
       initLibraryUserData(api, currentUser.value).catch(() => {})
       loadLibrarySongColumns(api).catch(() => {})
       loadLibraryHotUpdateSetting(api).catch(() => {})
       initSessionScopedAppState()
     } else {
-      resetLibraryUserData()
+      resetSessionScopedAppState()
     }
   },
   { immediate: true },

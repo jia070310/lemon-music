@@ -35,17 +35,34 @@ import { requireAuth } from '../middleware/auth.js'
 import { sourceRouter } from '../routes/source.js'
 import { authRouter } from '../routes/auth.js'
 import { settingsRouter } from '../routes/settings.js'
-import { playRouter } from '../routes/play.js'
+import { playRouter, createPlayProxyHandler, rememberAllowedNonOnlineProxyUrl } from '../routes/play.js'
 import { searchRouter } from '../routes/search.js'
 import { discoverRouter } from '../routes/discover.js'
 import { playlistRouter } from '../routes/playlist.js'
 import { albumRouter } from '../routes/album.js'
-import { downloadRouter } from '../routes/download.js'
+import {
+  downloadRouter,
+  resolveDownloadUrl,
+  streamToFile,
+  abortUserDownloadsForSourceDisabled,
+  runDownloadTaskForTest,
+  setDownloadUrlValidatorForTest,
+} from '../routes/download.js'
 import { albumSyncRouter } from '../routes/albumSync.js'
 import { qualityUpgradeRouter } from '../routes/qualityUpgrade.js'
 import { pluginsRouter } from '../routes/plugins.js'
 import { backupRouter } from '../routes/backup.js'
 import { subsonicRouter } from '../routes/subsonic.js'
+import { getPluginBootstrap } from '../plugin/pluginStore.js'
+import { fetchTrackLyric, fetchTrackCover } from './trackMeta.js'
+import { onlineMvIdOf } from './subsonicIds.js'
+import {
+  searchOnlineMvs,
+  listOnlineMvs,
+  getOnlineMvDetail,
+  coverArtForOnlineMv,
+  streamOnlineMv,
+} from './subsonicMv.js'
 import {
   searchOnlineCatalog,
   searchOnlinePlaylists,
@@ -670,4 +687,385 @@ test('Plan B #6: 堵住 PUT /api/settings、backup/import 与 Subsonic 提权旁
       restore.run(row.id, row.name, row.description, row.script, row.author, row.version, row.homepage, row.sources)
     }
   }
+})
+
+test('Plan B #7 (SRC-POLICY-001): play.js 媒体代理与 Subsonic MV 对 disabled 账号全入口 fail-closed 拦截且不误伤合法播客/电台', async () => {
+  await reqJson('PUT', '/api/source/default-active', adminToken, { ids: ['src_one'] })
+  setUserSourcePolicy(memberB.id, 'disabled')
+  setUserSourcePolicy(memberA.id, 'default')
+
+  // 1) HTTP 路由：disabled 账号直接打 /api/play/proxy（在线源、空 source、以及伪造 source=radio|podcast）一律 403 SOURCE_POLICY_DISABLED
+  for (const qs of [
+    'url=https%3A%2F%2Fcdn.example.com%2Fsong.mp3&source=tx',
+    'url=https%3A%2F%2Fcdn.example.com%2Fsong.mp3',
+    'url=https%3A%2F%2Fcdn.example.com%2Fforged.mp3&source=radio',
+    'url=https%3A%2F%2Fcdn.example.com%2Fforged.mp3&source=podcast',
+  ]) {
+    const res = await reqJson('GET', `/api/play/proxy?${qs}`, memberBToken)
+    assert.equal(res.status, 403, `expected 403 for disabled proxy query: ${qs}`)
+    assert.equal(res.json?.code, 'SOURCE_POLICY_DISABLED')
+  }
+
+  // 2) 合法经服务端签发登记的播客/电台代理地址对 disabled 账号正常放行（通过受控 mock handler 验证进入上游流而不是 403）
+  let upstreamCalled = 0
+  const allowedRadioUrl = 'https://radio.example.com/live.mp3'
+  rememberAllowedNonOnlineProxyUrl(memberB.id, 'radio', allowedRadioUrl)
+  const handler = createPlayProxyHandler({
+    isAllowedUrlFn: () => true,
+    assertUrlFn: async (u) => new URL(u),
+    resolveRedirectsFn: async (u) => u,
+    hasCapabilityFn: (cap) => cap === 'radio' || cap === 'podcast',
+    getStreamFn: () => {
+      upstreamCalled += 1
+      const listeners = new Map()
+      return {
+        on(ev, fn) { listeners.set(ev, fn); return this },
+        pipe() {
+          const onHeader = listeners.get('header')
+          if (onHeader) onHeader(200, { 'content-type': 'audio/mpeg' })
+          const onDone = listeners.get('done')
+          if (onDone) onDone()
+        },
+        resume() {},
+      }
+    },
+  })
+  const makeMockRes = () => {
+    const out = { statusCode: 200, body: null, headers: {}, headersSent: false, writableEnded: false, destroyed: false }
+    out.setHeader = (k, v) => { out.headers[k.toLowerCase()] = v }
+    out.status = (code) => { out.statusCode = code; return out }
+    out.json = (obj) => { out.body = obj; out.headersSent = true; out.writableEnded = true; return out }
+    out.end = () => { out.headersSent = true; out.writableEnded = true; return out }
+    out.on = () => out
+    return out
+  }
+  const radioReq = { method: 'GET', originalUrl: '/api/play/proxy', query: { url: allowedRadioUrl, source: 'radio' }, headers: {}, user: memberB, on: () => {} }
+  const radioRes = makeMockRes()
+  await handler(radioReq, radioRes)
+  assert.equal(radioRes.statusCode, 200)
+  assert.equal(upstreamCalled, 1)
+
+  // 未登记的在线源 URL 经同一个 handler 依然返回 403 SOURCE_POLICY_DISABLED 且绝不调上游
+  const onlineReq = { method: 'GET', originalUrl: '/api/play/proxy', query: { url: 'https://cdn.example.com/a.mp3', source: 'tx' }, headers: {}, user: memberB, on: () => {} }
+  const onlineRes = makeMockRes()
+  await handler(onlineReq, onlineRes)
+  assert.equal(onlineRes.statusCode, 403)
+  assert.equal(onlineRes.body?.code, 'SOURCE_POLICY_DISABLED')
+  assert.equal(upstreamCalled, 1)
+
+  // 3) Subsonic MV 服务函数对 disabled 账号全入口拦截
+  const sampleMvId = onlineMvIdOf('tx', '998877')
+  await assert.rejects(
+    () => searchOnlineMvs(memberB.id, '晴天'),
+    (e) => e?.code === 50 && e?.reasonCode === 'SOURCE_POLICY_DISABLED',
+  )
+  const mvListDisabled = await listOnlineMvs(memberB.id, { size: 10 })
+  assert.deepEqual(mvListDisabled.video, [])
+  assert.equal(mvListDisabled.count, 0)
+  await assert.rejects(
+    () => getOnlineMvDetail(memberB.id, sampleMvId),
+    (e) => e?.code === 50 && e?.reasonCode === 'SOURCE_POLICY_DISABLED',
+  )
+  assert.equal(await coverArtForOnlineMv(memberB.id, sampleMvId, 300), null)
+  const streamMvRes = await streamOnlineMv({ user: memberB, headers: {} }, makeMockRes(), sampleMvId)
+  assert.equal(streamMvRes.ok, false)
+  assert.equal(streamMvRes.code, 50)
+  assert.equal(streamMvRes.reasonCode, 'SOURCE_POLICY_DISABLED')
+
+  // 4) Subsonic HTTP 路由级验真：disabled 账号访问 getVideos/searchOnlineMvs/getVideoInfo/getOnlineMv/stream?id=om-…
+  const subAuthB = 'f=json&v=1.16.1&c=sptest&u=sp_member_b&p=password123'
+  const rGetVideos = await reqJson('GET', `/rest/getVideos.view?${subAuthB}`, null)
+  assert.equal(rGetVideos.status, 200)
+  assert.equal(rGetVideos.json?.['subsonic-response']?.status, 'ok')
+  assert.deepEqual(rGetVideos.json?.['subsonic-response']?.videos?.video, [])
+  assert.equal(rGetVideos.json?.['subsonic-response']?.videos?.pluginReady, false)
+
+  for (const ep of [
+    `/rest/searchOnlineMvs.view?${subAuthB}&query=test`,
+    `/rest/getVideoInfo.view?${subAuthB}&id=${encodeURIComponent(sampleMvId)}`,
+    `/rest/getOnlineMv.view?${subAuthB}&id=${encodeURIComponent(sampleMvId)}`,
+    `/rest/stream.view?${subAuthB}&id=${encodeURIComponent(sampleMvId)}`,
+  ]) {
+    const r = await reqJson('GET', ep, null)
+    assert.equal(r.status, 200, `expected Subsonic envelope 200 for ${ep}`)
+    assert.equal(r.json?.['subsonic-response']?.status, 'failed')
+    assert.equal(r.json?.['subsonic-response']?.error?.code, 50)
+  }
+})
+
+test('Plan B #8 (SRC-POLICY-002): trackMeta.js 对 disabled 账号阻断 SDK/外部在线元数据补全并完整保留本地歌词', async () => {
+  setUserSourcePolicy(memberB.id, 'disabled')
+  setUserSourcePolicy(memberA.id, 'default')
+
+  let sdkLyricCalls = 0
+  let sdkSearchCalls = 0
+  let sdkCoverCalls = 0
+  bindOnlineMedia({
+    AVAILABLE_SOURCES: { tx: { name: 'QQ音乐' }, wy: { name: '网易云' }, kg: { name: '酷狗' } },
+    searchMusic: async () => {
+      sdkSearchCalls += 1
+      return { list: [{ source: 'wy', songId: '1', name: '晴天', singer: '周杰伦', picUrl: 'https://cdn.example.com/a.jpg' }] }
+    },
+    getLyric: async () => {
+      sdkLyricCalls += 1
+      return { lyric: '[00:01.00]在线歌词', tlyric: '', rlyric: '', ylyric: '' }
+    },
+    kgResolveAlbumCover: async () => {
+      sdkCoverCalls += 1
+      return 'https://cdn.example.com/kg.jpg'
+    },
+  })
+
+  try {
+    // disabled 账号调用 fetchTrackLyric / fetchTrackCover 直接返回空，零 SDK/外部调用
+    const disLrc = await fetchTrackLyric({
+      source: 'wy',
+      songId: '12345',
+      musicInfo: { name: '晴天', singer: '周杰伦', source: 'wy', songId: '12345' },
+      preferWords: true,
+      userId: memberB.id,
+    })
+    assert.equal(disLrc, null)
+
+    const disCoverUrl = await fetchTrackCover({
+      source: 'kg',
+      musicInfo: { name: '晴天', singer: '周杰伦', source: 'kg', albumId: 'alb1' },
+      asBuffer: false,
+      userId: memberB.id,
+    })
+    assert.equal(disCoverUrl, '')
+
+    const disCoverBuf = await fetchTrackCover({
+      source: 'wy',
+      musicInfo: { name: '晴天', singer: '周杰伦', source: 'wy', songId: '12345' },
+      asBuffer: true,
+      userId: memberB.id,
+    })
+    assert.equal(disCoverBuf, null)
+    assert.equal(sdkLyricCalls, 0)
+    assert.equal(sdkSearchCalls, 0)
+    assert.equal(sdkCoverCalls, 0)
+
+    // HTTP /api/play/lyric：disabled 账号自带本地嵌入歌词时完整原样保留，不外呼 SDK
+    const localLrcRes = await reqJson('POST', '/api/play/lyric', memberBToken, {
+      source: 'local',
+      name: '本地歌曲',
+      singer: '本地歌手',
+      lyric: '[00:00.00]本地嵌入歌词',
+      preferWords: true,
+    })
+    assert.equal(localLrcRes.status, 200)
+    assert.equal(localLrcRes.json?.ok, true)
+    assert.equal(localLrcRes.json?.lyric, '[00:00.00]本地嵌入歌词')
+    assert.equal(sdkLyricCalls, 0)
+    assert.equal(sdkSearchCalls, 0)
+
+    // HTTP /api/play/cover：disabled 账号不走在线封面推导/补全
+    const coverRes = await reqJson('POST', '/api/play/cover', memberBToken, {
+      source: 'wy',
+      songId: '12345',
+      name: '晴天',
+      singer: '周杰伦',
+    })
+    assert.equal(coverRes.status, 200)
+    assert.equal(coverRes.json?.url, '')
+    assert.equal(sdkCoverCalls, 0)
+    assert.equal(sdkSearchCalls, 0)
+
+    // 对照组：default 账号正常走 SDK 获取歌词
+    const okLrc = await fetchTrackLyric({
+      source: 'wy',
+      songId: '12345',
+      musicInfo: { name: '晴天', singer: '周杰伦', source: 'wy', songId: '12345' },
+      preferWords: false,
+      userId: memberA.id,
+    })
+    assert.equal(okLrc?.lyric, '[00:01.00]在线歌词')
+    assert.equal(sdkLyricCalls, 1)
+  } finally {
+    unbindOnlineMedia()
+  }
+})
+
+test('Plan B #9 (SRC-POLICY-003): download.js 取链期间与流传输中撤权实时中止并彻底清理临时文件', async () => {
+  await reqJson('PUT', '/api/source/default-active', adminToken, { ids: ['src_one'] })
+  setUserSourcePolicy(memberA.id, 'default')
+
+  // 子场景 A1：取链挂起期间管理员撤权（AbortController 即时中断，不等待慢上游返回）
+  const resolveAbort = new AbortController()
+  let finishSlowResolve = null
+  const slowResolvePromise = resolveDownloadUrl(
+    'tx',
+    '128k',
+    { songId: 'slow-1', name: 'Slow Song', singer: 'Artist' },
+    {},
+    {},
+    memberA.id,
+    {
+      signal: resolveAbort.signal,
+      assertUrlFn: async (u) => new URL(u),
+      requestSourceFn: () => new Promise((resolve) => {
+        finishSlowResolve = () => resolve({ data: 'https://cdn.example.com/slow.mp3', sourceId: 'src_one' })
+      }),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 20))
+  setUserSourcePolicy(memberA.id, 'disabled')
+  resolveAbort.abort(Object.assign(new Error('管理员已禁用当前账号的在线音源权限，下载任务已中止'), { status: 403, code: 'SOURCE_POLICY_DISABLED' }))
+  await assert.rejects(
+    () => slowResolvePromise,
+    (e) => e?.code === 'SOURCE_POLICY_DISABLED',
+  )
+  if (finishSlowResolve) finishSlowResolve()
+
+  // 子场景 A2：取链期间未传 abort，但取链返回瞬间账号已变 disabled → 返回后二次复核拒绝
+  setUserSourcePolicy(memberA.id, 'default')
+  await assert.rejects(
+    () => resolveDownloadUrl(
+      'tx',
+      '128k',
+      { songId: 'race-2', name: 'Race Song', singer: 'Artist' },
+      {},
+      {},
+      memberA.id,
+      {
+        assertUrlFn: async (u) => new URL(u),
+        requestSourceFn: async () => {
+          setUserSourcePolicy(memberA.id, 'disabled')
+          return { data: 'https://cdn.example.com/race.mp3', sourceId: 'src_one' }
+        },
+      },
+    ),
+    (e) => e?.code === 'SOURCE_POLICY_DISABLED',
+  )
+
+  // 子场景 B：流传输中收到首块并落盘 .part 后，管理员调用 setUserSourcePolicy(memberA.id, 'disabled') 实时中止并清理 .part
+  setUserSourcePolicy(memberA.id, 'default')
+  let firstChunkFlushed
+  const firstChunkReady = new Promise((resolve) => { firstChunkFlushed = resolve })
+  let keepAliveTimer = null
+  const slowStreamServer = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'audio/mpeg',
+      'Content-Length': String(1024 * 64),
+    })
+    res.write(Buffer.alloc(4096, 0x41), () => {
+      firstChunkFlushed()
+    })
+    keepAliveTimer = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        try { res.write(Buffer.alloc(512, 0x42)) } catch {}
+      }
+    }, 50)
+    res.on('close', () => {
+      if (keepAliveTimer) {
+        clearInterval(keepAliveTimer)
+        keepAliveTimer = null
+      }
+    })
+  })
+  await new Promise((resolve) => slowStreamServer.listen(0, '127.0.0.1', resolve))
+  const streamPort = slowStreamServer.address().port
+  const streamUrl = `http://127.0.0.1:${streamPort}/audio.mp3`
+
+  const partPath = path.join(tmpRoot, 'live-revoke-test.part')
+  const db = getDB()
+  const taskId = 'dl_live_revoke_task_1'
+
+  setDownloadUrlValidatorForTest(async (u) => new URL(u))
+  try {
+    db.prepare(`
+      INSERT OR REPLACE INTO download_tasks (id, user_id, name, singer, album, source, quality, status, progress, meta)
+      VALUES (?, ?, 'Live Revoke', 'Tester', 'Album', 'tx', '128k', 'downloading', 0, ?)
+    `).run(taskId, memberA.id, JSON.stringify({ songId: 'mid_live_1', source: 'tx' }))
+
+    // 1) 直接验证 streamToFile 在途收到撤权信号后立即拒绝且清理 .part
+    const streamAbort = new AbortController()
+    const streamPromise = streamToFile(streamUrl, partPath, taskId, streamAbort, '128k', 'tx', {
+      assertUrlFn: async (u) => new URL(u),
+      userId: memberA.id,
+    })
+    await firstChunkReady
+    // 稍微等待磁盘落入首块
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(fs.existsSync(partPath), true, '首块应已写入 .part')
+
+    // 管理员禁用账号并触发 abort
+    setUserSourcePolicy(memberA.id, 'disabled')
+    streamAbort.abort(Object.assign(new Error('管理员已禁用当前账号的在线音源权限，下载任务已中止'), { status: 403, code: 'SOURCE_POLICY_DISABLED' }))
+
+    await assert.rejects(
+      () => streamPromise,
+      (e) => e?.code === 'SOURCE_POLICY_DISABLED',
+    )
+    // 等待 writer close 事件收尾
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(fs.existsSync(partPath), false, '撤权中止后 .part 半成品必须被彻底清理')
+
+    // 2) 验证队列内等待任务 + runDownloadTaskForTest 在 setUserSourcePolicy('disabled') 自动联动后标记为 error 且不留临时文件
+    setUserSourcePolicy(memberA.id, 'default')
+    const waitingId = 'dl_waiting_revoke_task_2'
+    db.prepare(`
+      INSERT OR REPLACE INTO download_tasks (id, user_id, name, singer, album, source, quality, status, progress, meta)
+      VALUES (?, ?, 'Queued Song', 'Tester', 'Album', 'tx', '128k', 'waiting', 0, ?)
+    `).run(waitingId, memberA.id, JSON.stringify({ songId: 'mid_wait_2', source: 'tx' }))
+
+    const runningId = 'dl_running_revoke_task_3'
+    db.prepare(`
+      INSERT OR REPLACE INTO download_tasks (id, user_id, name, singer, album, source, quality, status, progress, meta)
+      VALUES (?, ?, 'Running Song', 'Tester', 'Album', 'tx', '128k', 'downloading', 0, ?)
+    `).run(runningId, memberA.id, JSON.stringify({ songId: 'mid_run_3', source: 'tx' }))
+
+    // 管理员调用 setUserSourcePolicy('disabled') 自动触发 onUserSourcePolicyChanged -> abortUserDownloadsForSourceDisabled
+    setUserSourcePolicy(memberA.id, 'disabled')
+    const waitRow = db.prepare('SELECT status, error FROM download_tasks WHERE id = ?').get(waitingId)
+    assert.equal(waitRow?.status, 'error')
+    assert.match(String(waitRow?.error || ''), /禁用.*在线音源/)
+
+    // 即使已有任务对象刚进入 runDownloadTaskForTest，入口立刻识别撤权并标 error
+    const runRowInput = db.prepare('SELECT * FROM download_tasks WHERE id = ?').get(runningId)
+    await runDownloadTaskForTest(runRowInput, { 'download.savePath': tmpRoot })
+    const runRowAfter = db.prepare('SELECT status, error FROM download_tasks WHERE id = ?').get(runningId)
+    assert.equal(runRowAfter?.status, 'error')
+    assert.match(String(runRowAfter?.error || ''), /禁用.*在线音源/)
+
+    // 手动显式调用 abortUserDownloadsForSourceDisabled 幂等无异常
+    const summary = abortUserDownloadsForSourceDisabled(memberA.id)
+    assert.equal(summary.abortedActive, 0)
+  } finally {
+    setDownloadUrlValidatorForTest(null)
+    if (keepAliveTimer) clearInterval(keepAliveTimer)
+    try { slowStreamServer.closeAllConnections?.() } catch {}
+    await new Promise((resolve) => slowStreamServer.close(resolve))
+    try { fs.rmSync(partPath, { force: true }) } catch {}
+    setUserSourcePolicy(memberA.id, 'default')
+  }
+})
+
+test('Plan B #10 (SRC-POLICY-004): pluginStore.getPluginBootstrap 读取策略异常时按 fail-closed 收紧在线能力', () => {
+  const boot = getPluginBootstrap(memberA, {
+    getUserSourcePolicyFn: () => {
+      throw new Error('simulated sqlite read failure')
+    },
+  })
+  assert.equal(boot.flags.sourcePolicy, 'disabled')
+  assert.equal(boot.flags.onlineDisabled, true)
+  assert.equal(boot.flags.hasAnyOnline, false)
+  assert.equal(boot.flags.hasOnlineSearch, false)
+  assert.equal(boot.flags.hasDiscover, false)
+  assert.equal(boot.flags.hasPlayUrl, false)
+  assert.equal(boot.flags.hasOnlineDownload, false)
+  assert.equal(boot.flags.hasSourceManage, false)
+  assert.equal(boot.flags.hasOnlineSubsonic, false)
+  for (const cap of ['onlineSearch', 'discover', 'playUrlResolve', 'onlineDownload', 'sourceManage', 'onlineSubsonic']) {
+    assert.equal(boot.registry.capabilities.includes(cap), false, `异常 fail-closed 应剥离能力 ${cap}`)
+  }
+
+  // 非法策略返回值同样按 fail-closed 收紧，不回退 default
+  const invalidBoot = getPluginBootstrap(memberA, {
+    getUserSourcePolicyFn: () => 'unexpected_value',
+  })
+  assert.equal(invalidBoot.flags.sourcePolicy, 'disabled')
+  assert.equal(invalidBoot.flags.onlineDisabled, true)
+  assert.equal(invalidBoot.flags.hasAnyOnline, false)
 })

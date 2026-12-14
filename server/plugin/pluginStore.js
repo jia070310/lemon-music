@@ -494,13 +494,18 @@ export async function bootPlugins({ force = false } = {}) {
   }
 }
 
-export function getPluginBootstrap(user = null) {
+export function getPluginBootstrap(user = null, deps = {}) {
+  const getPolicyFn = typeof deps?.getUserSourcePolicyFn === 'function'
+    ? deps.getUserSourcePolicyFn
+    : getUserSourcePolicy
   let sourcePolicy = 'default'
   if (user?.id) {
     try {
-      sourcePolicy = getUserSourcePolicy(user.id)
+      const resolved = getPolicyFn(user.id)
+      sourcePolicy = resolved === 'default' || resolved === 'disabled' ? resolved : 'disabled'
     } catch {
-      sourcePolicy = 'default'
+      // fail-closed：读取账号策略发生异常时一律按 disabled 收紧在线能力，严禁回退 default
+      sourcePolicy = 'disabled'
     }
   }
   const sourceDisabled = sourcePolicy === 'disabled'
