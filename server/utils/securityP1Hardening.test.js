@@ -16,12 +16,32 @@ import {
 } from './filePaths.js'
 import { libraryRouter, isDeletableMediaFilename } from '../routes/library.js'
 import { sourceRouter } from '../routes/source.js'
+import { backupRouter } from '../routes/backup.js'
 import { loadSource, unloadSource, requestSource } from '../sourceManager.js'
 import { recordSourceFault, getSourceFault, clearSourceFault } from '../sourceFault.js'
-import { recordSourceHealthOutcome, getAllSourceHealth, clearSourceHealth } from './sourceHealth.js'
+import {
+  recordSourceHealthOutcome,
+  getAllSourceHealth,
+  getSourceHealth,
+  getSourceShortCooldown,
+  clearSourceHealth,
+  clearSourceShortCooldown,
+} from './sourceHealth.js'
+import { saveActiveSourceIds } from './activeSources.js'
+import {
+  buildPlayUrlCacheKey,
+  setCachedPlayUrl,
+  getCachedPlayUrl,
+  trimPlayUrlCache,
+} from './playUrlCache.js'
 import { createSandboxRequire } from './lxSourceRuntime.js'
 import { createCerumusicApi } from './ceruSourceRuntime.js'
-import { createMusicFreeModules } from './musicFreeRuntime.js'
+import {
+  createMusicFreeModules,
+  createSafeAxiosInstance,
+  resolveAxiosRequestUrl,
+} from './musicFreeRuntime.js'
+import { assertPublicHttpUrl } from './safeHttpUrl.js'
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lemon-p1-sec-test-'))
 const configDir = path.join(tmpRoot, 'config')
@@ -106,6 +126,7 @@ test.before(async () => {
   })
   app.use('/api/library', libraryRouter)
   app.use('/api/source', sourceRouter)
+  app.use('/api/backup', backupRouter)
 
   apiServer = http.createServer(app)
   await new Promise((resolve) => apiServer.listen(0, '127.0.0.1', resolve))
@@ -311,6 +332,129 @@ test('BUG-006: all source write/management endpoints enforce requireAdmin and im
   })
   assert.equal(noTrustUrl.status, 400)
   assert.equal(noTrustUrl.json.code, 'SOURCE_TRUST_REQUIRED')
+
+  // P2-1: POST /api/source/update/:id 未传 confirmTrusted 必须拒绝
+  const noTrustUpdate = await callApi('/api/source/update/nonexistent', {
+    method: 'POST',
+    user: adminUser,
+    body: {},
+  })
+  assert.equal(noTrustUpdate.status, 400)
+  assert.equal(noTrustUpdate.json.code, 'SOURCE_TRUST_REQUIRED')
+
+  const trustedUpdateMissing = await callApi('/api/source/update/nonexistent', {
+    method: 'POST',
+    user: adminUser,
+    body: { confirmTrusted: true },
+  })
+  assert.equal(trustedUpdateMissing.status, 404)
+
+  // P2-1: POST /api/backup/import 含可执行音源脚本时管理员未传 confirmTrusted 必须拒绝，不含脚本的普通备份不受影响
+  const backupWithSources = {
+    data: {
+      playlists: [{ id: 'pl_trust_1', name: 'TrustTest', songs: [] }],
+      sources: [
+        {
+          id: 'backup_src_trust_01',
+          name: 'BackupSrc',
+          script: '/* @name BackupSrc */ module.exports = { platform: "BackupSrc", getMediaSource() {} }',
+        },
+      ],
+    },
+  }
+  const noTrustBackup = await callApi('/api/backup/import', {
+    method: 'POST',
+    user: adminUser,
+    body: backupWithSources,
+  })
+  assert.equal(noTrustBackup.status, 400)
+  assert.equal(noTrustBackup.json.code, 'SOURCE_TRUST_REQUIRED')
+  assert.equal(getDB().prepare('SELECT id FROM user_apis WHERE id = ?').get('backup_src_trust_01'), undefined)
+
+  // 带 confirmTrusted: true 时恢复成功
+  const trustedBackup = await callApi('/api/backup/import', {
+    method: 'POST',
+    user: adminUser,
+    body: { ...backupWithSources, confirmTrusted: true },
+  })
+  assert.equal(trustedBackup.status, 200)
+  assert.equal(trustedBackup.json.imported.sources, 1)
+  assert.ok(getDB().prepare('SELECT id FROM user_apis WHERE id = ?').get('backup_src_trust_01'))
+  getDB().prepare('DELETE FROM user_apis WHERE id = ?').run('backup_src_trust_01')
+
+  // 不含可执行源脚本的普通备份无需 confirmTrusted
+  const plainBackup = await callApi('/api/backup/import', {
+    method: 'POST',
+    user: adminUser,
+    body: {
+      data: {
+        playlists: [{ id: 'pl_plain_1', name: 'PlainBackup', songs: [] }],
+      },
+    },
+  })
+  assert.equal(plainBackup.status, 200)
+  assert.equal(plainBackup.json.ok, true)
+})
+
+test('P1-4: normal user forged /api/source/health/report cannot pollute global health, cooldown, or play cache', async () => {
+  trimPlayUrlCache(0)
+  const srcId = 'sec_test_src_health_iso'
+  clearSourceHealth(srcId)
+  clearSourceShortCooldown(srcId)
+  getDB().prepare(`
+    INSERT OR REPLACE INTO user_apis (id, name, description, script, author, version, homepage, sources)
+    VALUES (?, 'HealthIsoSrc', '', '', '', '1.0.0', '', '{}')
+  `).run(srcId)
+  saveActiveSourceIds([srcId], normalUser.id)
+
+  const ckTx = buildPlayUrlCacheKey('tx', 'song_iso_1', '320k')
+  setCachedPlayUrl(ckTx, '/api/play/proxy?url=valid-tx', { sourceId: srcId, platform: 'tx' })
+
+  try {
+    // 普通用户反复伪造 <5s 试听上报 8 次：接口返回 200 noop，但全站健康度、短冷却、播放缓存必须零变更
+    for (let i = 0; i < 8; i += 1) {
+      const r = await callApi('/api/source/health/report', {
+        method: 'POST',
+        user: normalUser,
+        body: {
+          sourceId: srcId,
+          isPreview: true,
+          platform: 'tx',
+          songId: 'song_iso_1',
+          quality: '320k',
+          actualSec: 1.5,
+          expectedSec: 210,
+        },
+      })
+      assert.equal(r.status, 200)
+      assert.equal(r.json.ok, true)
+      assert.equal(r.json.scope, 'noop')
+    }
+    assert.equal(getSourceHealth(srcId), null, 'Normal user must not write global source.health')
+    assert.equal(getSourceShortCooldown(srcId, 'tx').active, false, 'Normal user must not trigger global cooldown')
+    assert.equal(getCachedPlayUrl(ckTx), '/api/play/proxy?url=valid-tx', 'Normal user must not clear global play cache')
+
+    // 管理员上报仍正常生效全局健康度、短冷却与缓存清理
+    const a1 = await callApi('/api/source/health/report', {
+      method: 'POST',
+      user: adminUser,
+      body: { sourceId: srcId, isPreview: true, platform: 'tx', songId: 'song_iso_1', quality: '320k', actualSec: 1.8 },
+    })
+    const a2 = await callApi('/api/source/health/report', {
+      method: 'POST',
+      user: adminUser,
+      body: { sourceId: srcId, isPreview: true, platform: 'tx', actualSec: 1.9 },
+    })
+    assert.equal(a1.status, 200)
+    assert.equal(a2.status, 200)
+    assert.equal(a2.json.scope, 'global')
+    assert.equal(getSourceShortCooldown(srcId, 'tx').active, true)
+    assert.equal(getCachedPlayUrl(ckTx), '')
+  } finally {
+    clearSourceHealth(srcId)
+    clearSourceShortCooldown(srcId)
+    getDB().prepare('DELETE FROM user_apis WHERE id = ?').run(srcId)
+  }
 })
 
 test('BUG-006: normal user dismiss fault/health cannot wipe global admin state', async () => {
@@ -350,7 +494,7 @@ test('BUG-006: normal user dismiss fault/health cannot wipe global admin state',
   getDB().prepare('DELETE FROM user_apis WHERE id = ?').run(srcId)
 })
 
-test('BUG-006: sandbox isolates host prototypes, restricts require/process, and blocks SSRF across LX/Ceru/MusicFree', async () => {
+test('BUG-006: vm runtime narrows accidental prototype pollution/require/process surface and enforces SSRF/pinned-DNS on built-in network exits', async () => {
   // 1) createSandboxRequire 拒绝危险模块与原型链键
   const req = createSandboxRequire()
   assert.throws(() => req('fs'), /Cannot find module/)
@@ -414,7 +558,7 @@ test('BUG-006: sandbox isolates host prototypes, restricts require/process, and 
     unloadSource(lxId)
   }
 
-  // 3) MusicFree 脚本使用独立 vm realm（修改 Object.prototype 不污染宿主），process 只读冻结且空 env
+  // 3) MusicFree 脚本使用独立 vm realm（减少常规脚本意外污染宿主原型链，非防恶意脚本逃逸的安全沙箱），process 只读冻结且空 env
   const mfId = 'sec_test_mf_isolation'
   const mfScript = `
     Object.prototype.__lemonHostLeakTest = 'polluted'
@@ -454,4 +598,285 @@ test('BUG-006: sandbox isolates host prototypes, restricts require/process, and 
   const mfMods = createMusicFreeModules({ pluginId: 'sec-test' })
   await assert.rejects(() => mfMods.axios.get('http://127.0.0.1/secret'), /禁止访问/)
   await assert.rejects(() => mfMods.axios.get('http://[::ffff:7f00:1]/admin'), /禁止访问/)
+})
+
+test('P1-2 & P2-5: MusicFree axios rejects socketPath/proxy/adapter/transport/lookup bypasses and matches Axios baseURL combine semantics', async (t) => {
+  // 1) resolveAxiosRequestUrl 对齐 Axios combineURLs 语义：baseURL 带路径 + /relative 保留基础路径
+  assert.equal(
+    resolveAxiosRequestUrl({ baseURL: 'https://api.example.com/v1', url: '/search' }),
+    'https://api.example.com/v1/search',
+  )
+  assert.equal(
+    resolveAxiosRequestUrl({ baseURL: 'https://api.example.com/v1/', url: '/search' }),
+    'https://api.example.com/v1/search',
+  )
+  assert.equal(
+    resolveAxiosRequestUrl({ baseURL: 'https://api.example.com/v1', url: 'tracks/list' }),
+    'https://api.example.com/v1/tracks/list',
+  )
+  assert.equal(
+    resolveAxiosRequestUrl({ baseURL: 'https://api.example.com/v1', url: 'https://other.example.com/x' }),
+    'https://other.example.com/x',
+  )
+
+  const seen = []
+  const srv = http.createServer((req, res) => {
+    seen.push({ url: req.url, host: req.headers.host })
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, path: req.url, host: req.headers.host }))
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  const { port } = srv.address()
+
+  const pinnedValidator = async (raw) => {
+    const u = new URL(raw)
+    if (!u.hostname.endsWith('.invalid.test')) return assertPublicHttpUrl(raw)
+    Object.defineProperty(u, Symbol.for('lemon.safeHttpUrl.pinnedDns'), {
+      value: {
+        hostname: u.hostname,
+        address: '127.0.0.1',
+        family: 4,
+        addresses: [{ address: '127.0.0.1', family: 4 }],
+      },
+      enumerable: false,
+      configurable: true,
+    })
+    return u
+  }
+
+  const ax = createSafeAxiosInstance({ assertUrlFn: pinnedValidator })
+
+  // 2) P1-2: 显式拒绝所有传输旁路选项（含 socketPath / proxy / transport / lookup / adapter / httpVersion / beforeRedirect）
+  const bypassCases = [
+    { socketPath: '/tmp/test.sock' },
+    { proxy: { host: '127.0.0.1', port: 8080 } },
+    { proxy: true },
+    { transport: { request: () => {} } },
+    { lookup: (_h, _o, cb) => cb(null, '127.0.0.1', 4) },
+    { adapter: 'fetch' },
+    { adapter: async () => ({ status: 200, data: 'bypassed' }) },
+    { httpVersion: 2 },
+    { beforeRedirect: () => {} },
+  ]
+  for (const badOpts of bypassCases) {
+    await assert.rejects(
+      () => ax.get(`http://api.invalid.test:${port}/v1/search`, badOpts),
+      /禁止/,
+      `Expected axios bypass option to be rejected: ${Object.keys(badOpts).join(',')}`,
+    )
+  }
+
+  // 子实例 axios.create() 同样受控
+  const childAx = ax.create({ baseURL: `http://api.invalid.test:${port}/v1` })
+  await assert.rejects(
+    () => childAx.get('/search', { socketPath: '/tmp/test.sock' }),
+    /禁止/,
+  )
+  await assert.rejects(
+    () => childAx.get('//127.0.0.1/secret'),
+    /禁止访问/,
+  )
+
+  // 3) P2-5: 真实请求中 baseURL 带路径 + /relative 正确命中 /v1/search?q=lemon，且调用方自定义 httpAgent 被强制覆写为 Pinned Agent
+  const fakeAgent = new http.Agent({
+    lookup: (_h, _o, cb) => cb(new Error('caller agent must be overridden')),
+  })
+  const resp = await childAx.get('/search', {
+    params: { q: 'lemon' },
+    httpAgent: fakeAgent,
+  })
+  assert.equal(resp.status, 200)
+  assert.equal(resp.data.path, '/v1/search?q=lemon')
+  assert.equal(resp.data.host, `api.invalid.test:${port}`)
+  assert.equal(seen[seen.length - 1].url, '/v1/search?q=lemon')
+})
+
+test('P2-2 & P1-3/P2-3: lx.request and sandboxFetch follow 301/302/307/308 redirects with pinned DNS and block private redirect targets', async (t) => {
+  const srv = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+      if (req.url === '/final') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          method: req.method,
+          host: req.headers.host,
+          auth: req.headers.authorization || '',
+          body: bodyStr,
+        }))
+        return
+      }
+      if (req.url === '/r301') {
+        res.writeHead(301, { Location: `http://cdn2.invalid.test:${port}/final` })
+        res.end()
+        return
+      }
+      if (req.url === '/r302') {
+        res.writeHead(302, { Location: `http://cdn2.invalid.test:${port}/final` })
+        res.end()
+        return
+      }
+      if (req.url === '/r307') {
+        res.writeHead(307, { Location: `http://cdn2.invalid.test:${port}/final` })
+        res.end()
+        return
+      }
+      if (req.url === '/r308') {
+        res.writeHead(308, { Location: `http://cdn2.invalid.test:${port}/final` })
+        res.end()
+        return
+      }
+      if (req.url === '/r-private') {
+        res.writeHead(302, { Location: 'http://127.0.0.1:9/internal' })
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  const { port } = srv.address()
+
+  const pinnedValidator = async (raw) => {
+    const u = new URL(raw)
+    if (!u.hostname.endsWith('.invalid.test')) return assertPublicHttpUrl(raw)
+    Object.defineProperty(u, Symbol.for('lemon.safeHttpUrl.pinnedDns'), {
+      value: {
+        hostname: u.hostname,
+        address: '127.0.0.1',
+        family: 4,
+        addresses: [{ address: '127.0.0.1', family: 4 }],
+      },
+      enumerable: false,
+      configurable: true,
+    })
+    return u
+  }
+
+  const lxId = 'sec_test_lx_redirects'
+  const lxScript = `
+    /*!
+     * @name SecTestLxRedir
+     * @version 1.0.0
+     */
+    const { EVENT_NAMES, on, send, request } = globalThis.lx
+    on(EVENT_NAMES.request, ({ action, info }) => {
+      if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+      if (info.mode === 'lx-req') {
+        return new Promise((resolve, reject) => {
+          request(info.target, {
+            method: info.method || 'GET',
+            headers: info.headers || {},
+            ...(info.body ? { body: info.body } : {}),
+          }, (err, resp, body) => {
+            if (err) return reject(err)
+            const q = new URLSearchParams({
+              status: String(resp.statusCode),
+              method: String(body?.method || ''),
+              host: String(body?.host || ''),
+              auth: String(body?.auth || ''),
+              body: String(body?.body || ''),
+            })
+            resolve('https://cdn.example.com/ok.mp3?' + q.toString())
+          })
+        })
+      }
+      if (info.mode === 'fetch-req') {
+        const reqObj = new Request(info.target, {
+          method: info.method || 'POST',
+          headers: info.headers || {},
+          body: info.body || undefined,
+        })
+        return fetch(reqObj).then((r) => r.json()).then((data) => {
+          const q = new URLSearchParams({
+            method: String(data.method || ''),
+            host: String(data.host || ''),
+            auth: String(data.auth || ''),
+            body: String(data.body || ''),
+          })
+          return 'https://cdn.example.com/ok.mp3?' + q.toString()
+        })
+      }
+      return Promise.reject(new Error('unknown mode'))
+    })
+    send(EVENT_NAMES.inited, {
+      sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+    })
+  `
+
+  await loadSource(lxId, lxScript, { assertUrlFn: pinnedValidator })
+  try {
+    // 1) lx.request 301 / 302 正常跳转 + 跨源剥离 Authorization
+    for (const pathName of ['/r301', '/r302']) {
+      const outUrl = await requestSource('kw', 'musicUrl', {
+        mode: 'lx-req',
+        target: `http://cdn1.invalid.test:${port}${pathName}`,
+        method: 'POST',
+        headers: { Authorization: 'Bearer secret-lx' },
+        body: 'dropped-on-301-302',
+      }, { allowedSourceIds: [lxId] })
+      const sp = new URL(outUrl).searchParams
+      assert.equal(sp.get('status'), '200')
+      assert.equal(sp.get('method'), 'GET')
+      assert.equal(sp.get('host'), `cdn2.invalid.test:${port}`)
+      assert.equal(sp.get('auth'), '')
+      assert.equal(sp.get('body'), '')
+    }
+
+    // 2) lx.request 307 / 308 保留 POST 与 body，同时跨源剥离 Authorization
+    for (const pathName of ['/r307', '/r308']) {
+      const outUrl = await requestSource('kw', 'musicUrl', {
+        mode: 'lx-req',
+        target: `http://cdn1.invalid.test:${port}${pathName}`,
+        method: 'POST',
+        headers: { Authorization: 'Bearer secret-lx', 'Content-Type': 'text/plain' },
+        body: 'kept-on-307-308',
+      }, { allowedSourceIds: [lxId] })
+      const sp = new URL(outUrl).searchParams
+      assert.equal(sp.get('status'), '200')
+      assert.equal(sp.get('method'), 'POST')
+      assert.equal(sp.get('host'), `cdn2.invalid.test:${port}`)
+      assert.equal(sp.get('auth'), '')
+      assert.equal(sp.get('body'), 'kept-on-307-308')
+    }
+
+    // 3) lx.request 跳转内网被阻断
+    await assert.rejects(
+      () => requestSource('kw', 'musicUrl', {
+        mode: 'lx-req',
+        target: `http://cdn1.invalid.test:${port}/r-private`,
+      }, { allowedSourceIds: [lxId] }),
+      /禁止访问/,
+    )
+
+    // 4) 沙箱内 fetch(new Request(...)) 经 308 跨源跳转：走 pinned DNS、保留 POST/body、剥离 Authorization
+    const fetchUrl = await requestSource('kw', 'musicUrl', {
+      mode: 'fetch-req',
+      target: `http://cdn1.invalid.test:${port}/r308`,
+      method: 'POST',
+      headers: { Authorization: 'Bearer secret-fetch', 'Content-Type': 'text/plain' },
+      body: 'sandbox-fetch-308',
+    }, { allowedSourceIds: [lxId] })
+    const fsp = new URL(fetchUrl).searchParams
+    assert.equal(fsp.get('method'), 'POST')
+    assert.equal(fsp.get('host'), `cdn2.invalid.test:${port}`)
+    assert.equal(fsp.get('auth'), '')
+    assert.equal(fsp.get('body'), 'sandbox-fetch-308')
+
+    // 5) 沙箱内 fetch 跳转内网被阻断
+    await assert.rejects(
+      () => requestSource('kw', 'musicUrl', {
+        mode: 'fetch-req',
+        target: `http://cdn1.invalid.test:${port}/r-private`,
+        method: 'GET',
+      }, { allowedSourceIds: [lxId] }),
+      /禁止访问/,
+    )
+  } finally {
+    unloadSource(lxId)
+  }
 })

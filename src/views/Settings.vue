@@ -2937,6 +2937,14 @@ async function applyDisplayRowUpdate(row) {
     await applySourceUpdate(targets[0])
     return
   }
+  if (!sourceImportTrusted.value) {
+    const ok = await appConfirm({
+      title: '信任确认：更新音源脚本',
+      message: `即将从远程地址拉取并覆盖「${row.name || '合集音源'}」的 ${targets.length} 个可执行脚本。自定义音源以管理员受信任代码在宿主进程内运行，请确认更新来源可信。`,
+      confirmText: '确认信任并更新',
+    })
+    if (!ok) return
+  }
   sourceUpdatingId.value = row.id
   let okCount = 0
   try {
@@ -2944,7 +2952,7 @@ async function applyDisplayRowUpdate(row) {
       const id = m.id
       const hint = sourceUpdateMap.value[id]
       try {
-        const res = await api.source.updateSource(id, hint?.updateUrl || '')
+        const res = await api.source.updateSource(id, hint?.updateUrl || '', { confirmTrusted: true })
         if (res.error) throw new Error(res.error)
         markSourceUpdated(id)
         okCount += 1
@@ -4148,8 +4156,22 @@ async function onImportBackupFile(ev) {
   try {
     const text = await file.text()
     const parsed = JSON.parse(text)
+    const rawData = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed
+    const executableSources = Array.isArray(rawData?.sources)
+      ? rawData.sources.filter((s) => String(s?.script || '').trim().length > 0)
+      : []
+    let confirmTrusted = false
+    if (isAdminUser.value && executableSources.length > 0) {
+      const ok = await appConfirm({
+        title: '信任确认：备份包含可执行音源脚本',
+        message: `该备份包含 ${executableSources.length} 个自定义音源脚本。自定义音源以管理员受信任代码在宿主进程内运行（Node vm 并非防逃逸安全沙箱），请确认此备份来源可信后再继续恢复。`,
+        confirmText: '确认信任并导入',
+      })
+      if (!ok) return
+      confirmTrusted = true
+    }
     const mode = backupMerge.value ? 'merge' : 'replace'
-    const res = await api.backup.import(parsed, mode)
+    const res = await api.backup.import(parsed, mode, { confirmTrusted })
     const imported = res?.imported || {}
     const parts = [
       `歌单 ${imported.playlists || 0}`,
@@ -5488,13 +5510,22 @@ function markSourceUpdated(id) {
   sourceUpdateSummary.value = left ? `仍有 ${left} 个可更新` : ''
 }
 
-async function applySourceUpdate(source, { silent = false } = {}) {
+async function applySourceUpdate(source, { silent = false, skipConfirm = false } = {}) {
   const id = source?.id || source
   if (!id || sourceUpdatingId.value) return { ok: false }
+  if (!skipConfirm && !sourceImportTrusted.value) {
+    const label = source?.name || id
+    const ok = await appConfirm({
+      title: '信任确认：更新音源脚本',
+      message: `即将从远程地址拉取并覆盖「${label}」的可执行脚本。自定义音源以管理员受信任代码在宿主进程内运行，请确认更新来源可信。`,
+      confirmText: '确认信任并更新',
+    })
+    if (!ok) return { ok: false, cancelled: true }
+  }
   sourceUpdatingId.value = id
   try {
     const hint = sourceUpdateMap.value[id]
-    const res = await api.source.updateSource(id, hint?.updateUrl || '')
+    const res = await api.source.updateSource(id, hint?.updateUrl || '', { confirmTrusted: true })
     if (res.error) throw new Error(res.error)
     if (!silent) {
       showToast(
@@ -5518,12 +5549,20 @@ async function applySourceUpdate(source, { silent = false } = {}) {
 async function applyAllSourceUpdates() {
   const targets = sourceList.value.filter((s) => sourceCanApplyUpdate(s.id))
   if (!targets.length || sourceUpdatingAll.value) return
+  if (!sourceImportTrusted.value) {
+    const ok = await appConfirm({
+      title: '信任确认：批量更新音源脚本',
+      message: `即将从远程地址拉取并覆盖 ${targets.length} 个可执行音源脚本。自定义音源以管理员受信任代码在宿主进程内运行，请确认全部更新来源可信。`,
+      confirmText: '确认信任并全部更新',
+    })
+    if (!ok) return
+  }
   sourceUpdatingAll.value = true
   let okCount = 0
   const failed = []
   try {
     for (const s of targets) {
-      const result = await applySourceUpdate(s, { silent: true })
+      const result = await applySourceUpdate(s, { silent: true, skipConfirm: true })
       if (result.ok) okCount += 1
       else failed.push(`${s.name}：${result.error || '失败'}`)
     }

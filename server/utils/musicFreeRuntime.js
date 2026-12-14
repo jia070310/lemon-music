@@ -491,16 +491,19 @@ export function extractPluginApiError(data) {
   return ''
 }
 
-function resolveAxiosRequestUrl(config = {}) {
+const AXIOS_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+export function resolveAxiosRequestUrl(config = {}) {
   const rawUrl = String(config.url || '').trim()
   const baseUrl = String(config.baseURL || '').trim()
-  if (/^https?:\/\//i.test(rawUrl)) return rawUrl
-  if (baseUrl && rawUrl) {
-    try {
-      return new URL(rawUrl, baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`).href
-    } catch {}
-  }
-  return rawUrl || baseUrl
+  if (!rawUrl && !baseUrl) return ''
+  // 对齐 Axios 内部 buildFullPath / combineURLs 语义（不拼接 config.params，避免发送时重复附加）
+  const combined = axios.getUri({
+    baseURL: baseUrl || undefined,
+    url: rawUrl || undefined,
+    ...(config.allowAbsoluteUrls !== undefined ? { allowAbsoluteUrls: config.allowAbsoluteUrls } : {}),
+  })
+  return String(combined || '').trim()
 }
 
 function stripCrossOriginAxiosHeaders(headers, fromUrl, toUrl) {
@@ -511,38 +514,114 @@ function stripCrossOriginAxiosHeaders(headers, fromUrl, toUrl) {
   const plain = typeof headers.toJSON === 'function' ? headers.toJSON() : { ...headers }
   for (const key of Object.keys(plain)) {
     const low = key.toLowerCase()
-    if (low === 'authorization' || low === 'cookie' || low === 'proxy-authorization') {
+    if (
+      low === 'authorization'
+      || low === 'cookie'
+      || low === 'proxy-authorization'
+      || low === 'host'
+    ) {
       delete plain[key]
     }
   }
   return plain
 }
 
-function createAxiosInstance() {
+function stripBodyAxiosHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return headers
+  const plain = typeof headers.toJSON === 'function' ? headers.toJSON() : { ...headers }
+  for (const key of Object.keys(plain)) {
+    const low = key.toLowerCase()
+    if (
+      low === 'content-length'
+      || low === 'content-type'
+      || low === 'content-encoding'
+      || low === 'content-language'
+      || low === 'content-location'
+    ) {
+      delete plain[key]
+    }
+  }
+  return plain
+}
+
+function assertAndSanitizeAxiosTransportOptions(config) {
+  if (!config || typeof config !== 'object') return
+  if (config.socketPath != null && config.socketPath !== '') {
+    throw new Error('音源脚本禁止指定 socketPath 传输选项')
+  }
+  if (config.proxy !== undefined && config.proxy !== null && config.proxy !== false) {
+    throw new Error('音源脚本禁止指定自定义 proxy 传输选项')
+  }
+  if (config.transport != null) {
+    throw new Error('音源脚本禁止指定自定义 transport 传输选项')
+  }
+  if (config.lookup != null) {
+    throw new Error('音源脚本禁止指定自定义 lookup 传输选项')
+  }
+  if (config.adapter !== undefined && config.adapter !== 'http') {
+    throw new Error('音源脚本禁止覆盖自定义 adapter 传输选项')
+  }
+  if (config.httpVersion != null && Number(config.httpVersion) !== 1) {
+    throw new Error('音源脚本禁止切换 HTTP/2 传输绕过校验')
+  }
+  if (config.beforeRedirect != null) {
+    throw new Error('音源脚本禁止指定自定义 beforeRedirect 传输选项')
+  }
+  if (config.allowedSocketPaths != null) {
+    throw new Error('音源脚本禁止指定 allowedSocketPaths 传输选项')
+  }
+
+  delete config.socketPath
+  delete config.transport
+  delete config.lookup
+  delete config.httpVersion
+  delete config.beforeRedirect
+  delete config.allowedSocketPaths
+  config.proxy = false
+  config.adapter = 'http'
+  config.maxRedirects = 0
+}
+
+export function createSafeAxiosInstance({ assertUrlFn = assertPublicHttpUrl, defaults = {} } = {}) {
   const MAX_REDIRECTS = 5
+  const safeDefaults = defaults && typeof defaults === 'object' ? { ...defaults } : {}
   const instance = axios.create({
-    timeout: 15000,
+    ...safeDefaults,
+    timeout: Number.isFinite(Number(safeDefaults.timeout)) ? Number(safeDefaults.timeout) : 15000,
+    adapter: 'http',
+    proxy: false,
     maxRedirects: 0,
     maxContentLength: 16 * 1024 * 1024,
     maxBodyLength: 16 * 1024 * 1024,
-    validateStatus: () => true,
+    validateStatus: typeof safeDefaults.validateStatus === 'function' ? safeDefaults.validateStatus : () => true,
+  })
+  // 覆写 instance.create，确保插件调用 axios.create() 创建的子实例同样受控
+  instance.create = (childDefaults = {}) => createSafeAxiosInstance({
+    assertUrlFn,
+    defaults: childDefaults,
   })
   instance.interceptors.request.use(async (config) => {
+    assertAndSanitizeAxiosTransportOptions(config)
+
     const targetUrl = resolveAxiosRequestUrl(config)
     let validated
     try {
-      validated = await assertPublicHttpUrl(targetUrl)
+      validated = await assertUrlFn(targetUrl)
     } catch (e) {
       const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
       throw new Error(`音源脚本禁止访问该地址：${msg}`)
     }
+    const urlObj = validated instanceof URL ? validated : new URL(String(validated))
+    // 写回规范完整 URL 并清空 baseURL，确保校验目标与实际请求目标完全一致
+    config.url = urlObj.href
+    config.baseURL = undefined
+
+    // 始终强制覆写 httpAgent 与 httpsAgent，防止调用方注入自定义 Agent 绕过 Pinned DNS
     const pinnedAgent = createPinnedAgent(validated)
-    if (pinnedAgent) {
-      if (validated.protocol === 'https:') config.httpsAgent = pinnedAgent
-      else config.httpAgent = pinnedAgent
-    }
+    config.httpAgent = urlObj.protocol === 'http:' ? (pinnedAgent || undefined) : undefined
+    config.httpsAgent = urlObj.protocol === 'https:' ? (pinnedAgent || undefined) : undefined
     config.maxRedirects = 0
-    config.__lemonValidatedHref = validated.href
+    config.__lemonValidatedHref = urlObj.href
 
     const ctrl = new AbortController()
     config.signal = config.signal || ctrl.signal
@@ -554,7 +633,7 @@ function createAxiosInstance() {
   instance.interceptors.response.use(async (response) => {
     const code = Number(response?.status) || 0
     const location = response?.headers?.location
-    if (code >= 300 && code < 400 && location) {
+    if (AXIOS_REDIRECT_STATUSES.has(code) && location) {
       const prevConfig = response.config || {}
       const hop = Number(prevConfig.__lemonRedirectCount) || 0
       if (hop >= MAX_REDIRECTS) {
@@ -567,18 +646,29 @@ function createAxiosInstance() {
       } catch {
         return Promise.reject(new Error('音源脚本重定向地址无效'))
       }
-      const nextMethod = ((code === 301 || code === 302 || code === 303)
-        && !['get', 'head'].includes(String(prevConfig.method || 'get').toLowerCase()))
-        ? 'get'
-        : prevConfig.method
+      const prevMethod = String(prevConfig.method || 'get').toLowerCase()
+      const dropBody = (code === 303 && prevMethod !== 'get' && prevMethod !== 'head')
+        || ((code === 301 || code === 302) && prevMethod === 'post')
+      const nextMethod = dropBody ? 'get' : prevMethod
+      let nextHeaders = stripCrossOriginAxiosHeaders(prevConfig.headers, prevHref, nextHref)
+      if (dropBody) nextHeaders = stripBodyAxiosHeaders(nextHeaders)
+
       const nextConfig = {
         ...prevConfig,
         url: nextHref,
         baseURL: undefined,
         method: nextMethod,
-        data: nextMethod === 'get' && prevConfig.method !== 'get' ? undefined : prevConfig.data,
+        data: dropBody ? undefined : prevConfig.data,
         params: undefined,
-        headers: stripCrossOriginAxiosHeaders(prevConfig.headers, prevHref, nextHref),
+        headers: nextHeaders,
+        proxy: false,
+        adapter: 'http',
+        socketPath: undefined,
+        transport: undefined,
+        lookup: undefined,
+        httpVersion: undefined,
+        beforeRedirect: undefined,
+        allowedSocketPaths: undefined,
         httpAgent: undefined,
         httpsAgent: undefined,
         __lemonRedirectCount: hop + 1,
@@ -599,7 +689,7 @@ function createAxiosInstance() {
 
 let sharedSafePluginAxios = null
 function getSafePluginAxios() {
-  if (!sharedSafePluginAxios) sharedSafePluginAxios = createAxiosInstance()
+  if (!sharedSafePluginAxios) sharedSafePluginAxios = createSafeAxiosInstance()
   return sharedSafePluginAxios
 }
 
@@ -646,8 +736,8 @@ export function createMusicFreeUserVarHelpers(env) {
 }
 
 /** 插件沙箱 require 白名单（对齐 BakaMusic / MusicFree 常用包） */
-export function createMusicFreeModules({ pluginId } = {}) {
-  const ax = createAxiosInstance()
+export function createMusicFreeModules({ pluginId, assertUrlFn } = {}) {
+  const ax = createSafeAxiosInstance(assertUrlFn ? { assertUrlFn } : {})
   return {
     axios: ax,
     cheerio: { ...cheerio, default: cheerio, load: cheerio.load },

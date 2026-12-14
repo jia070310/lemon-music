@@ -4,6 +4,7 @@ import http from 'node:http'
 import {
   assertPublicHttpUrl,
   createPinnedAgent,
+  createPinnedFetch,
   createPinnedLookup,
   getPinnedDnsInfo,
   isLikelyPublicHttpUrl,
@@ -359,4 +360,161 @@ test('playProxyHandler passes pinned agent/lookup derived from validated URL to 
   })
   assert.deepEqual(resolved, { addr: '93.184.216.34', fam: 4 })
   assert.ok(createPinnedAgent(await fakeAssertUrl('https://cdn.example.test/a.mp3')))
+})
+
+test('createPinnedFetch enforces transport-level pinned DNS, cancels 3xx streams, and preserves Request redirect semantics', async (t) => {
+  const seen = []
+  let stream3xxClosedEarly = false
+  let stream3xxChunks = 0
+
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+      seen.push({
+        method: req.method,
+        url: req.url,
+        host: req.headers.host,
+        auth: req.headers.authorization || '',
+        cookie: req.headers.cookie || '',
+        custom: req.headers['x-custom'] || '',
+        body: bodyStr,
+      })
+
+      if (req.url === '/echo') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          method: req.method,
+          host: req.headers.host,
+          auth: req.headers.authorization || '',
+          cookie: req.headers.cookie || '',
+          custom: req.headers['x-custom'] || '',
+          body: bodyStr,
+        }))
+        return
+      }
+      if (req.url === '/redir-307-cross') {
+        res.writeHead(307, { Location: `http://hop2.invalid.test:${port}/echo` })
+        res.end()
+        return
+      }
+      if (req.url === '/redir-302-cross') {
+        res.writeHead(302, { Location: `http://hop2.invalid.test:${port}/echo` })
+        res.end()
+        return
+      }
+      if (req.url === '/redir-302-stream') {
+        res.writeHead(302, { Location: `http://hop2.invalid.test:${port}/echo` })
+        res.flushHeaders()
+        const bigChunk = Buffer.alloc(64 * 1024, 0x78)
+        const timer = setInterval(() => {
+          if (res.destroyed || res.writableEnded || stream3xxChunks >= 100) {
+            clearInterval(timer)
+            if (!res.writableEnded) res.end()
+            return
+          }
+          stream3xxChunks += 1
+          res.write(bigChunk)
+        }, 10)
+        req.on('close', () => {
+          stream3xxClosedEarly = true
+          clearInterval(timer)
+        })
+        return
+      }
+      if (req.url === '/redir-private') {
+        res.writeHead(302, { Location: 'http://[::ffff:7f00:1]/secret' })
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+  })
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const { port } = server.address()
+
+  // 模拟真实 DNS Rebinding：assertUrlFn 为每个域名只查一次且固定绑定 127.0.0.1；
+  // 若 transport 层绕过 pinned lookup 二次查系统 DNS，*.invalid.test 必然 ENOTFOUND 失败
+  let validateCount = 0
+  const pinnedValidator = async (raw) => {
+    validateCount += 1
+    const u = new URL(raw)
+    if (!u.hostname.endsWith('.invalid.test')) {
+      return assertPublicHttpUrl(raw)
+    }
+    Object.defineProperty(u, Symbol.for('lemon.safeHttpUrl.pinnedDns'), {
+      value: {
+        hostname: u.hostname,
+        address: '127.0.0.1',
+        family: 4,
+        addresses: [{ address: '127.0.0.1', family: 4 }],
+      },
+      enumerable: false,
+      configurable: true,
+    })
+    return u
+  }
+
+  const pinnedFetch = createPinnedFetch({ assertUrlFn: pinnedValidator })
+
+  // 1) Request 对象经 307 跨源重定向：保留 POST / body / X-Custom，剥离 Authorization 与 Cookie，且保留目标 Host
+  const req307 = new Request(`http://hop1.invalid.test:${port}/redir-307-cross`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer top-secret',
+      Cookie: 'sid=abc',
+      'X-Custom': 'keep-me',
+      'Content-Type': 'text/plain',
+    },
+    body: 'hello-307-body',
+  })
+  const r307 = await pinnedFetch(req307)
+  assert.equal(r307.status, 200)
+  assert.equal(r307.redirected, true)
+  const j307 = await r307.json()
+  assert.equal(j307.method, 'POST')
+  assert.equal(j307.body, 'hello-307-body')
+  assert.equal(j307.custom, 'keep-me')
+  assert.equal(j307.auth, '')
+  assert.equal(j307.cookie, '')
+  assert.equal(j307.host, `hop2.invalid.test:${port}`)
+
+  // 2) Request 对象经 302 跨源重定向：POST 降级为 GET 并清空 body，剥离敏感头
+  const req302 = new Request(`http://hop1.invalid.test:${port}/redir-302-cross`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer top-secret',
+      Cookie: 'sid=abc',
+      'X-Custom': 'keep-302',
+    },
+    body: 'should-be-dropped',
+  })
+  const r302 = await pinnedFetch(req302)
+  assert.equal(r302.status, 200)
+  const j302 = await r302.json()
+  assert.equal(j302.method, 'GET')
+  assert.equal(j302.body, '')
+  assert.equal(j302.custom, 'keep-302')
+  assert.equal(j302.auth, '')
+  assert.equal(j302.cookie, '')
+
+  // 3) 中间 3xx 流式大响应体立即销毁释放，不缓冲拖挂连接
+  const t0 = Date.now()
+  const rStream = await pinnedFetch(`http://hop1.invalid.test:${port}/redir-302-stream`)
+  assert.equal(rStream.status, 200)
+  assert.ok(Date.now() - t0 < 1000, '3xx streaming redirect must not wait for full 3xx body')
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(stream3xxClosedEarly, true, 'intermediate 3xx response stream must be destroyed')
+  assert.ok(stream3xxChunks < 15, `3xx body should not be fully buffered (chunks=${stream3xxChunks})`)
+
+  // 4) 重定向到私网/十六进制 IPv4-mapped IPv6 必须被阻断
+  await assert.rejects(
+    () => pinnedFetch(`http://hop1.invalid.test:${port}/redir-private`),
+    /禁止访问/,
+  )
+  assert.ok(validateCount >= 7)
 })

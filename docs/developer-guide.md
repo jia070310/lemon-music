@@ -84,9 +84,9 @@ lemon-muisc/
 
 ### 音源脚本信任模型与安全边界
 
-- **非安全沙箱声明**：Node.js 内置 `vm` 仅用于兼容与环境封装，**并非安全隔离沙箱**。导入的自定义音源脚本（落雪 LX / 澜音 CeruMusic / MusicFree）以**管理员受信任代码**运行于宿主同一进程内，切勿导入来源不明的脚本。
-- **权限与导入确认**：音源脚本导入、更新、删除、导出及备份恢复均严格限制为 `admin` 角色（`requireAdmin`），导入接口额外要求显式信任确认（`confirmTrusted` / `X-Lemon-Source-Trusted`）。
-- **最小化注入面与出口约束**：沙箱采用独立 `vm` realm 内建与只读最小 `process` 壳，`require` 仅开放白名单纯计算/解析模块（不暴露 `fs` / `child_process` / `net` 等）；`lx.request`、`cerumusic.request`、`axios` 与 `fetch` 均统一执行公网 SSRF 校验（含 IPv4/IPv6 保留段拦截、受控逐跳重定向及 Pinned DNS 绑定），降低脚本侧误触或滥用内网风险。
+- **非安全沙箱声明**：Node.js 内置 `vm` 因向脚本注入宿主函数存在 `.constructor` 链路，**并非防恶意脚本逃逸的安全隔离沙箱**。导入的自定义音源脚本（落雪 LX / 澜音 CeruMusic / MusicFree）以**管理员受信任代码**运行于宿主同一进程内，切勿导入、更新或从备份恢复来源不明的脚本。
+- **真正安全边界（管理员权限 + 显式信任确认）**：音源脚本导入（`/source/import`、`/source/import-url`）、在线更新（`/source/update/:id`）、含可执行源脚本的备份恢复（`/backup/import`）、删除与导出均严格限制为 `admin` 角色，且所有引入或覆盖脚本的入口均强制要求显式信任确认（`confirmTrusted` / `X-Lemon-Source-Trusted`）。
+- **防御纵深（收窄注入面与网络出口约束）**：运行时使用独立 `vm` realm 内建与只读最小 `process` 壳以减少常规脚本意外污染宿主原型链，`require` 仅开放白名单纯计算/解析模块（不暴露 `fs` / `child_process` / `net` 等）；`lx.request`、`cerumusic.request`、`axios` 与 `fetch` 均统一执行公网 SSRF 校验（含 IPv4/IPv6 保留段拦截、受控逐跳重定向及 Pinned DNS 绑定），用于降低常规音源网络出口误触内网风险（不能阻止恶意管理员脚本通过宿主函数链逃逸）。
 
 ## 5. 前端设计
 
@@ -144,7 +144,7 @@ lemon-muisc/
 
 支持平台：`kw/kg/tx/wy/mg`（酷我/酷狗/QQ/网易云/咪咕）；动作：`musicUrl/lyric/pic`；音质：`128k/320k/flac/flac24bit/hires/atmos/atmos_plus/master`。
 
-安全：沙箱 console 置空、require 白名单、20s 初始化超时、同 id 先卸后装；故障区分临时/可恢复错误（不封源）与严重脚本错误（可停用该源并写入运行日志）。默认**不向普通用户弹窗**；`GET /source/fault` 供诊断读取。
+运行时约束：console 置空、require 白名单、内置网络出口公网 SSRF/Pinned DNS 校验、20s 初始化超时、同 id 先卸后装（仅防意外污染与常规出口误触内网，非防恶意脚本逃逸的安全沙箱）；故障区分临时/可恢复错误（不封源）与严重脚本错误（可停用该源并写入运行日志）。默认**不向普通用户弹窗**；`GET /source/fault` 供诊断读取。
 
 ### 插件化架构（契约 · pluginApiVersion = 1）
 

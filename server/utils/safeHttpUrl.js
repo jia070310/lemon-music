@@ -9,8 +9,12 @@ import dns from 'node:dns/promises'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
+import { Readable } from 'node:stream'
+import zlib from 'node:zlib'
 
 const PINNED_DNS_SYMBOL = Symbol.for('lemon.safeHttpUrl.pinnedDns')
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
 
 export class SafeHttpUrlError extends Error {
   constructor(message, code = 'URL_NOT_PUBLIC') {
@@ -372,67 +376,155 @@ function stripCrossOriginHeaders(headers, fromUrl, toUrl) {
   const next = {}
   for (const [k, v] of Object.entries(headers)) {
     const lower = k.toLowerCase()
-    if (lower === 'authorization' || lower === 'cookie' || lower === 'proxy-authorization') continue
+    if (
+      lower === 'authorization'
+      || lower === 'cookie'
+      || lower === 'proxy-authorization'
+      || lower === 'host'
+    ) continue
     next[k] = v
   }
   return next
 }
 
+function stripBodyHeadersPlain(headers) {
+  if (!headers || typeof headers !== 'object') return headers
+  const next = {}
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase()
+    if (
+      lower === 'content-length'
+      || lower === 'content-type'
+      || lower === 'content-encoding'
+      || lower === 'content-language'
+      || lower === 'content-location'
+    ) continue
+    next[k] = v
+  }
+  return next
+}
+
+function stripBodyHeadersWeb(headers) {
+  for (const name of ['content-length', 'content-type', 'content-encoding', 'content-language', 'content-location']) {
+    headers.delete(name)
+  }
+}
+
+function createAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason
+  const err = new Error('The operation was aborted')
+  err.name = 'AbortError'
+  err.code = 'ABORT_ERR'
+  return err
+}
+
+function runNeedleHop(needle, method, targetHref, body, reqOpts, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError(signal))
+      return
+    }
+    let settled = false
+    let reqStream = null
+    const cleanup = () => {
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort) } catch {}
+      }
+    }
+    const finish = (err, resp) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (err) reject(err)
+      else resolve(resp)
+    }
+    const onAbort = () => {
+      try { reqStream?.abort?.() } catch {}
+      try { reqStream?.request?.destroy?.() } catch {}
+      finish(createAbortError(signal))
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      const payload = (method === 'get' || method === 'head') ? null : body
+      reqStream = needle.request(method, targetHref, payload, reqOpts, (err, resp) => {
+        finish(err, resp)
+      })
+    } catch (e) {
+      finish(e)
+    }
+  })
+}
+
 /**
  * needle 受控公网请求：每跳独立执行 assertUrlFn + 固定绑定公网 IP（Pinned Agent），
- * 关闭自动跟随并手动校验 Location 跳转。
+ * 关闭自动跟随并手动校验 Location 跳转，支持 AbortSignal 中断。
  * @param {string} method
  * @param {string} url
  * @param {any} [body]
  * @param {object} [needleOpts]
- * @param {{ maxRedirects?: number, assertUrlFn?: (raw: string) => Promise<any>, lookupFn?: Function }} [opts]
+ * @param {{ maxRedirects?: number, assertUrlFn?: (raw: string) => Promise<any>, lookupFn?: Function, signal?: AbortSignal }} [opts]
  */
 export async function safeNeedleRequest(
   method,
   url,
   body = null,
   needleOpts = {},
-  { maxRedirects = 5, assertUrlFn = assertPublicHttpUrl, lookupFn } = {},
+  { maxRedirects = 5, assertUrlFn = assertPublicHttpUrl, lookupFn, signal } = {},
 ) {
   const { default: needle } = await import('needle')
   let current = String(url || '').trim()
   let currentMethod = String(method || 'get').toLowerCase()
   let currentBody = body
   let currentHeaders = needleOpts?.headers ? { ...needleOpts.headers } : undefined
+  let droppedBody = false
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (signal?.aborted) throw createAbortError(signal)
+
     const validated = assertUrlFn === assertPublicHttpUrl && typeof lookupFn === 'function'
       ? await assertPublicHttpUrl(current, { lookupFn })
       : await assertUrlFn(current)
+    if (signal?.aborted) throw createAbortError(signal)
+
     const targetHref = typeof validated === 'string' ? validated : validated.href
     const agent = createPinnedAgent(validated)
     const lookup = agent?.options?.lookup
 
     const reqOpts = {
       ...needleOpts,
-      ...(currentHeaders ? { headers: currentHeaders } : {}),
+      ...(droppedBody ? { json: false } : {}),
+      ...(currentHeaders ? { headers: currentHeaders } : { headers: undefined }),
       follow_max: 0,
-      ...(agent ? { agent } : {}),
-      ...(lookup ? { lookup } : {}),
+      proxy: null,
+      agent: agent || undefined,
+      lookup: lookup || undefined,
     }
+    delete reqOpts.socketPath
 
-    const resp = currentMethod === 'get' || currentMethod === 'head'
-      ? await needle(currentMethod, targetHref, reqOpts)
-      : await needle(currentMethod, targetHref, currentBody, reqOpts)
-
+    const resp = await runNeedleHop(needle, currentMethod, targetHref, currentBody, reqOpts, signal)
     const code = Number(resp?.statusCode) || 0
-    if (code >= 300 && code < 400) {
+
+    if (REDIRECT_STATUSES.has(code)) {
       const loc = resp.headers?.location
       if (!loc) throw new SafeHttpUrlError('重定向缺少 Location')
-      const nextUrl = new URL(String(loc), targetHref).href
+      if (hop >= maxRedirects) throw new SafeHttpUrlError('重定向次数过多')
+      let nextUrl
+      try {
+        nextUrl = new URL(String(loc), targetHref).href
+      } catch {
+        throw new SafeHttpUrlError('重定向地址无效')
+      }
       if (currentHeaders) {
         currentHeaders = stripCrossOriginHeaders(currentHeaders, targetHref, nextUrl)
       }
-      if (code === 301 || code === 302 || code === 303) {
-        if (currentMethod !== 'get' && currentMethod !== 'head') {
-          currentMethod = 'get'
-          currentBody = null
-        }
+      if (
+        (code === 303 && currentMethod !== 'get' && currentMethod !== 'head')
+        || ((code === 301 || code === 302) && currentMethod === 'post')
+      ) {
+        currentMethod = 'get'
+        currentBody = null
+        droppedBody = true
+        if (currentHeaders) currentHeaders = stripBodyHeadersPlain(currentHeaders)
       }
       current = nextUrl
       continue
@@ -446,8 +538,324 @@ export async function safeNeedleRequest(
  * needle GET，手动跟随跳转并逐跳 assertPublicHttpUrl + Pinned DNS Agent。
  * @param {string} url
  * @param {object} [needleOpts]
- * @param {{ maxRedirects?: number, assertUrlFn?: Function, lookupFn?: Function }} [opts]
+ * @param {{ maxRedirects?: number, assertUrlFn?: Function, lookupFn?: Function, signal?: AbortSignal }} [opts]
  */
 export async function safeNeedleGet(url, needleOpts = {}, opts = {}) {
   return safeNeedleRequest('get', url, null, needleOpts, opts)
+}
+
+async function normalizeFetchBody(body, headers) {
+  if (body == null) return null
+  if (typeof body === 'string') {
+    if (!headers.has('content-type')) headers.set('content-type', 'text/plain;charset=UTF-8')
+    return Buffer.from(body, 'utf8')
+  }
+  if (body instanceof URLSearchParams) {
+    if (!headers.has('content-type')) headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8')
+    return Buffer.from(body.toString(), 'utf8')
+  }
+  if (Buffer.isBuffer(body)) return body
+  if (body instanceof ArrayBuffer) return Buffer.from(body)
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+  const tmp = new Response(body)
+  if (!headers.has('content-type')) {
+    const ct = tmp.headers.get('content-type')
+    if (ct) headers.set('content-type', ct)
+  }
+  return Buffer.from(await tmp.arrayBuffer())
+}
+
+function headersToNodeRecord(headers) {
+  const out = {}
+  headers.forEach((value, key) => {
+    out[key] = value
+  })
+  return out
+}
+
+function nodeHeadersToWebHeaders(rawHeaders = {}) {
+  const out = new Headers()
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (v == null) continue
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        try { out.append(k, String(item)) } catch {}
+      }
+    } else {
+      try { out.append(k, String(v)) } catch {}
+    }
+  }
+  return out
+}
+
+function sendPinnedNodeHttpHop({ urlObj, method, headers, bodyBuf, agent, timeoutMs, signal, onTrackAbort }) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError(signal))
+      return
+    }
+    const transport = urlObj.protocol === 'https:' ? https : http
+    const reqHeaders = headersToNodeRecord(headers)
+    if (bodyBuf && bodyBuf.length > 0 && !headers.has('content-length')) {
+      reqHeaders['content-length'] = String(bodyBuf.length)
+    }
+    if (!headers.has('accept-encoding')) {
+      reqHeaders['accept-encoding'] = 'gzip, deflate, br'
+    }
+
+    let settled = false
+    let req = null
+    const cleanup = () => {
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort) } catch {}
+      }
+    }
+    const rejectOnce = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const resolveOnce = (val) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(val)
+    }
+
+    const abortReq = (err) => {
+      try { req?.destroy(err) } catch {}
+      rejectOnce(err || createAbortError(signal))
+    }
+    const onAbort = () => abortReq(createAbortError(signal))
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    if (typeof onTrackAbort === 'function') {
+      onTrackAbort(() => {
+        try { req?.destroy() } catch {}
+      })
+    }
+
+    const lookup = agent?.options?.lookup
+    req = transport.request(urlObj, {
+      method,
+      headers: reqHeaders,
+      agent,
+      ...(lookup ? { lookup } : {}),
+      timeout: timeoutMs,
+    }, (res) => {
+      resolveOnce({ req, res })
+    })
+
+    req.on('timeout', () => {
+      const err = Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' })
+      abortReq(err)
+    })
+    req.on('error', (err) => rejectOnce(err))
+
+    if (bodyBuf && bodyBuf.length > 0 && method !== 'GET' && method !== 'HEAD') {
+      req.end(bodyBuf)
+    } else {
+      req.end()
+    }
+  })
+}
+
+function buildDecompressedStream(res, contentEncoding) {
+  const enc = String(contentEncoding || '').trim().toLowerCase()
+  if (!enc || enc === 'identity') return res
+  let decoder = null
+  if (enc === 'gzip' || enc === 'x-gzip') decoder = zlib.createGunzip()
+  else if (enc === 'deflate') decoder = zlib.createInflate()
+  else if (enc === 'br') decoder = zlib.createBrotliDecompress()
+  if (!decoder) return res
+  res.pipe(decoder)
+  res.on('error', (e) => decoder.destroy(e))
+  decoder.on('close', () => {
+    if (!res.destroyed) res.destroy()
+  })
+  return decoder
+}
+
+/**
+ * 零第三方依赖的受控 Fetch 实现：
+ * - 每跳独立执行公网 SSRF 校验并通过 Node http/https + Pinned Agent 绑定已校验公网 IP（消除 DNS Rebinding 窗口）
+ * - 完整保留 Request 输入对象的 method / headers / body / redirect / signal 与 301/302/303 vs 307/308 语义
+ * - 中间 3xx 响应立即销毁释放底层流，跨 origin 自动剥离 Authorization / Cookie / Proxy-Authorization / Host
+ *
+ * @param {{
+ *   maxRedirects?: number,
+ *   timeoutMs?: number,
+ *   assertUrlFn?: (raw: string) => Promise<any>,
+ *   lookupFn?: Function,
+ *   onTrackAbort?: (fn: () => void) => void,
+ *   errorPrefix?: string,
+ * }} [factoryOpts]
+ */
+export function createPinnedFetch({
+  maxRedirects = 5,
+  timeoutMs = 30000,
+  assertUrlFn = assertPublicHttpUrl,
+  lookupFn,
+  onTrackAbort,
+  errorPrefix = '音源脚本禁止访问该地址',
+} = {}) {
+  return async function pinnedFetch(input, init) {
+    const isReqLike = input != null
+      && typeof input === 'object'
+      && !(input instanceof URL)
+      && typeof input.url === 'string'
+
+    const rawUrl = typeof input === 'string'
+      ? input
+      : (input instanceof URL ? input.href : (isReqLike ? input.url : String(input || '')))
+
+    const requestedRedirect = String(
+      init?.redirect || (isReqLike && input.redirect) || 'follow',
+    ).toLowerCase()
+    if (!['follow', 'manual', 'error'].includes(requestedRedirect)) {
+      throw new TypeError(`Invalid redirect mode: ${requestedRedirect}`)
+    }
+
+    let currentMethod = String(init?.method || (isReqLike && input.method) || 'GET').toUpperCase()
+    const currentHeaders = new Headers(
+      init?.headers !== undefined
+        ? init.headers
+        : (isReqLike && input.headers ? input.headers : undefined),
+    )
+    const signal = init?.signal ?? (isReqLike ? input.signal : undefined)
+
+    let currentBodyBuf = null
+    if (init && Object.prototype.hasOwnProperty.call(init, 'body')) {
+      currentBodyBuf = await normalizeFetchBody(init.body, currentHeaders)
+    } else if (isReqLike && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+      if (typeof input.arrayBuffer === 'function' && input.body !== null) {
+        const ab = await input.arrayBuffer()
+        if (ab && ab.byteLength > 0) currentBodyBuf = Buffer.from(ab)
+      } else if (input.body != null) {
+        currentBodyBuf = await normalizeFetchBody(input.body, currentHeaders)
+      }
+    }
+
+    const hopsLimit = requestedRedirect === 'follow' ? maxRedirects : 0
+    let currentUrl = rawUrl
+
+    for (let hop = 0; hop <= hopsLimit; hop++) {
+      if (signal?.aborted) throw createAbortError(signal)
+
+      let validated
+      try {
+        validated = assertUrlFn === assertPublicHttpUrl && typeof lookupFn === 'function'
+          ? await assertPublicHttpUrl(currentUrl, { lookupFn })
+          : await assertUrlFn(currentUrl)
+      } catch (e) {
+        const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
+        throw new TypeError(`${errorPrefix}：${msg}`)
+      }
+      const urlObj = validated instanceof URL ? validated : new URL(String(validated))
+      const agent = createPinnedAgent(validated)
+
+      const { res } = await sendPinnedNodeHttpHop({
+        urlObj,
+        method: currentMethod,
+        headers: currentHeaders,
+        bodyBuf: currentBodyBuf,
+        agent,
+        timeoutMs,
+        signal,
+        onTrackAbort,
+      })
+
+      const status = Number(res.statusCode) || 200
+      const statusText = String(res.statusMessage || '')
+      const isRedirect = REDIRECT_STATUSES.has(status)
+
+      if (isRedirect && requestedRedirect === 'error') {
+        res.resume()
+        res.destroy()
+        throw new TypeError('音源脚本请求被禁止重定向 (redirect: error)')
+      }
+
+      if (isRedirect && requestedRedirect === 'follow') {
+        const loc = res.headers?.location
+        if (loc) {
+          // 立即销毁并释放中间 3xx 响应体与底层流，防止连接与内存泄漏
+          res.resume()
+          res.destroy()
+          if (hop >= hopsLimit) {
+            throw new TypeError('音源脚本请求重定向次数过多')
+          }
+          let nextHref
+          try {
+            nextHref = new URL(String(loc), urlObj.href).href
+          } catch {
+            throw new TypeError('音源脚本重定向地址无效')
+          }
+          try {
+            if (new URL(nextHref).origin !== urlObj.origin) {
+              currentHeaders.delete('authorization')
+              currentHeaders.delete('cookie')
+              currentHeaders.delete('proxy-authorization')
+              currentHeaders.delete('host')
+            }
+          } catch {
+            currentHeaders.delete('authorization')
+            currentHeaders.delete('cookie')
+            currentHeaders.delete('proxy-authorization')
+            currentHeaders.delete('host')
+          }
+          if (
+            (status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
+            || ((status === 301 || status === 302) && currentMethod === 'POST')
+          ) {
+            currentMethod = 'GET'
+            currentBodyBuf = null
+            stripBodyHeadersWeb(currentHeaders)
+          }
+          currentUrl = nextHref
+          continue
+        }
+      }
+
+      const respHeaders = nodeHeadersToWebHeaders(res.headers)
+      const noBody = currentMethod === 'HEAD' || NULL_BODY_STATUSES.has(status)
+      let webBody = null
+      if (noBody) {
+        res.resume()
+        res.destroy()
+      } else {
+        const enc = respHeaders.get('content-encoding')
+        const bodyStream = buildDecompressedStream(res, enc)
+        if (bodyStream !== res) {
+          respHeaders.delete('content-encoding')
+          respHeaders.delete('content-length')
+        }
+        if (signal) {
+          const onBodyAbort = () => {
+            const abortErr = createAbortError(signal)
+            try { bodyStream.destroy(abortErr) } catch {}
+            try { res.destroy(abortErr) } catch {}
+          }
+          if (signal.aborted) {
+            onBodyAbort()
+            throw createAbortError(signal)
+          }
+          signal.addEventListener('abort', onBodyAbort, { once: true })
+          bodyStream.once('close', () => {
+            try { signal.removeEventListener('abort', onBodyAbort) } catch {}
+          })
+        }
+        webBody = Readable.toWeb(bodyStream)
+      }
+
+      const response = new Response(webBody, {
+        status,
+        statusText,
+        headers: respHeaders,
+      })
+      Object.defineProperty(response, 'url', { value: urlObj.href, enumerable: true })
+      Object.defineProperty(response, 'redirected', { value: hop > 0, enumerable: true })
+      return response
+    }
+    throw new TypeError('音源脚本请求重定向次数过多')
+  }
 }
