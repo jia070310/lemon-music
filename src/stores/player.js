@@ -1110,6 +1110,8 @@ let autoAdvanceInFlight = false
 let pendingBackgroundAutoplayResume = false
 /** 漫游：下一曲已切上但自动播放被拦时，推迟到真正开播后再移除已播曲 */
 let pendingRoamFinishedKey = ''
+/** 假 ended（时长低估）续播次数，防止死循环 */
+let falseEndedRecoverCount = 0
 
 function isDocumentHidden() {
   try {
@@ -2617,6 +2619,41 @@ function bindAudioElementEvents(el) {
     if (audio !== el || dlnaCastingUdn.value) return
     // 静音解锁片结束绝不能切歌 / 重播
     if (isSilentUnlockPlayback(el)) return
+    // 假 ended：标称时长偏短但缓冲/元数据明显还有尾巴 → 续播，勿当成曲终
+    try {
+      const t = Number(el.currentTime) || 0
+      const extent = resolveMediaExtentSec(el)
+      const meta = resolveTrackDurationSec(currentPlaying.value)
+      const more = Math.max(extent, meta)
+      if (
+        more > t + 1.25
+        && !endedHandling
+        && !loadingPlay.value
+        && falseEndedRecoverCount < 2
+      ) {
+        falseEndedRecoverCount += 1
+        const resumeAt = Math.max(0, t - 0.05)
+        duration.value = Math.max(Number(duration.value) || 0, more, t + 2)
+        suppressAudioFocusPause += 1
+        try {
+          el.currentTime = resumeAt
+          const p = el.play()
+          if (p && typeof p.then === 'function') {
+            p.then(() => {
+              isPaused.value = false
+              endPlaybackBuffer()
+            }).catch(() => {})
+          } else {
+            isPaused.value = false
+          }
+          return
+        } catch {
+          // 续播失败再走正常切歌
+        } finally {
+          suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
+        }
+      }
+    } catch {}
     if (getPodcastEpisodeId(currentPlaying.value)) flushPodcastProgress({ completed: true })
     onTrackEnded()
   })
@@ -4473,9 +4510,15 @@ function ensureCastDuration(track, extraSec = 0) {
   return best
 }
 
+/**
+ * 进度条总时长（对齐 lxserver）：
+ * 有限的 audio/同步后的 duration 为准；仅在媒体尚未给出时长时用曲目元数据占位。
+ * 不再与 meta Math.max，避免错误元数据把进度条总时长带偏。
+ */
 export const displayDuration = computed(() => {
-  if (duration.value && isFinite(duration.value) && duration.value > 0) return duration.value
-  return resolveTrackDurationSec(currentPlaying.value)
+  const d = Number(duration.value)
+  if (Number.isFinite(d) && d > 0) return d
+  return resolveTrackDurationSec(currentPlaying.value) || 0
 })
 
 /** 进度条用：已缓冲比例 0–1 */
@@ -4603,27 +4646,43 @@ function startNetworkPlaybackAhead(authedUrl, { quality = '', localDirectRemote 
 }
 
 function parseIntervalToSeconds(interval) {
-  if (interval == null || interval === '') return 0
-  if (typeof interval === 'number' && isFinite(interval)) return interval
-  const str = String(interval).trim()
-  if (!str) return 0
-  if (/^\d+(\.\d+)?$/.test(str)) return Math.max(0, Math.round(Number(str)))
-  const parts = str.split(':').map(Number)
-  if (parts.length === 2 && parts.every(n => !isNaN(n))) {
-    return parts[0] * 60 + parts[1]
-  }
-  if (parts.length === 3 && parts.every(n => !isNaN(n))) {
-    return parts[0] * 3600 + parts[1] * 60 + parts[2]
-  }
-  const n = parseFloat(str)
-  return isNaN(n) ? 0 : n
+  // 与试听检测同源：兼容 mm:ss、纯秒、以及 >10000 的毫秒值
+  return parseClipDuration(interval)
 }
 
+function readSeekableEndSec(el = audio) {
+  if (!el) return 0
+  try {
+    const ranges = el.seekable
+    if (!ranges || ranges.length === 0) return 0
+    return Number(ranges.end(ranges.length - 1)) || 0
+  } catch {
+    return 0
+  }
+}
+
+/** 媒体真实可播范围（秒）：duration / seekable / buffered 取最大可信值 */
+function resolveMediaExtentSec(el = audio) {
+  if (!el) return 0
+  const dur = Number(el.duration)
+  const mediaDur = (Number.isFinite(dur) && dur > 0 && dur < 86400) ? dur : 0
+  const seekEnd = readSeekableEndSec(el)
+  const bufEnd = readBufferedEndSec(el)
+  const extent = Math.max(mediaDur, seekEnd > 1 ? seekEnd : 0, bufEnd > 1 ? bufEnd : 0)
+  return (extent > 0 && extent < 86400) ? extent : mediaDur
+}
+
+/**
+ * 与 lxserver public/music/app.js timeupdate 一致：
+ * 进度总时长 = 有限的 audio.duration；媒体未给出前才保留元数据占位。
+ */
 function syncDurationFromAudio() {
   if (!audio) return
-  const d = audio.duration
-  if (!(d && isFinite(d) && d > 0 && d < 86400)) return
-  // 投屏播客：优先保留 RSS/元数据曲长，避免流式 audio 短暂错误时长盖掉总时间
+  const raw = Number(audio.duration)
+  // Infinity / NaN（直播、部分流式未就绪）：不要覆盖已有占位
+  if (!Number.isFinite(raw) || raw <= 0 || raw >= 86400) return
+
+  // 投屏播客：流式 audio 可能短暂报错时长，优先 RSS 元数据
   if (dlnaCastingUdn.value && getPodcastEpisodeId(currentPlaying.value)) {
     const meta = resolveTrackDurationSec(currentPlaying.value)
     if (meta > 1) {
@@ -4631,7 +4690,16 @@ function syncDurationFromAudio() {
       return
     }
   }
-  duration.value = d
+
+  // VBR/边下边播：duration 常会变长，允许上修；短暂偏短错报则忽略（已开播且缩水明显）
+  const prev = Number(duration.value) || 0
+  const t = Number(audio.currentTime) || 0
+  if (prev > 8 && raw + 1.5 < prev && t > 5) {
+    const extent = resolveMediaExtentSec(audio)
+    // 可播范围仍支撑旧值 → 视为错报，不把进度条总时长砍短
+    if (extent >= prev - 0.5) return
+  }
+  duration.value = raw
 }
 
 function applyDurationFallback(item, { force = false } = {}) {
@@ -5123,22 +5191,14 @@ function resolveNextIndex(fromAuto = false) {
 }
 
 /**
- * 曲终前主动切下一曲（缩小 ended 空窗）。
- * 黑屏绝不要提早切：playTrackAt 会先 pause/mute，取链又要数秒，听感就是「差几秒没播完」+ 下一曲 UI 已亮却无声。
- * 黑屏只预取链接，等原生 ended；仅在极近终点（ended 丢失兜底）才切。
+ * 曾用于曲终前提前切歌；时长低估时会「时间先走完、歌还没唱完」就被切走。
+ * 现改为：只校正显示时长，真正切歌交给 audio 的 ended 事件。
  */
 function maybeAdvanceNearEnd() {
-  if (endedHandling || autoAdvanceInFlight || dlnaCastingUdn.value) return
-  if (isPaused.value || !audio || audio.paused || playMode.value === 'single') return
-  if (loadingPlay.value || isSilentUnlockPlayback(audio)) return
-  const dur = Number(audio.duration) || Number(duration.value) || 0
-  const t = Number(audio.currentTime) || 0
-  if (!(dur > 3) || !Number.isFinite(t)) return
-  const remain = dur - t
-  if (remain < -0.5) return
-  const threshold = isDocumentHidden() ? 0.08 : 0.28
-  if (remain > threshold) return
-  onTrackEnded()
+  if (!audio || isSilentUnlockPlayback(audio) || dlnaCastingUdn.value) return
+  if (audio.paused || audio.ended || isPaused.value) return
+  // 仍在播就只抬高总时长，绝不按偏短 duration 触发 onTrackEnded
+  syncDurationFromAudio()
 }
 
 /** 临近曲终时预取下一曲播放链，缩短 ended→play 空窗（黑屏连播关键） */
@@ -5149,7 +5209,12 @@ function maybePrefetchNextPlayUrl() {
   if (playMode.value === 'single') return
   if (loadingPlay.value || endedHandling) return
 
-  const dur = Number(audio.duration) || Number(duration.value) || 0
+  // 预取可用显示时长；切歌判定仍只信 media duration（见 maybeAdvanceNearEnd）
+  const dur = Math.max(
+    Number.isFinite(Number(audio.duration)) ? Number(audio.duration) : 0,
+    Number(duration.value) || 0,
+    resolveMediaExtentSec(audio),
+  )
   const t = Number(audio.currentTime) || 0
   // 黑屏/手机：更早预取（末尾约 2 分钟），前台仍约 50s
   const prefetchWindowSec = (isDocumentHidden() || isTouchMobileDevice()) ? 120 : 50
@@ -7553,6 +7618,7 @@ export async function playTrackAt(index, {
   // 尽早作废 pointerdown 静音 WAV 解锁，并标 loading，避免 finishUnlock 清掉真实 src
   const intent = ++playIntentToken
   nextUrlPrefetchKey = ''
+  falseEndedRecoverCount = 0
   loadingPlay.value = item.id
   beginPlaybackBuffer()
 
@@ -7599,9 +7665,10 @@ export async function playTrackAt(index, {
   }
 
   // 切歌立刻清进度条：取链是异步的，否则会长时间停在上一曲末尾
+  // 时长走 resolveTrackDurationSec（兼容 mm:ss / 毫秒），勿用 Number() 把 "03:45" 变成 NaN
   if (!(resumeTime > 0)) {
     currentTime.value = 0
-    duration.value = Number(enrichedItem.duration) || 0
+    duration.value = resolveTrackDurationSec(enrichedItem) || 0
     bufferedEnd.value = 0
   }
 
@@ -8691,9 +8758,49 @@ export function seekTo(time) {
 function clampSeekTime(time) {
   const t = Number(time)
   if (!Number.isFinite(t) || t < 0) return 0
-  const max = Number(duration.value) || Number(audio?.duration) || 0
-  if (max > 0.25) return Math.min(Math.max(0, t), Math.max(0, max - 0.05))
+  // 优先元素真实时长，与进度条总时长源一致
+  const media = Number(audio?.duration)
+  const max = (Number.isFinite(media) && media > 0)
+    ? media
+    : (Number(duration.value) || 0)
+  // 贴尾 0.05s 极易落到「有进度无样本」的静音区；自然连播到此处却有声
+  const tailPad = max > 8 ? 0.4 : 0.15
+  if (max > 0.25) return Math.min(Math.max(0, t), Math.max(0, max - tailPad))
   return Math.max(0, t)
+}
+
+/** 目标时刻是否已有足够缓冲（贴尾需留一点余量，否则解码不出声） */
+function seekTargetHasBuffer(el, target, slack = 0.4) {
+  if (!el) return false
+  try {
+    const ranges = el.buffered
+    if (!ranges || ranges.length === 0) return false
+    for (let i = 0; i < ranges.length; i++) {
+      const start = ranges.start(i)
+      const end = ranges.end(i)
+      if (target >= start - 0.05 && target <= end - slack) return true
+    }
+  } catch {}
+  return false
+}
+
+/**
+ * 贴尾 / 未缓冲 seek：退到已缓冲末尾内侧，避免「进度空跑、没有声音」。
+ */
+function adjustSeekTargetForBuffer(el, wanted) {
+  let t = clampSeekTime(wanted)
+  if (!el) return t
+  const media = Number(el.duration)
+  const max = (Number.isFinite(media) && media > 0) ? media : (Number(duration.value) || 0)
+  const nearTail = max > 3 && t >= max - 3.5
+  if (!nearTail) return t
+  if (seekTargetHasBuffer(el, t, 0.35)) return t
+  const bufEnd = readBufferedEndSec(el)
+  if (bufEnd > 1.5 && bufEnd < t + 0.1) {
+    return clampSeekTime(Math.max(0, bufEnd - 0.4))
+  }
+  // 缓冲信息不可用时，贴尾再往前留解码余量
+  return clampSeekTime(Math.max(0, t - 1.25))
 }
 
 /** 拖动预览：只更新进度/歌词 UI，不改 audio（避免手机拖条狂发 Range 导致解码失败） */
@@ -8732,6 +8839,44 @@ function waitForSeekSettle(el, target, timeoutMs = 1400) {
   })
 }
 
+/** seeked 后常尚无解码帧：等到 canplay / HAVE_FUTURE_DATA 再 play，否则会无声空跑 */
+function waitForSeekAudible(el, timeoutMs = 1800) {
+  return new Promise((resolve) => {
+    if (!el) {
+      resolve('missing')
+      return
+    }
+    if (!el.error && el.readyState >= 3) {
+      resolve('ready')
+      return
+    }
+    let done = false
+    const finish = (reason) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      el.removeEventListener('canplay', onReady)
+      el.removeEventListener('canplaythrough', onReady)
+      el.removeEventListener('playing', onReady)
+      el.removeEventListener('loadeddata', onReady)
+      el.removeEventListener('error', onErr)
+      resolve(reason)
+    }
+    const onReady = () => {
+      if (el.readyState >= 2) finish('ready')
+    }
+    const onErr = () => finish('error')
+    const timer = setTimeout(() => {
+      finish(el.readyState >= 2 ? 'soft' : 'timeout')
+    }, timeoutMs)
+    el.addEventListener('canplay', onReady)
+    el.addEventListener('canplaythrough', onReady)
+    el.addEventListener('playing', onReady)
+    el.addEventListener('loadeddata', onReady)
+    el.addEventListener('error', onErr, { once: true })
+  })
+}
+
 async function recoverSeekPlayback(resumeTime, token) {
   if (token !== seekRecoverToken) return
   const playing = currentPlaying.value
@@ -8766,16 +8911,23 @@ async function recoverSeekPlayback(resumeTime, token) {
 export async function commitSeek(time) {
   uiScrubbing = false
   if (isLiveRadioPlaying()) return
-  const t = clampSeekTime(time)
+  if (!audio || !hasMediaSrc) {
+    const t0 = clampSeekTime(time)
+    currentTime.value = t0
+    updateActiveLyric(t0)
+    return
+  }
+
+  // 贴尾且未缓冲：先退到有数据的位置，避免「时间走完却没声音」
+  let t = adjustSeekTargetForBuffer(audio, time)
   currentTime.value = t
   updateActiveLyric(t)
-  if (!audio || !hasMediaSrc) return
 
   const token = ++seekRecoverToken
   seekInProgress = true
   // UI 仍显示播放时，即使 audio 已因缓冲假暂停，也要在 seek 后续播
-  // （这正是用户「点进度条又能继续」的路径）
   const wantPlay = !isPaused.value
+  beginPlaybackBuffer()
 
   try {
     audio.currentTime = t
@@ -8787,19 +8939,65 @@ export async function commitSeek(time) {
 
   const settle = await waitForSeekSettle(audio, t)
   if (token !== seekRecoverToken) return
-  seekInProgress = false
 
   if (settle === 'error' || audio?.error) {
+    seekInProgress = false
     await recoverSeekPlayback(t, token)
     return
   }
 
-  if (wantPlay && audio && audio.paused && !isPaused.value && !audio.error) {
-    try { await audio.play() } catch {}
+  // seeked ≠ 已有可播样本；贴尾空跑无声多半卡在这里
+  let audible = await waitForSeekAudible(audio, 1800)
+  if (token !== seekRecoverToken) return
+
+  if (audible === 'error' || audio?.error) {
+    seekInProgress = false
+    await recoverSeekPlayback(t, token)
+    return
   }
-  if (wantPlay && !isPaused.value) {
-    noteMidStallProgress(audio?.currentTime || t)
-    armMidStallWatch({ resetClock: true })
+
+  // 贴尾仍无足够未来数据：再往前退 1.5s 轻量重试（比整曲重建轻）
+  {
+    const media = Number(audio.duration)
+    const max = (Number.isFinite(media) && media > 0) ? media : (Number(duration.value) || 0)
+    if (wantPlay && max > 5 && t >= max - 3.2 && audio.readyState < 3) {
+      const retryAt = clampSeekTime(Math.max(0, t - 1.5))
+      if (retryAt + 0.25 < t) {
+        t = retryAt
+        currentTime.value = t
+        updateActiveLyric(t)
+        try { audio.currentTime = t } catch {}
+        await waitForSeekSettle(audio, t, 1000)
+        if (token !== seekRecoverToken) return
+        audible = await waitForSeekAudible(audio, 1200)
+        if (token !== seekRecoverToken) return
+        if (audible === 'error' || audio?.error) {
+          seekInProgress = false
+          await recoverSeekPlayback(t, token)
+          return
+        }
+      }
+    }
+  }
+
+  seekInProgress = false
+
+  if (wantPlay && audio && !audio.error && !isPaused.value) {
+    try {
+      if (!shouldAvoidWebAudio()) {
+        await ensureAudioContextRunning().catch(() => {})
+      }
+      if (audio.paused) await audio.play()
+      endPlaybackBuffer()
+      isPaused.value = false
+      noteMidStallProgress(audio.currentTime || t)
+      armMidStallWatch({ resetClock: true })
+    } catch {
+      // play 被拦时保持缓冲态，交 mid-stall / 用户手势
+      beginPlaybackBuffer()
+    }
+  } else {
+    endPlaybackBuffer()
   }
 
   syncMediaSessionPlaybackState()

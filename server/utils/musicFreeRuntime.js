@@ -197,10 +197,16 @@ function typesFromItem(item) {
   return types
 }
 
-function formatInterval(sec) {
-  const n = Number(sec)
-  if (!Number.isFinite(n) || n <= 0) return ''
-  const s = Math.round(n)
+/** MusicFree 插件 duration 有的给秒、有的给毫秒；>10000 按毫秒（对齐 lx / parseDurationSeconds） */
+function durationToSeconds(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n > 10000 ? n / 1000 : n
+}
+
+function formatInterval(secOrMs) {
+  const s = Math.round(durationToSeconds(secOrMs))
+  if (s <= 0) return ''
   const m = Math.floor(s / 60)
   const r = s % 60
   return `${m}:${String(r).padStart(2, '0')}`
@@ -235,7 +241,8 @@ export function mapMusicFreeSearchItem(item, sourceKey, platformName) {
     albumName: item.album || item.title || '',
     albumId: albumId || undefined,
     interval: formatInterval(item.duration),
-    duration: item.duration || 0,
+    // 统一存秒，避免前端把毫秒当秒把进度条拉飞/或解析不一致
+    duration: durationToSeconds(item.duration) || 0,
     source: sourceKey,
     songId: id,
     songmid: id,
