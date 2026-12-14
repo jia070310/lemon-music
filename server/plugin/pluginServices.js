@@ -6,12 +6,15 @@
  * - library.read     -> probeAudioFile(userId, filePath)
  * - library.write    -> writeAudioTags(userId, filePath, meta, opts)
  * - download.enqueue -> enqueueDownload(userId, track, opts)
+ * - routes.public    -> authenticateRequest(req)（或 auth.verify）
  */
 
 import fs from 'fs'
 import path from 'path'
 import { hasCapability } from './capabilityRegistry.js'
-import { findUserById } from '../utils/auth.js'
+import { findUserById, getSession } from '../utils/auth.js'
+import { extractToken } from '../middleware/auth.js'
+import { authenticateSubsonic } from '../utils/subsonicAuth.js'
 import { getMergedSettings } from '../utils/userSettings.js'
 import {
   evaluateVerifiedQualityFloor,
@@ -684,10 +687,85 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl, probe
     }
   }
 
+  /**
+   * 校验插件公开路由上收到的宿主用户身份（支持 Web 会话与 Subsonic/OpenSubsonic API Key / Token / Password）。
+   * 仅返回脱敏身份摘要，绝不暴露用户密码、哈希或令牌。
+   */
+  function authenticateRequest(req) {
+    if (!permSet.has('routes.public') && !permSet.has('auth.verify')) {
+      throw permissionError('routes.public')
+    }
+    if (!req || typeof req !== 'object') {
+      return { ok: false, code: 400, message: '无效请求对象' }
+    }
+
+    const sessionToken = extractToken(req)
+    if (sessionToken) {
+      const session = getSession(sessionToken)
+      if (session?.user?.id) {
+        return {
+          ok: true,
+          via: 'session',
+          userId: session.user.id,
+          username: session.user.username || '',
+          role: session.user.role || 'user',
+        }
+      }
+    }
+
+    const bodyAuth = (req.body && typeof req.body === 'object' && req.body.auth && typeof req.body.auth === 'object')
+      ? req.body.auth
+      : {}
+    const body = (req.body && typeof req.body === 'object') ? req.body : {}
+    const query = (req.query && typeof req.query === 'object') ? req.query : {}
+    const headers = (req.headers && typeof req.headers === 'object') ? req.headers : {}
+
+    const headerApiKey = String(headers['x-api-key'] || headers['x-subsonic-api-key'] || '').trim()
+    const authHeader = String(headers.authorization || '').trim()
+    const bearerApiKey = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+
+    const pick = (key) => {
+      for (const src of [bodyAuth, body, query]) {
+        if (src[key] != null && String(src[key]).trim() !== '') return String(src[key])
+      }
+      return ''
+    }
+
+    const subsonicParams = {
+      apiKey: headerApiKey || pick('apiKey') || bearerApiKey,
+      u: pick('u'),
+      t: pick('t'),
+      s: pick('s'),
+      p: pick('p'),
+    }
+    // 若客户端显式提交了 u + (t/s 或 p)，忽略 Bearer 兜底以免触发 apiKey 与 u/p 冲突校验
+    if (subsonicParams.u && (subsonicParams.t || subsonicParams.s || subsonicParams.p) && !headerApiKey && !pick('apiKey')) {
+      subsonicParams.apiKey = ''
+    }
+
+    const sub = authenticateSubsonic(subsonicParams)
+    if (sub?.ok && sub.user?.id) {
+      return {
+        ok: true,
+        via: 'subsonic',
+        userId: sub.user.id,
+        username: sub.user.username || '',
+        role: sub.user.role || 'user',
+      }
+    }
+
+    return {
+      ok: false,
+      code: sub?.code || 401,
+      message: sub?.message || '未登录或凭据无效',
+    }
+  }
+
   return Object.freeze({
     checkTrackExistsInLibrary,
     probeAudioFile,
     writeAudioTags,
     enqueueDownload,
+    authenticateRequest,
   })
 }

@@ -26,7 +26,7 @@ import {
   updatePluginStoreCatalog,
 } from '../plugin/onlineCatalog.js'
 import { assertPluginId } from '../plugin/pluginPaths.js'
-import { getPluginDir, getPluginHttpRouter } from '../plugin/httpRegistry.js'
+import { getPluginDir, getPluginHttpRouter, getPluginPublicHttpRouter } from '../plugin/httpRegistry.js'
 import { formatUserError } from '../utils/userError.js'
 
 export const pluginsRouter = Router()
@@ -46,6 +46,26 @@ pluginsRouter.use('/ext/:pluginId', (req, res, next) => {
   if (!router) return res.status(404).json({ error: '插件未提供接口或未启用', code: 'PLUGIN_HTTP_MISSING' })
   return router(req, res, next)
 })
+
+/**
+ * 插件公开子路由：/api/plugins/pub/<pluginId>/...
+ * 位于全局 requireAuth 之前，供扫码互动、外链分享、Webhook 等免 Web 会话场景使用；
+ * 仅限清单声明 routes.public 且已启用的插件响应，内部可按需调用 api.services.authenticateRequest(req)。
+ */
+export function handlePluginPublicHttp(req, res, next) {
+  let id
+  try {
+    id = assertPluginId(req.params.pluginId)
+  } catch {
+    return res.status(400).json({ error: '非法插件 id', code: 'INVALID_PLUGIN_ID' })
+  }
+  const router = getPluginPublicHttpRouter(id)
+  if (!router) {
+    return res.status(404).json({ error: '插件未提供公开接口或未启用', code: 'PLUGIN_PUBLIC_HTTP_MISSING' })
+  }
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow')
+  return router(req, res, next)
+}
 
 /**
  * 插件前端静态资源：仅允许 web/ 子目录内的文件（all 插件免 Authorization 供 dynamic import；admin 插件强制校验管理员会话）。

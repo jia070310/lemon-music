@@ -7,7 +7,7 @@ import {
   registerCapabilities,
   unregisterPlugin,
 } from './capabilityRegistry.js'
-import { registerPluginHttp, rememberPluginDir } from './httpRegistry.js'
+import { registerPluginHttp, registerPluginPublicHttp, rememberPluginDir } from './httpRegistry.js'
 import { bindOnlineMedia, unbindOnlineMedia } from './onlineMediaRegistry.js'
 import { registerPluginUi } from './uiRegistry.js'
 import { subscribePluginEvent } from './eventBus.js'
@@ -244,6 +244,12 @@ export async function activatePluginDir(pluginDir, meta = {}) {
         throw Object.assign(new Error('缺少 routes 权限'), { code: 'PERMISSION_DENIED' })
       }
       registerPluginHttp(manifest.id, router, pluginDir)
+    },
+    registerPublicHttpRouter(router) {
+      if (!api.permissions.has('routes.public')) {
+        throw Object.assign(new Error('缺少 routes.public 权限'), { code: 'PERMISSION_DENIED' })
+      }
+      registerPluginPublicHttp(manifest.id, router, pluginDir)
     },
     registerUi(contribution) {
       if (!api.permissions.has('ui.routes')) {
