@@ -11,6 +11,7 @@ import axios from 'axios'
 import CryptoJS from 'crypto-js'
 import * as cheerio from 'cheerio'
 import { trackSourceAbort } from './sourceRequestScope.js'
+import { assertPublicHttpUrl, createPinnedAgent, SafeHttpUrlError } from './safeHttpUrl.js'
 
 const LEMON_QUALITYS = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master']
 
@@ -269,7 +270,7 @@ async function lyricFromPlugin(plugin, musicItem) {
   const text = lyric.rawLrc || lyric.lyric || lyric.lrc || ''
   if (typeof text === 'string' && /^https?:\/\//i.test(text.trim())) {
     try {
-      const resp = await axios.get(text.trim(), { timeout: 15000, responseType: 'text' })
+      const resp = await getSafePluginAxios().get(text.trim(), { timeout: 15000, responseType: 'text' })
       return { lyric: String(resp.data || '') }
     } catch {
       return { lyric: '' }
@@ -490,14 +491,59 @@ export function extractPluginApiError(data) {
   return ''
 }
 
+function resolveAxiosRequestUrl(config = {}) {
+  const rawUrl = String(config.url || '').trim()
+  const baseUrl = String(config.baseURL || '').trim()
+  if (/^https?:\/\//i.test(rawUrl)) return rawUrl
+  if (baseUrl && rawUrl) {
+    try {
+      return new URL(rawUrl, baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`).href
+    } catch {}
+  }
+  return rawUrl || baseUrl
+}
+
+function stripCrossOriginAxiosHeaders(headers, fromUrl, toUrl) {
+  if (!headers || typeof headers !== 'object') return headers
+  try {
+    if (new URL(fromUrl).origin === new URL(toUrl).origin) return headers
+  } catch {}
+  const plain = typeof headers.toJSON === 'function' ? headers.toJSON() : { ...headers }
+  for (const key of Object.keys(plain)) {
+    const low = key.toLowerCase()
+    if (low === 'authorization' || low === 'cookie' || low === 'proxy-authorization') {
+      delete plain[key]
+    }
+  }
+  return plain
+}
+
 function createAxiosInstance() {
+  const MAX_REDIRECTS = 5
   const instance = axios.create({
     timeout: 15000,
+    maxRedirects: 0,
     maxContentLength: 16 * 1024 * 1024,
     maxBodyLength: 16 * 1024 * 1024,
     validateStatus: () => true,
   })
-  instance.interceptors.request.use((config) => {
+  instance.interceptors.request.use(async (config) => {
+    const targetUrl = resolveAxiosRequestUrl(config)
+    let validated
+    try {
+      validated = await assertPublicHttpUrl(targetUrl)
+    } catch (e) {
+      const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
+      throw new Error(`音源脚本禁止访问该地址：${msg}`)
+    }
+    const pinnedAgent = createPinnedAgent(validated)
+    if (pinnedAgent) {
+      if (validated.protocol === 'https:') config.httpsAgent = pinnedAgent
+      else config.httpAgent = pinnedAgent
+    }
+    config.maxRedirects = 0
+    config.__lemonValidatedHref = validated.href
+
     const ctrl = new AbortController()
     config.signal = config.signal || ctrl.signal
     trackSourceAbort(() => {
@@ -505,7 +551,41 @@ function createAxiosInstance() {
     })
     return config
   })
-  instance.interceptors.response.use((response) => {
+  instance.interceptors.response.use(async (response) => {
+    const code = Number(response?.status) || 0
+    const location = response?.headers?.location
+    if (code >= 300 && code < 400 && location) {
+      const prevConfig = response.config || {}
+      const hop = Number(prevConfig.__lemonRedirectCount) || 0
+      if (hop >= MAX_REDIRECTS) {
+        return Promise.reject(new Error('音源脚本请求重定向次数过多'))
+      }
+      const prevHref = prevConfig.__lemonValidatedHref || resolveAxiosRequestUrl(prevConfig)
+      let nextHref
+      try {
+        nextHref = new URL(String(location), prevHref).href
+      } catch {
+        return Promise.reject(new Error('音源脚本重定向地址无效'))
+      }
+      const nextMethod = ((code === 301 || code === 302 || code === 303)
+        && !['get', 'head'].includes(String(prevConfig.method || 'get').toLowerCase()))
+        ? 'get'
+        : prevConfig.method
+      const nextConfig = {
+        ...prevConfig,
+        url: nextHref,
+        baseURL: undefined,
+        method: nextMethod,
+        data: nextMethod === 'get' && prevConfig.method !== 'get' ? undefined : prevConfig.data,
+        params: undefined,
+        headers: stripCrossOriginAxiosHeaders(prevConfig.headers, prevHref, nextHref),
+        httpAgent: undefined,
+        httpsAgent: undefined,
+        __lemonRedirectCount: hop + 1,
+      }
+      return instance.request(nextConfig)
+    }
+
     const errMsg = extractPluginApiError(response?.data)
     if (errMsg) {
       const err = new Error(errMsg)
@@ -515,6 +595,12 @@ function createAxiosInstance() {
     return response
   })
   return instance
+}
+
+let sharedSafePluginAxios = null
+function getSafePluginAxios() {
+  if (!sharedSafePluginAxios) sharedSafePluginAxios = createAxiosInstance()
+  return sharedSafePluginAxios
 }
 
 export function createPluginEnv(initialVariables = {}) {

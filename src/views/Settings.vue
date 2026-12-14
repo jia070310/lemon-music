@@ -1311,11 +1311,11 @@
         </div>
         <div v-if="isAdminUser" class="source-trust-box">
           <p class="source-trust-warn">
-            第三方音源脚本与柠檬音乐运行在同一进程内（Node <code>vm</code> 不是安全沙箱）。恶意脚本可能访问本机资源或发起网络请求。请只导入你信任的来源。
+            <strong>安全警示：</strong>自定义音源脚本以<strong>管理员受信任代码</strong>在宿主进程内运行（Node <code>vm</code> 不是安全隔离沙箱）。恶意或来历不明的脚本可能绕过 JS 边界并危害本机数据安全；尽管宿主已收窄注入面并对内置网络出口启用公网 SSRF 校验，仍<strong>切勿导入来源不可信的脚本</strong>。
           </p>
           <label class="source-trust-check">
             <input v-model="sourceImportTrusted" type="checkbox" />
-            <span>我确认脚本来自可信来源，并知悉导入后与本机同权运行</span>
+            <span>我已核验脚本来源可信，并明确知悉自定义音源以管理员受信任代码同进程运行</span>
           </label>
         </div>
         <div class="import-area" v-if="isAdminUser && importMode === 'file'">

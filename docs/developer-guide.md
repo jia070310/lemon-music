@@ -21,7 +21,7 @@
 | 后端 | Node.js 20+、Express 5、ws | ESM 模块，单进程常驻，WebSocket 实时推送 |
 | 数据层 | better-sqlite3 | WAL 模式，单文件 `lx-music.db` |
 | 标签处理 | node-id3、music-metadata | MP3(ID3v2)/FLAC 读写 + 自实现 WAV/APE 写入 |
-| 音源沙箱 | vm（Node 内置）+ needle | 落雪脚本经 vm 沙箱隔离运行 |
+| 音源运行时 | vm（Node 内置）+ needle / axios | 受信任自定义音源脚本运行环境（非安全隔离沙箱，仅管理员可导入） |
 | 部署 | FPK 打包（PowerShell） | 依赖应用中心 Node.js v22，x86/ARM 双架构 |
 
 ## 3. 目录结构
@@ -81,6 +81,12 @@ lemon-muisc/
 - 音频流 URL 由 `appendStreamToken` 签发（优先 ticket）
 - 角色：`admin`（用户/路径管理）、`user`（普通用户）
 - 对接文档：[open-api.md](./open-api.md) · 交互：`/api/docs` · 规格：[`openapi.yaml`](./openapi.yaml)
+
+### 音源脚本信任模型与安全边界
+
+- **非安全沙箱声明**：Node.js 内置 `vm` 仅用于兼容与环境封装，**并非安全隔离沙箱**。导入的自定义音源脚本（落雪 LX / 澜音 CeruMusic / MusicFree）以**管理员受信任代码**运行于宿主同一进程内，切勿导入来源不明的脚本。
+- **权限与导入确认**：音源脚本导入、更新、删除、导出及备份恢复均严格限制为 `admin` 角色（`requireAdmin`），导入接口额外要求显式信任确认（`confirmTrusted` / `X-Lemon-Source-Trusted`）。
+- **最小化注入面与出口约束**：沙箱采用独立 `vm` realm 内建与只读最小 `process` 壳，`require` 仅开放白名单纯计算/解析模块（不暴露 `fs` / `child_process` / `net` 等）；`lx.request`、`cerumusic.request`、`axios` 与 `fetch` 均统一执行公网 SSRF 校验（含 IPv4/IPv6 保留段拦截、受控逐跳重定向及 Pinned DNS 绑定），降低脚本侧误触或滥用内网风险。
 
 ## 5. 前端设计
 

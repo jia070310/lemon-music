@@ -57,7 +57,7 @@ import { buildMusicCdnHeaders } from '../utils/musicCdnHeaders.js'
 import { formatUserError } from '../utils/userError.js'
 import { buildSourceFallbackOffer } from '../utils/sourceFallback.js'
 import { extractMusicUrl } from '../utils/sourceResult.js'
-import { assertPublicHttpUrl, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
+import { assertPublicHttpUrl, createPinnedAgent, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
 import { notifyLibraryChanged, notifyLibraryRemoved } from '../utils/libraryNotify.js'
 import { scanBatchAndCache, removeCachePaths } from '../utils/libraryCache.js'
 import { bumpLibraryIndexRevision } from '../utils/libraryIndexState.js'
@@ -1528,7 +1528,11 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
     })
   }
 
-  let currentUrl = await assertSafeDownloadUrl(url, { assertUrlFn })
+  let validatedObj = null
+  let currentUrl = await assertSafeDownloadUrl(url, {
+    assertUrlFn,
+    onValidated: (v) => { validatedObj = v },
+  })
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     if (abort?.signal?.aborted || downloadQueueShuttingDown) {
@@ -1536,6 +1540,8 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
     }
 
     const headers = buildMusicCdnHeaders(source, existing > 0 ? { Range: `bytes=${existing}-` } : {})
+    const pinnedAgent = createPinnedAgent(validatedObj)
+    const pinnedLookup = pinnedAgent?.options?.lookup
     const stream = needlePkg.get(currentUrl, {
       follow_max: 0,
       signal: abort.signal,
@@ -1544,6 +1550,8 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
       // 0 = 不限制总传输时长（避免母带下到一半被 read timeout 掐断后从头重下）
       read_timeout: 0,
       headers,
+      ...(pinnedAgent ? { agent: pinnedAgent } : {}),
+      ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
     })
 
     let writer = null
@@ -1881,7 +1889,11 @@ export async function streamToFile(url, partPath, taskId, abort, quality = '', s
       })
 
       if (hopResult?.redirectedTo) {
-        currentUrl = await assertSafeDownloadUrl(hopResult.redirectedTo, { assertUrlFn })
+        validatedObj = null
+        currentUrl = await assertSafeDownloadUrl(hopResult.redirectedTo, {
+          assertUrlFn,
+          onValidated: (v) => { validatedObj = v },
+        })
         continue
       }
       return

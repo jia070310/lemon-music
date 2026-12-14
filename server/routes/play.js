@@ -30,7 +30,7 @@ import { buildSourceFallbackOffer, buildSourceInfoPayload, getSourceFallbackMode
 import { extractMusicUrl } from '../utils/sourceResult.js'
 import { appendStreamToken } from '../utils/streamAuth.js'
 import { clampTicketTtl, createStreamTicket, ticketClaimsFromStreamUrl } from '../utils/streamTicket.js'
-import { assertPublicHttpUrl, isLikelyPublicHttpUrl, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
+import { assertPublicHttpUrl, createPinnedAgent, isLikelyPublicHttpUrl, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
 import { resolvePathByTrackId } from '../utils/libraryCache.js'
 import { ensureApePlayWav } from '../utils/apePlay.js'
 import { buildMusicCdnHeaders } from '../utils/musicCdnHeaders.js'
@@ -881,8 +881,10 @@ async function castAudioHandler(req, res) {
       return res.status(404).json({ error: '远程音频不可用' })
     }
     let remote = remoteRaw
+    let validatedRemote = null
     try {
-      remote = (await assertPlayRemoteUrl(remoteRaw)).href
+      validatedRemote = await assertPlayRemoteUrl(remoteRaw)
+      remote = validatedRemote.href
     } catch {
       return res.status(400).json({ error: '远程音频地址不安全' })
     }
@@ -936,6 +938,8 @@ async function castAudioHandler(req, res) {
       activePlayProxies = Math.max(0, activePlayProxies - 1)
     }
     const headers = buildMusicCdnHeaders(slot.source || '', req.headers.range ? { Range: req.headers.range } : {})
+    const pinnedAgent = createPinnedAgent(validatedRemote)
+    const pinnedLookup = pinnedAgent?.options?.lookup
     const upstream = needle.get(remote, {
       follow_max: 0,
       headers,
@@ -943,6 +947,8 @@ async function castAudioHandler(req, res) {
       open_timeout: PLAY_PROXY_OPEN_TIMEOUT_MS,
       response_timeout: PLAY_PROXY_RESPONSE_TIMEOUT_MS,
       read_timeout: PLAY_PROXY_READ_TIMEOUT_MS,
+      ...(pinnedAgent ? { agent: pinnedAgent } : {}),
+      ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
     })
     const abortUpstream = () => {
       try { upstream.request?.abort?.() } catch {}
@@ -1024,11 +1030,12 @@ const NON_AUDIO_CONTENT_TYPE_RE = /^(text\/html|text\/plain|application\/json|ap
 /**
  * 仅探测单跳响应头（收到 header 即 abort，零响应体缓冲），避免对忽略 Range 的 CDN 整曲缓冲进内存。
  */
-function probePlayRedirectHeader(targetUrl, headers = {}, { signal } = {}) {
+function probePlayRedirectHeader(targetUrl, headers = {}, { signal, agent } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       return reject(Object.assign(new Error('ABORTED'), { code: 'ABORTED' }))
     }
+    const lookup = agent?.options?.lookup
     const probeStream = needle.get(targetUrl, {
       follow_max: 0,
       headers: {
@@ -1039,6 +1046,8 @@ function probePlayRedirectHeader(targetUrl, headers = {}, { signal } = {}) {
       open_timeout: Math.min(PLAY_PROXY_OPEN_TIMEOUT_MS, 5000),
       response_timeout: Math.min(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 8000),
       read_timeout: 8000,
+      ...(agent ? { agent } : {}),
+      ...(lookup ? { lookup } : {}),
     })
     let settled = false
     const destroyProbe = () => {
@@ -1086,15 +1095,19 @@ export async function resolvePlayProxyRedirects(startUrl, headers = {}, opts = {
     signal,
     assertUrlFn = assertPlayRemoteUrl,
     probeHeaderFn = probePlayRedirectHeader,
+    onValidated,
   } = opts
-  let current = (await assertUrlFn(startUrl)).href
+  let validated = await assertUrlFn(startUrl)
+  if (typeof onValidated === 'function') onValidated(validated)
+  let current = typeof validated === 'string' ? validated : validated.href
   for (let hop = 0; hop < PLAY_PROXY_MAX_REDIRECTS; hop += 1) {
     if (signal?.aborted) {
       throw Object.assign(new Error('ABORTED'), { code: 'ABORTED' })
     }
     let res
     try {
-      res = await probeHeaderFn(current, headers, { signal })
+      const hopAgent = createPinnedAgent(validated)
+      res = await probeHeaderFn(current, headers, { signal, agent: hopAgent })
     } catch (e) {
       if (e?.code === 'ABORTED' || signal?.aborted) throw e
       break
@@ -1110,7 +1123,9 @@ export async function resolvePlayProxyRedirects(startUrl, headers = {}, opts = {
         break
       }
       // 跳转落点若命中私网/回环/元数据地址，直接抛出 SafeHttpUrlError 阻断并返回 400
-      current = (await assertUrlFn(nextRaw)).href
+      validated = await assertUrlFn(nextRaw)
+      if (typeof onValidated === 'function') onValidated(validated)
+      current = typeof validated === 'string' ? validated : validated.href
       continue
     }
     break
@@ -1165,8 +1180,10 @@ export function createPlayProxyHandler(deps = {}) {
     }
 
     let validatedUrl = url
+    let validatedObj = null
     try {
-      validatedUrl = (await assertUrlFn(url)).href
+      validatedObj = await assertUrlFn(url)
+      validatedUrl = typeof validatedObj === 'string' ? validatedObj : validatedObj.href
     } catch (e) {
       return res.status(e.status || 400).json({ error: e.message || '无效播放链接', code: e.code })
     }
@@ -1224,6 +1241,7 @@ export function createPlayProxyHandler(deps = {}) {
         validatedUrl = await resolveRedirectsFn(validatedUrl, probeHeaders, {
           signal: redirectAbort.signal,
           assertUrlFn,
+          onValidated: (v) => { validatedObj = v },
         })
       } catch (e) {
         if (e?.code === 'ABORTED' || aborted || req.destroyed || res.destroyed || res.writableEnded) {
@@ -1255,6 +1273,9 @@ export function createPlayProxyHandler(deps = {}) {
 
     // 直播：首包更慢常见，拉长开连/响应超时；read_timeout 仍为 0（无限流）
     // follow_max:0 — 禁止自动跳转到未校验的内网地址（SSRF）
+    // 固定绑定刚校验通过的公网 IP（Pinned Agent），消除 DNS Rebinding 窗口
+    const pinnedAgent = createPinnedAgent(validatedObj)
+    const pinnedLookup = pinnedAgent?.options?.lookup
     try {
       upstream = getStreamFn(validatedUrl, {
         follow_max: 0,
@@ -1263,6 +1284,8 @@ export function createPlayProxyHandler(deps = {}) {
         open_timeout: isLiveRadio ? Math.max(PLAY_PROXY_OPEN_TIMEOUT_MS, 15000) : PLAY_PROXY_OPEN_TIMEOUT_MS,
         response_timeout: isLiveRadio ? Math.max(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 25000) : PLAY_PROXY_RESPONSE_TIMEOUT_MS,
         read_timeout: PLAY_PROXY_READ_TIMEOUT_MS,
+        ...(pinnedAgent ? { agent: pinnedAgent } : {}),
+        ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
       })
     } catch (err) {
       failProxy(502, formatUserError(err, isLiveRadio ? '电台流传输失败' : '音频流传输失败'))

@@ -7,7 +7,7 @@
 import vm from 'vm'
 import needle from 'needle'
 import { getDB } from './db.js'
-import { assertPublicHttpUrl, SafeHttpUrlError } from './utils/safeHttpUrl.js'
+import { assertPublicHttpUrl, createPinnedAgent, SafeHttpUrlError } from './utils/safeHttpUrl.js'
 import { abortTrackedSourceRequests, runWithSourceAborts, trackSourceAbort } from './utils/sourceRequestScope.js'
 import { parseScriptMeta } from './utils/parseScriptMeta.js'
 import {
@@ -284,25 +284,81 @@ export async function loadSource(id, script) {
       ? globalThis.btoa.bind(globalThis)
       : (s) => Buffer.from(String(s), 'binary').toString('base64')
 
-    /** 沙箱 fetch：拒绝私网/本机，降低恶意脚本 SSRF（仍非完整隔离） */
+    /** 沙箱 fetch：逐跳校验公网地址，拒绝私网/本机/重定向逃逸（仍非完整隔离） */
     const hostFetch = globalThis.fetch?.bind(globalThis)
     const sandboxFetch = hostFetch
       ? async (input, init) => {
         const raw = typeof input === 'string'
           ? input
           : (input?.url || String(input || ''))
-        try {
-          await assertPublicHttpUrl(raw)
-        } catch (e) {
-          const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
-          throw new TypeError(`音源脚本禁止访问该地址：${msg}`)
+        const requestedRedirect = init?.redirect || (typeof input === 'object' && input?.redirect) || 'follow'
+        const maxHops = requestedRedirect === 'follow' ? 5 : 0
+        let currentUrl = raw
+        let currentInit = init ? { ...init } : {}
+
+        for (let hop = 0; hop <= maxHops; hop++) {
+          let validated
+          try {
+            validated = await assertPublicHttpUrl(currentUrl)
+          } catch (e) {
+            const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
+            throw new TypeError(`音源脚本禁止访问该地址：${msg}`)
+          }
+          const fetchOpts = {
+            ...currentInit,
+            redirect: requestedRedirect === 'error' ? 'error' : 'manual',
+          }
+          const resp = hop === 0 && typeof input !== 'string'
+            ? await hostFetch(input, fetchOpts)
+            : await hostFetch(validated.href, fetchOpts)
+
+          const status = Number(resp?.status) || 0
+          if (requestedRedirect === 'follow' && status >= 300 && status < 400) {
+            const loc = resp.headers?.get?.('location')
+            if (!loc) return resp
+            if (hop >= maxHops) throw new TypeError('音源脚本请求重定向次数过多')
+            let nextHref
+            try {
+              nextHref = new URL(loc, validated.href).href
+            } catch {
+              throw new TypeError('音源脚本重定向地址无效')
+            }
+            const nextHeaders = new Headers(currentInit.headers || undefined)
+            try {
+              if (new URL(nextHref).origin !== validated.origin) {
+                nextHeaders.delete('authorization')
+                nextHeaders.delete('cookie')
+                nextHeaders.delete('proxy-authorization')
+              }
+            } catch {}
+            const method = String(currentInit.method || 'GET').toUpperCase()
+            const dropBody = (status === 301 || status === 302 || status === 303) && method !== 'GET' && method !== 'HEAD'
+            currentUrl = nextHref
+            currentInit = {
+              ...currentInit,
+              headers: nextHeaders,
+              ...(dropBody ? { method: 'GET', body: undefined } : {}),
+            }
+            continue
+          }
+          return resp
         }
-        return hostFetch(input, init)
+        throw new TypeError('音源脚本请求重定向次数过多')
       }
       : undefined
 
-    // 落雪宿主：不要注入宿主 Function/Object 等内建，让 createContext 生成独立 realm，
-    // 才能安全伪装 toString / 清理 Error.stack，且不污染主进程。
+    const readonlyProcess = Object.freeze({
+      env: Object.freeze({}),
+      version: 'v22.0.0',
+      versions: Object.freeze({ node: '22.0.0', electron: '28.0.0' }),
+      platform: 'win32',
+      nextTick: (fn, ...args) => process.nextTick(fn, ...args),
+      browser: true,
+      type: 'renderer',
+    })
+
+    // 两种宿主均使用 vm.createContext 生成独立 realm 内建（Object/Array/Function/Promise 等），
+    // 不注入宿主原生构造器，避免脚本污染宿主原型链或直接接触宿主 realm。
     const sandbox = preferLxHost
       ? {
           lx: lxApi,
@@ -345,60 +401,15 @@ export async function loadSource(id, script) {
           AbortController,
           Request,
           Response,
-          JSON,
-          Promise,
-          Object,
-          Array,
-          String,
-          Number,
-          Boolean,
-          Symbol,
-          Math,
-          Date,
-          RegExp,
-          Error,
-          TypeError,
-          RangeError,
-          SyntaxError,
-          Map,
-          Set,
-          WeakMap,
-          WeakSet,
-          Proxy,
-          Reflect,
-          ArrayBuffer,
-          Uint8Array,
-          Int8Array,
-          Uint16Array,
-          Int16Array,
-          Uint32Array,
-          Int32Array,
-          Float32Array,
-          Float64Array,
-          DataView,
           TextEncoder,
           TextDecoder,
-          Function,
           atob: nativeAtob,
           btoa: nativeBtoa,
           crypto: globalThis.crypto,
-          parseInt,
-          parseFloat,
-          isNaN,
-          isFinite,
-          encodeURIComponent,
-          decodeURIComponent,
-          encodeURI,
-          decodeURI,
-          escape,
-          unescape,
-          Infinity,
-          NaN,
-          undefined,
           document: lxDocument,
           navigator: lxNavigator,
           location: lxDocument.location,
-          // MusicFree / 澜音：保留 Node 兼容面
+          // MusicFree / 澜音：仅保留最小必要 Node/插件兼容面（不暴露 fs/child_process/真实 env）
           cerumusic: createCerumusicApi(),
           Buffer,
           getToneId: userVarHelpers.getToneId,
@@ -407,15 +418,7 @@ export async function loadSource(id, script) {
           axios: pluginModules.axios,
           module: { exports: moduleExports },
           exports: moduleExports,
-          process: {
-            env: {},
-            version: 'v22.0.0',
-            versions: { node: '22.0.0', electron: '28.0.0' },
-            platform: 'win32',
-            nextTick: process.nextTick.bind(process),
-            browser: true,
-            type: 'renderer',
-          },
+          process: readonlyProcess,
         }
 
     vm.createContext(sandbox)
@@ -526,8 +529,9 @@ function lxRequest(url, options = {}, callback) {
   trackSourceAbort(abort)
 
   ;(async () => {
+    let validated
     try {
-      await assertPublicHttpUrl(url)
+      validated = await assertPublicHttpUrl(url)
     } catch (e) {
       if (aborted || typeof callback !== 'function') return
       const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
@@ -538,10 +542,15 @@ function lxRequest(url, options = {}, callback) {
 
     const method = (options.method || 'get').toLowerCase()
     const timeoutMs = lxRequestTimeoutMs(options)
-    // 对齐落雪桌面 preload 的 needle 选项与回调形态
+    const pinnedAgent = createPinnedAgent(validated)
+    const pinnedLookup = pinnedAgent?.options?.lookup
+    // 对齐落雪桌面 preload 的 needle 选项与回调形态，并固定公网 IP + 关闭自动重定向
     const opts = {
       headers: options.headers,
       response_timeout: timeoutMs,
+      follow_max: 0,
+      ...(pinnedAgent ? { agent: pinnedAgent } : {}),
+      ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
     }
 
     let body
@@ -555,7 +564,7 @@ function lxRequest(url, options = {}, callback) {
       opts.json = false
     }
 
-    const req = needle.request(method, url, body, opts, (err, resp) => {
+    const req = needle.request(method, validated.href, body, opts, (err, resp) => {
       if (aborted || typeof callback !== 'function') return
       try {
         if (err) {

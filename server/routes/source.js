@@ -656,8 +656,11 @@ sourceRouter.get('/fault', (_req, res) => {
   res.json(getSourceFault())
 })
 
-sourceRouter.post('/fault/dismiss', (_req, res) => {
-  clearSourceFault()
+sourceRouter.post('/fault/dismiss', (req, res) => {
+  // 仅管理员可清除全站故障状态；普通用户仍返回 ok 以便关闭本地弹窗提示
+  if (req.user?.role === 'admin') {
+    clearSourceFault()
+  }
   res.json({ ok: true })
 })
 
@@ -784,7 +787,10 @@ sourceRouter.post('/health/dismiss', (req, res) => {
   try {
     const { sourceId } = req.body || {}
     if (!sourceId) return res.status(400).json({ error: '缺少 sourceId' })
-    const entry = dismissSourceHealth(sourceId)
+    // 仅管理员可清除全站音源健康告警；普通用户仅清除其个人自动关闭平台标记
+    const entry = req.user?.role === 'admin'
+      ? dismissSourceHealth(sourceId)
+      : (getAllSourceHealth()[sourceId] || null)
     dismissAutoClosedPlatforms(req.user?.id, sourceId)
     res.json({
       ok: true,
@@ -1153,12 +1159,16 @@ sourceRouter.get('/active', (req, res) => {
 
 sourceRouter.post('/request', async (req, res) => {
   try {
+    assertUserSourceNotDisabled(req.user?.id)
     const { source, action, info } = req.body
     const result = await requestSource(source, action, info, {
       allowedSourceIds: getStoredActiveSourceIds(req.user?.id),
     })
     res.json({ ok: true, data: result })
   } catch (e) {
+    if (e.status === 403) {
+      return res.status(403).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+    }
     const { formatUserError } = await import('../utils/userError.js')
     res.status(500).json({ error: formatUserError(e, '音源请求失败，请稍后重试') })
   }
