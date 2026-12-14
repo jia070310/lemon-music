@@ -366,25 +366,58 @@ export function isLikelyPublicHttpUrl(raw) {
   }
 }
 
-function stripCrossOriginHeaders(headers, fromUrl, toUrl) {
-  if (!headers || typeof headers !== 'object') return headers
+const CROSS_ORIGIN_SENSITIVE_HEADER_NAMES = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'host',
+  'x-api-key',
+  'api-key',
+  'apikey',
+  'x-auth-token',
+  'x-access-token',
+  'x-token',
+  'x-secret',
+  'x-csrf-token',
+  'x-xsrf-token',
+  'x-session-id',
+])
+
+const CROSS_ORIGIN_SENSITIVE_HEADER_RE = /^(?:x-)?(?:api[-_]?key|auth[-_]?token|access[-_]?token|token|secret|csrf[-_]?token|xsrf[-_]?token|session[-_]?id)$/i
+
+export function isSameOriginUrl(fromUrl, toUrl) {
   try {
-    const a = new URL(fromUrl)
-    const b = new URL(toUrl)
-    if (a.origin === b.origin) return headers
-  } catch {}
+    return new URL(fromUrl).origin === new URL(toUrl).origin
+  } catch {
+    return false
+  }
+}
+
+export function isCrossOriginSensitiveHeader(name) {
+  const lower = String(name || '').trim().toLowerCase()
+  if (!lower) return false
+  return CROSS_ORIGIN_SENSITIVE_HEADER_NAMES.has(lower) || CROSS_ORIGIN_SENSITIVE_HEADER_RE.test(lower)
+}
+
+export function stripCrossOriginHeaders(headers, fromUrl, toUrl) {
+  if (!headers || typeof headers !== 'object') return headers
+  if (isSameOriginUrl(fromUrl, toUrl)) return headers
+  const plain = typeof headers.toJSON === 'function' ? headers.toJSON() : headers
   const next = {}
-  for (const [k, v] of Object.entries(headers)) {
-    const lower = k.toLowerCase()
-    if (
-      lower === 'authorization'
-      || lower === 'cookie'
-      || lower === 'proxy-authorization'
-      || lower === 'host'
-    ) continue
+  for (const [k, v] of Object.entries(plain)) {
+    if (isCrossOriginSensitiveHeader(k)) continue
     next[k] = v
   }
   return next
+}
+
+function stripCrossOriginWebHeaders(headers, fromUrl, toUrl) {
+  if (!headers || isSameOriginUrl(fromUrl, toUrl)) return
+  for (const key of [...headers.keys()]) {
+    if (isCrossOriginSensitiveHeader(key)) {
+      headers.delete(key)
+    }
+  }
 }
 
 function stripBodyHeadersPlain(headers) {
@@ -680,7 +713,7 @@ function buildDecompressedStream(res, contentEncoding) {
  * 零第三方依赖的受控 Fetch 实现：
  * - 每跳独立执行公网 SSRF 校验并通过 Node http/https + Pinned Agent 绑定已校验公网 IP（消除 DNS Rebinding 窗口）
  * - 完整保留 Request 输入对象的 method / headers / body / redirect / signal 与 301/302/303 vs 307/308 语义
- * - 中间 3xx 响应立即销毁释放底层流，跨 origin 自动剥离 Authorization / Cookie / Proxy-Authorization / Host
+ * - 中间 3xx 响应立即销毁释放底层流，跨 origin 自动剥离 Authorization / Cookie / Proxy-Authorization / Host 及常见非标准凭据头
  *
  * @param {{
  *   maxRedirects?: number,
@@ -790,19 +823,7 @@ export function createPinnedFetch({
           } catch {
             throw new TypeError('音源脚本重定向地址无效')
           }
-          try {
-            if (new URL(nextHref).origin !== urlObj.origin) {
-              currentHeaders.delete('authorization')
-              currentHeaders.delete('cookie')
-              currentHeaders.delete('proxy-authorization')
-              currentHeaders.delete('host')
-            }
-          } catch {
-            currentHeaders.delete('authorization')
-            currentHeaders.delete('cookie')
-            currentHeaders.delete('proxy-authorization')
-            currentHeaders.delete('host')
-          }
+          stripCrossOriginWebHeaders(currentHeaders, urlObj.href, nextHref)
           if (
             (status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
             || ((status === 301 || status === 302) && currentMethod === 'POST')

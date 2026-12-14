@@ -880,3 +880,149 @@ test('P2-2 & P1-3/P2-3: lx.request and sandboxFetch follow 301/302/307/308 redir
     unloadSource(lxId)
   }
 })
+
+test('Round-3: MusicFree axios strips config.auth and non-standard credential headers on cross-origin redirect and cannot be bypassed via interceptors.clear()', async (t) => {
+  const seen = []
+  const srv = http.createServer((req, res) => {
+    seen.push({
+      url: req.url,
+      host: req.headers.host || '',
+      authorization: req.headers.authorization || '',
+      xApiKey: req.headers['x-api-key'] || '',
+      xAuthToken: req.headers['x-auth-token'] || '',
+      xPlugin: req.headers['x-plugin-interceptor'] || '',
+      xCustom: req.headers['x-custom'] || '',
+    })
+    if (req.url === '/echo') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        host: req.headers.host || '',
+        authorization: req.headers.authorization || '',
+        xApiKey: req.headers['x-api-key'] || '',
+        xAuthToken: req.headers['x-auth-token'] || '',
+        xPlugin: req.headers['x-plugin-interceptor'] || '',
+        xCustom: req.headers['x-custom'] || '',
+      }))
+      return
+    }
+    if (req.url === '/redir-cross') {
+      res.writeHead(302, { Location: `http://hop2.invalid.test:${port}/echo` })
+      res.end()
+      return
+    }
+    if (req.url === '/redir-same') {
+      res.writeHead(302, { Location: `http://hop1.invalid.test:${port}/echo` })
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  const { port } = srv.address()
+
+  const pinnedValidator = async (raw) => {
+    const u = new URL(raw)
+    if (!u.hostname.endsWith('.invalid.test')) return assertPublicHttpUrl(raw)
+    Object.defineProperty(u, Symbol.for('lemon.safeHttpUrl.pinnedDns'), {
+      value: {
+        hostname: u.hostname,
+        address: '127.0.0.1',
+        family: 4,
+        addresses: [{ address: '127.0.0.1', family: 4 }],
+      },
+      enumerable: false,
+      configurable: true,
+    })
+    return u
+  }
+
+  const ax = createSafeAxiosInstance({ assertUrlFn: pinnedValidator })
+
+  // 1) P1: 跨 origin 302 重定向清除 config.auth（防止 Axios 重建 Basic Authorization）与 X-API-Key / X-Auth-Token
+  const rCross = await ax.get(`http://hop1.invalid.test:${port}/redir-cross`, {
+    auth: { username: 'u', password: 'p' },
+    headers: {
+      'X-API-Key': 'secret-api-key',
+      'X-Auth-Token': 'secret-auth-token',
+      'X-Custom': 'keep-axios',
+    },
+  })
+  assert.equal(rCross.status, 200)
+  // 第一跳收到 Basic Authorization 与凭据头
+  assert.equal(seen[0].host, `hop1.invalid.test:${port}`)
+  assert.equal(seen[0].authorization, `Basic ${Buffer.from('u:p').toString('base64')}`)
+  assert.equal(seen[0].xApiKey, 'secret-api-key')
+  assert.equal(seen[0].xAuthToken, 'secret-auth-token')
+  // 第二跳（跨 origin）必须收不到 Authorization、X-API-Key、X-Auth-Token，且保留 X-Custom
+  assert.equal(rCross.data.host, `hop2.invalid.test:${port}`)
+  assert.equal(rCross.data.authorization, '')
+  assert.equal(rCross.data.xApiKey, '')
+  assert.equal(rCross.data.xAuthToken, '')
+  assert.equal(rCross.data.xCustom, 'keep-axios')
+
+  // 同 origin 重定向仍正常保留 auth 与凭据头
+  const rSame = await ax.get(`http://hop1.invalid.test:${port}/redir-same`, {
+    auth: { username: 'u', password: 'p' },
+    headers: { 'X-API-Key': 'secret-api-key' },
+  })
+  assert.equal(rSame.status, 200)
+  assert.equal(rSame.data.authorization, `Basic ${Buffer.from('u:p').toString('base64')}`)
+  assert.equal(rSame.data.xApiKey, 'secret-api-key')
+
+  // 2) P1: 插件自定义合法 interceptors 正常生效，且调用 interceptors.request.clear() 绝不绕过安全门控
+  const reqIntId = ax.interceptors.request.use((cfg) => {
+    cfg.headers.set('X-Plugin-Interceptor', 'active')
+    return cfg
+  })
+  const respIntId = ax.interceptors.response.use((resp) => ({
+    ...resp,
+    data: { ...resp.data, wrappedByPlugin: true },
+  }))
+  const rWithPluginInt = await ax.get(`http://hop1.invalid.test:${port}/echo`)
+  assert.equal(rWithPluginInt.data.xPlugin, 'active')
+  assert.equal(rWithPluginInt.data.wrappedByPlugin, true)
+
+  // 脚本恶意清除全部 interceptors 后，socketPath 与内网/回环 URL 依然被强制拒绝
+  ax.interceptors.request.eject(reqIntId)
+  ax.interceptors.response.eject(respIntId)
+  ax.interceptors.request.clear()
+  ax.interceptors.response.clear()
+
+  await assert.rejects(
+    () => ax.get(`http://hop1.invalid.test:${port}/echo`, { socketPath: '/tmp/test.sock' }),
+    /禁止/,
+  )
+  await assert.rejects(
+    () => ax.get('http://127.0.0.1/secret'),
+    /禁止访问/,
+  )
+  await assert.rejects(
+    () => ax.get('http://[::ffff:7f00:1]/secret'),
+    /禁止访问/,
+  )
+
+  // 即使插件在 request interceptor 内偷偷注入 socketPath 或改写目标为回环地址，同样在底层被强制拒绝
+  ax.interceptors.request.use((cfg) => {
+    cfg.socketPath = '/tmp/injected.sock'
+    return cfg
+  })
+  await assert.rejects(
+    () => ax.get(`http://hop1.invalid.test:${port}/echo`),
+    /禁止/,
+  )
+  ax.interceptors.request.clear()
+
+  // axios.create() 子实例调用 interceptors.request.clear() 同样无法绕过
+  const child = ax.create({ baseURL: `http://hop1.invalid.test:${port}` })
+  child.interceptors.request.clear()
+  await assert.rejects(
+    () => child.get('/echo', { socketPath: '/tmp/child.sock' }),
+    /禁止/,
+  )
+  await assert.rejects(
+    () => child.get('http://127.0.0.1/child-secret'),
+    /禁止访问/,
+  )
+})

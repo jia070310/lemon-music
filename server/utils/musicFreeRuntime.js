@@ -11,7 +11,13 @@ import axios from 'axios'
 import CryptoJS from 'crypto-js'
 import * as cheerio from 'cheerio'
 import { trackSourceAbort } from './sourceRequestScope.js'
-import { assertPublicHttpUrl, createPinnedAgent, SafeHttpUrlError } from './safeHttpUrl.js'
+import {
+  assertPublicHttpUrl,
+  createPinnedAgent,
+  isSameOriginUrl,
+  SafeHttpUrlError,
+  stripCrossOriginHeaders,
+} from './safeHttpUrl.js'
 
 const LEMON_QUALITYS = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master']
 
@@ -492,6 +498,9 @@ export function extractPluginApiError(data) {
 }
 
 const AXIOS_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const AXIOS_HEADER_BUCKETS = new Set([
+  'common', 'delete', 'get', 'head', 'post', 'put', 'patch', 'purge', 'link', 'unlink',
+])
 
 export function resolveAxiosRequestUrl(config = {}) {
   const rawUrl = String(config.url || '').trim()
@@ -507,23 +516,7 @@ export function resolveAxiosRequestUrl(config = {}) {
 }
 
 function stripCrossOriginAxiosHeaders(headers, fromUrl, toUrl) {
-  if (!headers || typeof headers !== 'object') return headers
-  try {
-    if (new URL(fromUrl).origin === new URL(toUrl).origin) return headers
-  } catch {}
-  const plain = typeof headers.toJSON === 'function' ? headers.toJSON() : { ...headers }
-  for (const key of Object.keys(plain)) {
-    const low = key.toLowerCase()
-    if (
-      low === 'authorization'
-      || low === 'cookie'
-      || low === 'proxy-authorization'
-      || low === 'host'
-    ) {
-      delete plain[key]
-    }
-  }
-  return plain
+  return stripCrossOriginHeaders(headers, fromUrl, toUrl)
 }
 
 function stripBodyAxiosHeaders(headers) {
@@ -542,6 +535,74 @@ function stripBodyAxiosHeaders(headers) {
     }
   }
   return plain
+}
+
+function createInterceptorManager() {
+  const handlers = []
+  return {
+    use(fulfilled, rejected, options) {
+      handlers.push({
+        fulfilled,
+        rejected,
+        synchronous: options ? Boolean(options.synchronous) : false,
+        runWhen: options ? options.runWhen : null,
+      })
+      return handlers.length - 1
+    },
+    eject(id) {
+      if (handlers[id]) handlers[id] = null
+    },
+    clear() {
+      handlers.length = 0
+    },
+    forEach(fn) {
+      for (const h of handlers) {
+        if (h !== null && h !== undefined) fn(h)
+      }
+    },
+  }
+}
+
+function applyHeaderEntries(targetHeaders, source, method) {
+  if (!source || typeof source !== 'object') return
+  const plain = typeof source.toJSON === 'function' ? source.toJSON() : source
+  if (plain.common && typeof plain.common === 'object') {
+    for (const [k, v] of Object.entries(plain.common)) {
+      if (v !== undefined) targetHeaders.set(k, v)
+    }
+  }
+  if (method && plain[method] && typeof plain[method] === 'object') {
+    for (const [k, v] of Object.entries(plain[method])) {
+      if (v !== undefined) targetHeaders.set(k, v)
+    }
+  }
+  for (const [k, v] of Object.entries(plain)) {
+    if (AXIOS_HEADER_BUCKETS.has(k.toLowerCase()) && v && typeof v === 'object') continue
+    if (v !== undefined) targetHeaders.set(k, v)
+  }
+}
+
+function mergeAxiosRequestConfig(defaults, rawConfig) {
+  const req = rawConfig && typeof rawConfig === 'object' ? rawConfig : {}
+  const def = defaults && typeof defaults === 'object' ? defaults : {}
+  const method = String(req.method || def.method || 'get').toLowerCase()
+  const merged = {}
+
+  for (const [k, v] of Object.entries(def)) {
+    if (k === 'headers') continue
+    if (v !== undefined) merged[k] = v
+  }
+  for (const [k, v] of Object.entries(req)) {
+    if (k === 'headers') continue
+    if (v !== undefined) merged[k] = v
+  }
+  merged.method = method
+
+  const headers = new axios.AxiosHeaders()
+  applyHeaderEntries(headers, def.headers, method)
+  applyHeaderEntries(headers, req.headers, method)
+  merged.headers = headers
+  return merged
 }
 
 function assertAndSanitizeAxiosTransportOptions(config) {
@@ -585,106 +646,300 @@ function assertAndSanitizeAxiosTransportOptions(config) {
 export function createSafeAxiosInstance({ assertUrlFn = assertPublicHttpUrl, defaults = {} } = {}) {
   const MAX_REDIRECTS = 5
   const safeDefaults = defaults && typeof defaults === 'object' ? { ...defaults } : {}
-  const instance = axios.create({
-    ...safeDefaults,
-    timeout: Number.isFinite(Number(safeDefaults.timeout)) ? Number(safeDefaults.timeout) : 15000,
+
+  // 私有底层 Axios 实例：永不暴露给插件脚本，彻底与公开可变 interceptors 解耦
+  const rawAxios = axios.create({
+    timeout: 15000,
     adapter: 'http',
     proxy: false,
     maxRedirects: 0,
     maxContentLength: 16 * 1024 * 1024,
     maxBodyLength: 16 * 1024 * 1024,
-    validateStatus: typeof safeDefaults.validateStatus === 'function' ? safeDefaults.validateStatus : () => true,
+    validateStatus: () => true,
   })
-  // 覆写 instance.create，确保插件调用 axios.create() 创建的子实例同样受控
-  instance.create = (childDefaults = {}) => createSafeAxiosInstance({
+
+  // 生成公开 defaults（保留标准 headers 分组结构，但不暴露任何原生 Axios 实例引用）
+  const publicDefaults = {
+    headers: {
+      common: { Accept: 'application/json, text/plain, */*' },
+      delete: {},
+      get: {},
+      head: {},
+      post: {},
+      put: {},
+      patch: {},
+    },
+    ...safeDefaults,
+    timeout: Number.isFinite(Number(safeDefaults.timeout)) ? Number(safeDefaults.timeout) : 15000,
+    maxContentLength: Number.isFinite(Number(safeDefaults.maxContentLength))
+      ? Number(safeDefaults.maxContentLength)
+      : 16 * 1024 * 1024,
+    maxBodyLength: Number.isFinite(Number(safeDefaults.maxBodyLength))
+      ? Number(safeDefaults.maxBodyLength)
+      : 16 * 1024 * 1024,
+    validateStatus: typeof safeDefaults.validateStatus === 'function' ? safeDefaults.validateStatus : () => true,
+  }
+  if (safeDefaults.headers && typeof safeDefaults.headers === 'object') {
+    const incomingHeaders = typeof safeDefaults.headers.toJSON === 'function'
+      ? safeDefaults.headers.toJSON()
+      : safeDefaults.headers
+    publicDefaults.headers = {
+      common: { Accept: 'application/json, text/plain, */*', ...(incomingHeaders.common || {}) },
+      delete: { ...(incomingHeaders.delete || {}) },
+      get: { ...(incomingHeaders.get || {}) },
+      head: { ...(incomingHeaders.head || {}) },
+      post: { ...(incomingHeaders.post || {}) },
+      put: { ...(incomingHeaders.put || {}) },
+      patch: { ...(incomingHeaders.patch || {}) },
+    }
+    for (const [k, v] of Object.entries(incomingHeaders)) {
+      if (!AXIOS_HEADER_BUCKETS.has(k.toLowerCase())) {
+        publicDefaults.headers.common[k] = v
+      }
+    }
+  }
+  if (safeDefaults.adapter === undefined) publicDefaults.adapter = 'http'
+  if (safeDefaults.proxy === undefined) publicDefaults.proxy = false
+  if (safeDefaults.maxRedirects === undefined) publicDefaults.maxRedirects = 0
+
+  const publicInterceptors = {
+    request: createInterceptorManager(),
+    response: createInterceptorManager(),
+  }
+
+  // 不可被插件 interceptors.clear()/eject() 绕过的私有安全门控执行层
+  async function dispatchSafeWithRedirects(initialConfig) {
+    let currentConfig = initialConfig && typeof initialConfig === 'object' ? { ...initialConfig } : {}
+    const userValidateStatus = typeof currentConfig.validateStatus === 'function'
+      ? currentConfig.validateStatus
+      : null
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      const hopConfig = {
+        ...currentConfig,
+        headers: currentConfig.headers ? axios.AxiosHeaders.from(currentConfig.headers) : new axios.AxiosHeaders(),
+      }
+      assertAndSanitizeAxiosTransportOptions(hopConfig)
+
+      const targetUrl = resolveAxiosRequestUrl(hopConfig)
+      let validated
+      try {
+        validated = await assertUrlFn(targetUrl)
+      } catch (e) {
+        const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
+        throw new Error(`音源脚本禁止访问该地址：${msg}`)
+      }
+      const urlObj = validated instanceof URL ? validated : new URL(String(validated))
+      // 写回规范完整 URL 并清空 baseURL，确保校验目标与实际请求目标完全一致
+      hopConfig.url = urlObj.href
+      hopConfig.baseURL = undefined
+
+      // 始终强制覆写 httpAgent 与 httpsAgent，防止调用方注入自定义 Agent 绕过 Pinned DNS
+      const pinnedAgent = createPinnedAgent(validated)
+      hopConfig.httpAgent = urlObj.protocol === 'http:' ? (pinnedAgent || undefined) : undefined
+      hopConfig.httpsAgent = urlObj.protocol === 'https:' ? (pinnedAgent || undefined) : undefined
+      hopConfig.maxRedirects = 0
+      hopConfig.validateStatus = () => true
+
+      const ctrl = new AbortController()
+      const callerSignal = hopConfig.signal
+      let onCallerAbort = null
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          ctrl.abort(callerSignal.reason)
+        } else {
+          onCallerAbort = () => {
+            try { ctrl.abort(callerSignal.reason) } catch {}
+          }
+          callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+        }
+      }
+      hopConfig.signal = ctrl.signal
+      trackSourceAbort(() => {
+        try { ctrl.abort() } catch {}
+      })
+
+      let response
+      try {
+        response = await rawAxios.request(hopConfig)
+      } finally {
+        if (callerSignal && onCallerAbort) {
+          try { callerSignal.removeEventListener('abort', onCallerAbort) } catch {}
+        }
+      }
+
+      const code = Number(response?.status) || 0
+      const location = typeof response?.headers?.get === 'function'
+        ? response.headers.get('location')
+        : response?.headers?.location
+      if (AXIOS_REDIRECT_STATUSES.has(code) && location) {
+        if (hop >= MAX_REDIRECTS) {
+          throw new Error('音源脚本请求重定向次数过多')
+        }
+        let nextHref
+        try {
+          nextHref = new URL(String(location), urlObj.href).href
+        } catch {
+          throw new Error('音源脚本重定向地址无效')
+        }
+        const prevMethod = String(hopConfig.method || 'get').toLowerCase()
+        const dropBody = (code === 303 && prevMethod !== 'get' && prevMethod !== 'head')
+          || ((code === 301 || code === 302) && prevMethod === 'post')
+        const nextMethod = dropBody ? 'get' : prevMethod
+        const crossOrigin = !isSameOriginUrl(urlObj.href, nextHref)
+        let nextHeaders = stripCrossOriginAxiosHeaders(currentConfig.headers, urlObj.href, nextHref)
+        if (dropBody) nextHeaders = stripBodyAxiosHeaders(nextHeaders)
+
+        const nextConfig = {
+          ...currentConfig,
+          url: nextHref,
+          baseURL: undefined,
+          method: nextMethod,
+          data: dropBody ? undefined : currentConfig.data,
+          params: undefined,
+          headers: nextHeaders,
+          proxy: false,
+          adapter: 'http',
+          socketPath: undefined,
+          transport: undefined,
+          lookup: undefined,
+          httpVersion: undefined,
+          beforeRedirect: undefined,
+          allowedSocketPaths: undefined,
+          httpAgent: undefined,
+          httpsAgent: undefined,
+        }
+        if (crossOrigin) {
+          delete nextConfig.auth
+        }
+        currentConfig = nextConfig
+        continue
+      }
+
+      const errMsg = extractPluginApiError(response?.data)
+      if (errMsg) {
+        const err = new Error(errMsg)
+        err.isPluginApiError = true
+        throw err
+      }
+      if (userValidateStatus && !userValidateStatus(response.status)) {
+        throw new axios.AxiosError(
+          `Request failed with status code ${response.status}`,
+          response.status >= 500 ? axios.AxiosError.ERR_BAD_RESPONSE : axios.AxiosError.ERR_BAD_REQUEST,
+          response.config,
+          response.request,
+          response,
+        )
+      }
+      return response
+    }
+
+    throw new Error('音源脚本请求重定向次数过多')
+  }
+
+  function dispatchUserRequest(configOrUrl, maybeConfig) {
+    let rawConfig
+    if (typeof configOrUrl === 'string') {
+      rawConfig = { ...(maybeConfig && typeof maybeConfig === 'object' ? maybeConfig : {}), url: configOrUrl }
+    } else {
+      rawConfig = configOrUrl && typeof configOrUrl === 'object' ? { ...configOrUrl } : {}
+    }
+    const activeDefaults = publicAxios.defaults && typeof publicAxios.defaults === 'object'
+      ? publicAxios.defaults
+      : publicDefaults
+    const mergedConfig = mergeAxiosRequestConfig(activeDefaults, rawConfig)
+
+    const requestChain = []
+    const useLegacyOrder = Boolean(mergedConfig.transitional?.legacyInterceptorReqResOrdering)
+    publicInterceptors.request.forEach((interceptor) => {
+      if (typeof interceptor.runWhen === 'function' && interceptor.runWhen(mergedConfig) === false) {
+        return
+      }
+      if (useLegacyOrder) {
+        requestChain.unshift(interceptor.fulfilled, interceptor.rejected)
+      } else {
+        requestChain.push(interceptor.fulfilled, interceptor.rejected)
+      }
+    })
+
+    const responseChain = []
+    publicInterceptors.response.forEach((interceptor) => {
+      responseChain.push(interceptor.fulfilled, interceptor.rejected)
+    })
+
+    let promise = Promise.resolve(mergedConfig)
+    for (let i = 0; i < requestChain.length; i += 2) {
+      promise = promise.then(requestChain[i], requestChain[i + 1])
+    }
+    promise = promise.then((finalConfig) => dispatchSafeWithRedirects(finalConfig))
+    for (let i = 0; i < responseChain.length; i += 2) {
+      promise = promise.then(responseChain[i], responseChain[i + 1])
+    }
+    return promise
+  }
+
+  const publicAxios = function safeAxios(configOrUrl, config) {
+    return dispatchUserRequest(configOrUrl, config)
+  }
+
+  publicAxios.defaults = publicDefaults
+  publicAxios.interceptors = publicInterceptors
+  publicAxios.request = (configOrUrl, config) => dispatchUserRequest(configOrUrl, config)
+  publicAxios.getUri = (config = {}) => {
+    const activeDefaults = publicAxios.defaults && typeof publicAxios.defaults === 'object'
+      ? publicAxios.defaults
+      : publicDefaults
+    return axios.getUri(mergeAxiosRequestConfig(activeDefaults, config))
+  }
+  publicAxios.create = (childDefaults = {}) => createSafeAxiosInstance({
     assertUrlFn,
     defaults: childDefaults,
   })
-  instance.interceptors.request.use(async (config) => {
-    assertAndSanitizeAxiosTransportOptions(config)
 
-    const targetUrl = resolveAxiosRequestUrl(config)
-    let validated
-    try {
-      validated = await assertUrlFn(targetUrl)
-    } catch (e) {
-      const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
-      throw new Error(`音源脚本禁止访问该地址：${msg}`)
-    }
-    const urlObj = validated instanceof URL ? validated : new URL(String(validated))
-    // 写回规范完整 URL 并清空 baseURL，确保校验目标与实际请求目标完全一致
-    config.url = urlObj.href
-    config.baseURL = undefined
-
-    // 始终强制覆写 httpAgent 与 httpsAgent，防止调用方注入自定义 Agent 绕过 Pinned DNS
-    const pinnedAgent = createPinnedAgent(validated)
-    config.httpAgent = urlObj.protocol === 'http:' ? (pinnedAgent || undefined) : undefined
-    config.httpsAgent = urlObj.protocol === 'https:' ? (pinnedAgent || undefined) : undefined
-    config.maxRedirects = 0
-    config.__lemonValidatedHref = urlObj.href
-
-    const ctrl = new AbortController()
-    config.signal = config.signal || ctrl.signal
-    trackSourceAbort(() => {
-      try { ctrl.abort() } catch {}
+  for (const m of ['delete', 'get', 'head', 'options']) {
+    publicAxios[m] = (url, config) => dispatchUserRequest({
+      ...(config && typeof config === 'object' ? config : {}),
+      method: m,
+      url,
     })
-    return config
-  })
-  instance.interceptors.response.use(async (response) => {
-    const code = Number(response?.status) || 0
-    const location = response?.headers?.location
-    if (AXIOS_REDIRECT_STATUSES.has(code) && location) {
-      const prevConfig = response.config || {}
-      const hop = Number(prevConfig.__lemonRedirectCount) || 0
-      if (hop >= MAX_REDIRECTS) {
-        return Promise.reject(new Error('音源脚本请求重定向次数过多'))
-      }
-      const prevHref = prevConfig.__lemonValidatedHref || resolveAxiosRequestUrl(prevConfig)
-      let nextHref
-      try {
-        nextHref = new URL(String(location), prevHref).href
-      } catch {
-        return Promise.reject(new Error('音源脚本重定向地址无效'))
-      }
-      const prevMethod = String(prevConfig.method || 'get').toLowerCase()
-      const dropBody = (code === 303 && prevMethod !== 'get' && prevMethod !== 'head')
-        || ((code === 301 || code === 302) && prevMethod === 'post')
-      const nextMethod = dropBody ? 'get' : prevMethod
-      let nextHeaders = stripCrossOriginAxiosHeaders(prevConfig.headers, prevHref, nextHref)
-      if (dropBody) nextHeaders = stripBodyAxiosHeaders(nextHeaders)
-
-      const nextConfig = {
-        ...prevConfig,
-        url: nextHref,
-        baseURL: undefined,
-        method: nextMethod,
-        data: dropBody ? undefined : prevConfig.data,
-        params: undefined,
-        headers: nextHeaders,
-        proxy: false,
-        adapter: 'http',
-        socketPath: undefined,
-        transport: undefined,
-        lookup: undefined,
-        httpVersion: undefined,
-        beforeRedirect: undefined,
-        allowedSocketPaths: undefined,
-        httpAgent: undefined,
-        httpsAgent: undefined,
-        __lemonRedirectCount: hop + 1,
-      }
-      return instance.request(nextConfig)
+  }
+  for (const m of ['post', 'put', 'patch']) {
+    publicAxios[m] = (url, data, config) => dispatchUserRequest({
+      ...(config && typeof config === 'object' ? config : {}),
+      method: m,
+      url,
+      data,
+    })
+    publicAxios[`${m}Form`] = (url, data, config) => {
+      const cfg = config && typeof config === 'object' ? config : {}
+      const extraHeaders = cfg.headers && typeof cfg.headers === 'object'
+        ? (typeof cfg.headers.toJSON === 'function' ? cfg.headers.toJSON() : cfg.headers)
+        : {}
+      return dispatchUserRequest({
+        ...cfg,
+        method: m,
+        url,
+        data,
+        headers: { 'Content-Type': 'multipart/form-data', ...extraHeaders },
+      })
     }
+  }
 
-    const errMsg = extractPluginApiError(response?.data)
-    if (errMsg) {
-      const err = new Error(errMsg)
-      err.isPluginApiError = true
-      return Promise.reject(err)
-    }
-    return response
-  })
-  return instance
+  // 透出插件常用安全静态工具（不暴露 Axios 构造器或 getAdapter，防止绕过包装层）
+  publicAxios.default = publicAxios
+  publicAxios.AxiosError = axios.AxiosError
+  publicAxios.AxiosHeaders = axios.AxiosHeaders
+  publicAxios.CanceledError = axios.CanceledError
+  publicAxios.CancelToken = axios.CancelToken
+  publicAxios.isCancel = axios.isCancel
+  publicAxios.isAxiosError = axios.isAxiosError
+  publicAxios.all = axios.all
+  publicAxios.spread = axios.spread
+  publicAxios.toFormData = axios.toFormData
+  publicAxios.formToJSON = axios.formToJSON
+  publicAxios.HttpStatusCode = axios.HttpStatusCode
+
+  return publicAxios
 }
 
 let sharedSafePluginAxios = null

@@ -7,6 +7,7 @@ import {
   createPinnedFetch,
   createPinnedLookup,
   getPinnedDnsInfo,
+  isCrossOriginSensitiveHeader,
   isLikelyPublicHttpUrl,
   isPrivateOrLocalIp,
   parseIpv6Hextets,
@@ -517,4 +518,111 @@ test('createPinnedFetch enforces transport-level pinned DNS, cancels 3xx streams
     /禁止访问/,
   )
   assert.ok(validateCount >= 7)
+})
+
+test('cross-origin redirects in safeNeedleGet and createPinnedFetch strip non-standard credential headers (X-API-Key, X-Auth-Token, etc.)', async (t) => {
+  // 规则单测：覆盖标准与常见非标准凭据头，同时放行普通业务头
+  for (const h of [
+    'Authorization', 'Cookie', 'Proxy-Authorization', 'Host',
+    'X-API-Key', 'api-key', 'apikey', 'X-Auth-Token', 'X-Access-Token',
+    'X-Token', 'X-Secret', 'X-CSRF-Token', 'X-XSRF-Token', 'X-Session-Id',
+    'auth_token', 'session_id',
+  ]) {
+    assert.equal(isCrossOriginSensitiveHeader(h), true, `Expected sensitive header: ${h}`)
+  }
+  for (const h of ['Accept', 'User-Agent', 'X-Custom', 'X-Request-Id', 'Range']) {
+    assert.equal(isCrossOriginSensitiveHeader(h), false, `Expected non-sensitive header: ${h}`)
+  }
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/echo') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        host: req.headers.host || '',
+        authorization: req.headers.authorization || '',
+        xApiKey: req.headers['x-api-key'] || '',
+        xAuthToken: req.headers['x-auth-token'] || '',
+        xCsrfToken: req.headers['x-csrf-token'] || '',
+        xSessionId: req.headers['x-session-id'] || '',
+        xCustom: req.headers['x-custom'] || '',
+      }))
+      return
+    }
+    if (req.url === '/redir-cross') {
+      res.writeHead(302, { Location: `http://hop2.invalid.test:${port}/echo` })
+      res.end()
+      return
+    }
+    if (req.url === '/redir-same') {
+      res.writeHead(302, { Location: `http://hop1.invalid.test:${port}/echo` })
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  const { port } = srv.address()
+
+  const pinnedValidator = async (raw) => {
+    const u = new URL(raw)
+    if (!u.hostname.endsWith('.invalid.test')) return assertPublicHttpUrl(raw)
+    Object.defineProperty(u, Symbol.for('lemon.safeHttpUrl.pinnedDns'), {
+      value: {
+        hostname: u.hostname,
+        address: '127.0.0.1',
+        family: 4,
+        addresses: [{ address: '127.0.0.1', family: 4 }],
+      },
+      enumerable: false,
+      configurable: true,
+    })
+    return u
+  }
+
+  const reqHeaders = {
+    Authorization: 'Bearer secret-token',
+    'X-API-Key': 'api-key-123',
+    'X-Auth-Token': 'auth-token-456',
+    'X-CSRF-Token': 'csrf-789',
+    'X-Session-Id': 'sess-000',
+    'X-Custom': 'keep-me',
+  }
+
+  // 1) safeNeedleGet 跨 origin 重定向剥离 X-API-Key / X-Auth-Token 等非标准凭据头，保留 X-Custom
+  const nrCross = await safeNeedleGet(
+    `http://hop1.invalid.test:${port}/redir-cross`,
+    { headers: reqHeaders },
+    { assertUrlFn: pinnedValidator },
+  )
+  assert.equal(nrCross.statusCode, 200)
+  const njCross = typeof nrCross.body === 'string' ? JSON.parse(nrCross.body) : nrCross.body
+  assert.equal(njCross.host, `hop2.invalid.test:${port}`)
+  assert.equal(njCross.authorization, '')
+  assert.equal(njCross.xApiKey, '')
+  assert.equal(njCross.xAuthToken, '')
+  assert.equal(njCross.xCsrfToken, '')
+  assert.equal(njCross.xSessionId, '')
+  assert.equal(njCross.xCustom, 'keep-me')
+
+  // 2) createPinnedFetch 跨 origin 重定向同样剥离 X-API-Key / X-Auth-Token 等非标准凭据头
+  const pinnedFetch = createPinnedFetch({ assertUrlFn: pinnedValidator })
+  const frCross = await pinnedFetch(`http://hop1.invalid.test:${port}/redir-cross`, { headers: reqHeaders })
+  assert.equal(frCross.status, 200)
+  const fjCross = await frCross.json()
+  assert.equal(fjCross.host, `hop2.invalid.test:${port}`)
+  assert.equal(fjCross.authorization, '')
+  assert.equal(fjCross.xApiKey, '')
+  assert.equal(fjCross.xAuthToken, '')
+  assert.equal(fjCross.xCsrfToken, '')
+  assert.equal(fjCross.xSessionId, '')
+  assert.equal(fjCross.xCustom, 'keep-me')
+
+  // 3) 同 origin 重定向仍保留合法凭据头
+  const frSame = await pinnedFetch(`http://hop1.invalid.test:${port}/redir-same`, { headers: reqHeaders })
+  assert.equal(frSame.status, 200)
+  const fjSame = await frSame.json()
+  assert.equal(fjSame.xApiKey, 'api-key-123')
+  assert.equal(fjSame.xAuthToken, 'auth-token-456')
 })
