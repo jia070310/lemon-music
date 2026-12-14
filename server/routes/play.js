@@ -38,6 +38,7 @@ import { ensureSmoothPlayAac, canSmoothOrRepairTranscode, warmSmoothPlayAac } fr
 import { m4aNeedsBrowserTranscode } from '../utils/audioFormat.js'
 import { ensureFlacCoverSafeForBrowser } from '../meta.js'
 import { assertPluginCapability } from '../plugin/guards.js'
+import { hasCapability } from '../plugin/capabilityRegistry.js'
 import {
   emitPluginEvent,
   hasPluginEventListeners,
