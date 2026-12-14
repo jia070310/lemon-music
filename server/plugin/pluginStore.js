@@ -23,6 +23,16 @@ import {
   unregisterPlugin,
 } from './capabilityRegistry.js'
 import { getPluginUiSnapshot } from './uiRegistry.js'
+import { getUserSourcePolicy } from '../utils/activeSources.js'
+
+const ONLINE_SOURCE_CAPABILITIES = new Set([
+  'onlineSearch',
+  'discover',
+  'playUrlResolve',
+  'onlineDownload',
+  'sourceManage',
+  'onlineSubsonic',
+])
 
 /** 首次启动默认启用：官方预置播客 / 电台（MV / 在线音源等为第三方，不内置） */
 const DEFAULT_ENABLED = ['lemon.podcast', 'lemon.radio']
@@ -484,25 +494,58 @@ export async function bootPlugins({ force = false } = {}) {
   }
 }
 
-export function getPluginBootstrap() {
+export function getPluginBootstrap(user = null) {
+  let sourcePolicy = 'default'
+  if (user?.id) {
+    try {
+      sourcePolicy = getUserSourcePolicy(user.id)
+    } catch {
+      sourcePolicy = 'default'
+    }
+  }
+  const sourceDisabled = sourcePolicy === 'disabled'
+  const isAdmin = !user || user.role === 'admin'
+  const rawRegistry = snapshotRegistry()
+  const hiddenCaps = new Set()
+  if (sourceDisabled) {
+    for (const c of ONLINE_SOURCE_CAPABILITIES) hiddenCaps.add(c)
+  } else if (!isAdmin) {
+    hiddenCaps.add('sourceManage')
+  }
+  const registry = hiddenCaps.size
+    ? {
+      ...rawRegistry,
+      capabilities: (rawRegistry.capabilities || []).filter((c) => !hiddenCaps.has(c)),
+      details: (rawRegistry.details || []).filter((d) => !hiddenCaps.has(d?.id)),
+    }
+    : rawRegistry
+  const canOnlineCap = (cap) => !hiddenCaps.has(cap) && hasCapability(cap)
+  const hasOnlineSearch = canOnlineCap('onlineSearch')
+  const hasDiscover = canOnlineCap('discover')
+  const hasPlayUrl = canOnlineCap('playUrlResolve')
+  const hasOnlineDownload = canOnlineCap('onlineDownload')
+  const hasSourceManage = canOnlineCap('sourceManage')
+  const hasOnlineSubsonic = canOnlineCap('onlineSubsonic')
+
   return {
     ...listPluginCatalog(),
-    registry: snapshotRegistry(),
+    registry,
     ui: getPluginUiSnapshot(),
     flags: {
       hasPodcast: hasCapability('podcast'),
       hasRadio: hasCapability('radio'),
       hasMv: hasCapability('mv'),
-      hasOnlineSearch: hasCapability('onlineSearch'),
-      hasDiscover: hasCapability('discover'),
-      hasPlayUrl: hasCapability('playUrlResolve'),
-      hasOnlineDownload: hasCapability('onlineDownload'),
-      // 音源管理 UI 随音源包；歌词/封面/标签补全属核心（用已激活脚本，不依赖本 flag）
-      hasSourceManage: hasCapability('sourceManage'),
+      hasOnlineSearch,
+      hasDiscover,
+      hasPlayUrl,
+      hasOnlineDownload,
+      // 音源管理 UI 仅管理员可见；歌词/封面/标签补全属核心（用已激活脚本，不依赖本 flag）
+      hasSourceManage,
       hasLyricCoverMeta: true,
-      hasOnlineSubsonic: hasCapability('onlineSubsonic'),
-      hasAnyOnline: ['onlineSearch', 'discover', 'playUrlResolve', 'onlineDownload', 'sourceManage', 'onlineSubsonic']
-        .some((c) => hasCapability(c)),
+      hasOnlineSubsonic,
+      hasAnyOnline: hasOnlineSearch || hasDiscover || hasPlayUrl || hasOnlineDownload || hasSourceManage || hasOnlineSubsonic,
+      sourcePolicy,
+      onlineDisabled: sourceDisabled,
     },
   }
 }

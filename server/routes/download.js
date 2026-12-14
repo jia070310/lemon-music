@@ -4,7 +4,7 @@ import path from 'path'
 import { getDB } from '../db.js'
 import { broadcast } from '../ws.js'
 import { requestSourceWithMeta, hasActiveSource } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { writeMeta } from '../meta.js'
 import { canWriteM4aExt } from '../utils/m4aTag.js'
 import { joinArtists } from '../utils/artistTag.js'
@@ -350,6 +350,10 @@ export function enqueueDownloadTasks(userId, tasks, { broadcastAdded = true } = 
 
 downloadRouter.post('/add', async (req, res) => {
   try {
+    if (isUserSourceDisabled(req.user?.id)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     if (!hasActiveSource(getStoredActiveSourceIds(req.user?.id))) {
       return res.status(400).json(getNoActiveSourcePayload())
     }
@@ -388,6 +392,10 @@ downloadRouter.get('/playlist-jobs/active', (req, res) => {
 
 downloadRouter.post('/playlist-job', (req, res) => {
   try {
+    if (isUserSourceDisabled(req.user?.id)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     if (!hasActiveSource(getStoredActiveSourceIds(req.user?.id))) {
       return res.status(400).json(getNoActiveSourcePayload())
     }
@@ -426,6 +434,10 @@ downloadRouter.post('/playlist-job/:id/pause', (req, res) => {
 
 downloadRouter.post('/playlist-job/:id/continue', (req, res) => {
   try {
+    if (isUserSourceDisabled(req.user?.id)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     const result = continuePlaylistDownloadJob(req.user.id, req.params.id)
     if (!result?.job) return res.status(404).json({ error: '任务不存在' })
     res.json({
@@ -464,6 +476,10 @@ downloadRouter.post('/pause/:id', (req, res) => {
 })
 
 downloadRouter.post('/resume/:id', (req, res) => {
+  if (isUserSourceDisabled(req.user?.id)) {
+    const err = createSourceDisabledError()
+    return res.status(403).json({ error: err.message, code: err.code })
+  }
   if (!getTaskForUser(req.user, req.params.id)) {
     return res.status(404).json({ error: '任务不存在' })
   }
@@ -480,6 +496,10 @@ downloadRouter.post('/pause-all', (req, res) => {
 })
 
 downloadRouter.post('/resume-all', (req, res) => {
+  if (isUserSourceDisabled(req.user?.id)) {
+    const err = createSourceDisabledError()
+    return res.status(403).json({ error: err.message, code: err.code })
+  }
   const ids = filterTaskIdsForUser(req.user, normalizeTaskIds(req.body?.ids))
   const count = resumeTasks(ids)
   res.json({ ok: true, count })
@@ -488,6 +508,10 @@ downloadRouter.post('/resume-all', (req, res) => {
 /** 用户确认：以降一档音质重新下载；确认后本批任务自动逐档下降，不再逐首询问 */
 downloadRouter.post('/confirm-downgrade/:id', (req, res) => {
   try {
+    if (isUserSourceDisabled(req.user?.id)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     const row = getTaskForUser(req.user, req.params.id)
     if (!row) return res.status(404).json({ error: '任务不存在' })
     const meta = parseTaskMeta(row)
@@ -532,6 +556,10 @@ downloadRouter.post('/reject-downgrade/:id', (req, res) => {
 /** 同名文件已存在：仍下载当前音质（与本地其它格式并存，不删已有文件） */
 downloadRouter.post('/confirm-exist/:id', (req, res) => {
   try {
+    if (isUserSourceDisabled(req.user?.id)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     const row = getTaskForUser(req.user, req.params.id)
     if (!row) return res.status(404).json({ error: '任务不存在' })
     if (row.status !== 'await_exist') {
@@ -578,6 +606,10 @@ downloadRouter.post('/skip-exist/:id', (req, res) => {
 /** 用户确认：切换到指定音源继续下载 */
 downloadRouter.post('/confirm-source/:id', (req, res) => {
   try {
+    if (isUserSourceDisabled(req.user?.id)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     const row = getTaskForUser(req.user, req.params.id)
     if (!row) return res.status(404).json({ error: '任务不存在' })
     const sourceApiId = String(req.body?.sourceApiId || '').trim()
@@ -1423,6 +1455,9 @@ export function setDownloadUrlValidatorForTest(fn) {
 }
 
 export async function resolveDownloadUrl(source, quality, musicInfo, settings, meta = {}, userId = null, opts = {}) {
+  if (isUserSourceDisabled(userId)) {
+    throw createSourceDisabledError()
+  }
   if (!isPlatformEnabled(userId, source)) {
     const name = AVAILABLE_SOURCES[source]?.name || source
     throw new Error(`平台「${name}」已关闭，请在设置 → 音源管理中开启`)

@@ -3,7 +3,7 @@ import fs from 'fs'
 import path from 'path'
 import needle from 'needle'
 import { requestSourceWithMeta, hasActiveSource } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { buildMusicInfo } from '../utils/musicInfo.js'
 import { fetchTrackLyric, fetchTrackCover } from '../utils/trackMeta.js'
 import { resolveCoverUrl } from '../utils/cover.js'
@@ -264,6 +264,10 @@ export async function resolvePlayStreamRel(req) {
       code: 'PLUGIN_CAPABILITY_DISABLED',
       capabilityId: 'playUrlResolve',
     })
+  }
+
+  if (isUserSourceDisabled(req.user?.id)) {
+    throw createSourceDisabledError('管理员已禁用当前账号的在线音源权限，仅可使用本地音乐库')
   }
 
   if (!isPlatformEnabled(req.user?.id, source)) {

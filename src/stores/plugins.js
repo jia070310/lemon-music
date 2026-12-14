@@ -18,6 +18,8 @@ const OPEN_FLAGS = {
   hasOnlineDownload: true,
   hasSourceManage: true,
   hasLyricCoverMeta: true,
+  sourcePolicy: 'default',
+  onlineDisabled: false,
 }
 
 export const pluginFlags = computed(() => {
@@ -32,9 +34,11 @@ export const pluginFlags = computed(() => {
     hasDiscover: Boolean(f.hasDiscover),
     hasPlayUrl: Boolean(f.hasPlayUrl),
     hasOnlineDownload: Boolean(f.hasOnlineDownload),
-    // 音源管理 Tab 随音源包；歌词/封面补全始终可用
+    // 音源管理 Tab 仅管理员可见；歌词/封面补全始终可用
     hasSourceManage: Boolean(f.hasSourceManage),
     hasLyricCoverMeta: f.hasLyricCoverMeta !== false,
+    sourcePolicy: f.sourcePolicy === 'disabled' ? 'disabled' : 'default',
+    onlineDisabled: Boolean(f.onlineDisabled) || f.sourcePolicy === 'disabled',
   }
 })
 
@@ -88,6 +92,9 @@ export function canPlayOnlineTracks() {
 }
 
 export function onlinePlayDisabledMessage() {
+  if (pluginFlags.value.onlineDisabled) {
+    return '管理员已禁用当前账号的在线音源权限，仅可使用本地音乐库'
+  }
   return '当前无网络平台播放功能，请在插件商店导入并启用相应插件'
 }
 
