@@ -1104,14 +1104,12 @@ let playbackAheadPromoting = false
 /** 下一曲取链预取（缩短 ended 后空窗，利于黑屏/锁屏连播） */
 let nextUrlPrefetchKey = ''
 let nextUrlPrefetchInFlight = false
-/** 自动连播进行中（供黑屏保活 / 就绪等待降门槛） */
+/** 自动连播进行中（供黑屏 / 就绪等待降门槛） */
 let autoAdvanceInFlight = false
-/** 黑屏下用静音 loop 保活 Media Session，避免取链空窗丢掉自动播放权限 */
-let backgroundKeepAliveActive = false
 /** 黑屏连播被拦后，回前台自动续播 */
 let pendingBackgroundAutoplayResume = false
-/** 与下方解锁片同源；提前声明供黑屏保活使用 */
-const KEEP_ALIVE_SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
+/** 漫游：下一曲已切上但自动播放被拦时，推迟到真正开播后再移除已播曲 */
+let pendingRoamFinishedKey = ''
 
 function isDocumentHidden() {
   try {
@@ -1121,34 +1119,26 @@ function isDocumentHidden() {
   }
 }
 
-async function startBackgroundKeepAlive() {
-  if (!audio || !isDocumentHidden() || dlnaCastingUdn.value) return false
-  suppressAudioFocusPause += 1
-  try {
-    backgroundKeepAliveActive = true
-    try { audio.loop = true } catch {}
-    audio.src = KEEP_ALIVE_SILENT_WAV
-    try { audio.load() } catch {}
-    hasMediaSrc = false
-    try {
-      await audio.play()
-    } catch {
-      backgroundKeepAliveActive = false
-      try { audio.loop = false } catch {}
-      return false
-    }
-    return !audio.paused
-  } finally {
-    suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
+function commitRoamFinishedRemoval(finishedKey) {
+  const key = String(finishedKey || '').trim()
+  if (!key) return false
+  const fi = playQueue.value.findIndex((e) => e?.key === key)
+  if (fi < 0) {
+    if (pendingRoamFinishedKey === key) pendingRoamFinishedKey = ''
+    return false
   }
-}
-
-function stopBackgroundKeepAlive() {
-  if (!backgroundKeepAliveActive) return
-  backgroundKeepAliveActive = false
-  try {
-    if (audio) audio.loop = false
-  } catch {}
+  const entry = playQueue.value[fi]
+  playQueue.value.splice(fi, 1)
+  if (entry?.item) {
+    try { removeRoamTrack(entry.item) } catch {}
+  }
+  if (currentQueueIndex.value > fi) currentQueueIndex.value -= 1
+  else if (currentQueueIndex.value >= playQueue.value.length) {
+    currentQueueIndex.value = Math.max(0, playQueue.value.length - 1)
+  }
+  if (pendingRoamFinishedKey === key) pendingRoamFinishedKey = ''
+  saveQueueState()
+  return true
 }
 
 /**
@@ -5133,8 +5123,9 @@ function resolveNextIndex(fromAuto = false) {
 }
 
 /**
- * 黑屏下 ended 常延迟/丢失：曲终前主动切下一曲，缩小空窗保住自动播放权限。
- * 锁屏时先切到静音 loop（仍处在「正在播放」会话内），再异步取链，避免 NotAllowedError。
+ * 曲终前主动切下一曲（缩小 ended 空窗）。
+ * 黑屏绝不要提早切：playTrackAt 会先 pause/mute，取链又要数秒，听感就是「差几秒没播完」+ 下一曲 UI 已亮却无声。
+ * 黑屏只预取链接，等原生 ended；仅在极近终点（ended 丢失兜底）才切。
  */
 function maybeAdvanceNearEnd() {
   if (endedHandling || autoAdvanceInFlight || dlnaCastingUdn.value) return
@@ -5145,15 +5136,8 @@ function maybeAdvanceNearEnd() {
   if (!(dur > 3) || !Number.isFinite(t)) return
   const remain = dur - t
   if (remain < -0.5) return
-  // 黑屏更早切入；前台仍靠近曲终再切，避免听感截尾
-  const threshold = isDocumentHidden() ? 1.2 : 0.28
+  const threshold = isDocumentHidden() ? 0.08 : 0.28
   if (remain > threshold) return
-  if (isDocumentHidden() && !backgroundKeepAliveActive) {
-    startBackgroundKeepAlive()
-      .catch(() => false)
-      .finally(() => { onTrackEnded() })
-    return
-  }
   onTrackEnded()
 }
 
@@ -5161,7 +5145,7 @@ function maybeAdvanceNearEnd() {
 function maybePrefetchNextPlayUrl() {
   if (nextUrlPrefetchInFlight || dlnaCastingUdn.value) return
   if (isPaused.value || !audio || audio.paused || audio.ended) return
-  if (backgroundKeepAliveActive || isSilentUnlockPlayback(audio)) return
+  if (isSilentUnlockPlayback(audio)) return
   if (playMode.value === 'single') return
   if (loadingPlay.value || endedHandling) return
 
@@ -5294,16 +5278,21 @@ export function initPlayer() {
     // 黑屏连播曾被拦：回前台立刻续播已就绪的下一曲
     if (pendingBackgroundAutoplayResume && audio && hasMediaSrc && !dlnaCastingUdn.value) {
       pendingBackgroundAutoplayResume = false
+      const roamKey = pendingRoamFinishedKey
       suppressAudioFocusPause += 1
-      audio.play()
+      playAudioWithBackgroundRetry(audio)
         .then(() => {
           isPaused.value = false
           playerError.value = ''
           endPlaybackBuffer()
+          if (roamKey) commitRoamFinishedRemoval(roamKey)
           syncMediaSessionPlaybackState()
           syncMediaSessionPosition()
         })
-        .catch(() => {})
+        .catch(() => {
+          // 仍被拦：保持挂起，下次回前台或用户点播放再试
+          pendingBackgroundAutoplayResume = true
+        })
         .finally(() => {
           suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
         })
@@ -5421,70 +5410,85 @@ async function onTrackEnded() {
   }
 }
 
-/** 漫游歌单自动连播：清已播 + 残歌少时自动续填后再播下一首 */
+/** 漫游歌单自动连播：成功开播后再清已播；残歌少时自动续填 */
 async function playNextRoamAuto() {
   autoAdvanceInFlight = true
   try {
-  const finished = playQueue.value[currentQueueIndex.value]
-  if (finished) {
-    removeRoamTrack(finished.item)
-    playQueue.value.splice(currentQueueIndex.value, 1)
-    if (currentQueueIndex.value >= playQueue.value.length) {
-      currentQueueIndex.value = playQueue.value.length - 1
+    const finishedIdx = currentQueueIndex.value
+    const finished = finishedIdx >= 0 ? playQueue.value[finishedIdx] : null
+    const finishedKey = finished?.key || ''
+
+    // 预留即将移除的一首，残歌阈值提前续填
+    if (playQueue.value.length <= ROAM_REFILL_THRESHOLD + (finishedKey ? 1 : 0)) {
+      maybeRefillRoamQueue()
     }
-    saveQueueState()
-  }
 
-  if (playQueue.value.length <= ROAM_REFILL_THRESHOLD) {
-    maybeRefillRoamQueue()
-  }
-
-  if (!playQueue.value.length) {
-    activeDynamicList.value = null
-    isPaused.value = true
-    return
-  }
-
-  if (isDocumentHidden() && audio && !backgroundKeepAliveActive) {
-    await startBackgroundKeepAlive()
-  }
-
-  const maxSkip = Math.min(playQueue.value.length, 8)
-  const tried = new Set()
-  for (let i = 0; i < maxSkip; i++) {
-    const next = resolveNextRoamIndex()
-    if (next < 0) {
+    if (!playQueue.value.length) {
+      activeDynamicList.value = null
       isPaused.value = true
       return
     }
-    if (tried.has(next)) {
-      isPaused.value = true
-      return
-    }
-    tried.add(next)
-    try {
-      await playTrackAt(next, { fromAutoAdvance: true })
-      return
-    } catch (e) {
-      if (e?.aborted) return
-      if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) {
-        pendingBackgroundAutoplayResume = true
+
+    const maxSkip = Math.min(playQueue.value.length, 8)
+    const tried = new Set()
+    for (let i = 0; i < maxSkip; i++) {
+      let next
+      if (playMode.value === 'random') {
+        next = pickRandomIndex(finishedIdx)
+      } else {
+        next = finishedIdx + 1
+        if (next >= playQueue.value.length) {
+          if (playMode.value === 'loop') next = 0
+          else {
+            // 顺序播完：现在可以移除已播并停住
+            if (finishedKey) commitRoamFinishedRemoval(finishedKey)
+            isPaused.value = true
+            return
+          }
+        }
+      }
+      if (next === finishedIdx && playQueue.value.length > 1) {
+        next = (finishedIdx + 1) % playQueue.value.length
+      }
+      if (next < 0 || next >= playQueue.value.length) {
+        isPaused.value = true
         return
       }
-      if (i === 0) showPlayerNotice('当前曲目无法播放，已跳过', 4000)
+      if (tried.has(next)) {
+        isPaused.value = true
+        return
+      }
+      tried.add(next)
+      // 插件停用等：跳过
+      const entry = playQueue.value[next]
+      const pluginBlock = queueEntryPluginBlockReason(entry)
+      if (pluginBlock) {
+        if (i === 0) showPlayerNotice(pluginBlock, 5000)
+        continue
+      }
+      try {
+        await playTrackAt(next, { fromAutoAdvance: true })
+        if (finishedKey) commitRoamFinishedRemoval(finishedKey)
+        return
+      } catch (e) {
+        if (e?.aborted) return
+        if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) {
+          // 下一曲 UI 已切上但未真正开播：先别删上一首，回前台开播后再删
+          pendingRoamFinishedKey = finishedKey
+          pendingBackgroundAutoplayResume = true
+          return
+        }
+        if (i === 0) showPlayerNotice('当前曲目无法播放，已跳过', 4000)
+      }
     }
-  }
-  isPaused.value = true
+    isPaused.value = true
   } finally {
     autoAdvanceInFlight = false
-    if (!loadingPlay.value) stopBackgroundKeepAlive()
   }
 }
 
 /**
- * 漫游模式下一首下标：
- * 已播曲目已从队列删除，splice 后 currentQueueIndex 仍指向下一首；
- * 列表/循环模式直接播当前位置即可，不要 +1；随机模式仍随机选。
+ * 漫游模式下一首下标（已播已移除时）：列表/循环播当前位置，随机另选。
  */
 function resolveNextRoamIndex() {
   const len = playQueue.value.length
@@ -5570,10 +5574,7 @@ async function playNextAuto() {
       isPaused.value = true
       return
     }
-    // 黑屏：无论当前是否已 ended，取链前都切静音 loop 保活（须在长 await 之前）
-    if (isDocumentHidden() && audio && !backgroundKeepAliveActive) {
-      await startBackgroundKeepAlive()
-    }
+    // 取链前保留当前真实 src：静音片保活会清 hasMediaSrc，反而丢掉连播与播放栏状态
     const radioMode = queueSource.value === 'radio'
     const maxSkip = Math.min(playQueue.value.length, 8)
     const tried = new Set()
@@ -5643,7 +5644,6 @@ async function playNextAuto() {
   showPlayerNotice(radioMode ? '连续多台无法播放，已暂停' : '连续多首无法播放，已暂停', 5000)
   } finally {
     autoAdvanceInFlight = false
-    if (!loadingPlay.value) stopBackgroundKeepAlive()
   }
 }
 
@@ -6251,8 +6251,6 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     }
     applyAudioCrossOrigin(audio, url)
     try { audio.muted = false } catch {}
-    // 与保活无缝衔接：关 loop 后立刻换真实 src 并 early play，勿先 pause 保活片
-    backgroundKeepAliveActive = false
     try { audio.loop = false } catch {}
     audio.src = authedUrl
     hasMediaSrc = true
@@ -6434,6 +6432,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     }
     isPaused.value = false
     pendingBackgroundAutoplayResume = false
+    if (pendingRoamFinishedKey) commitRoamFinishedRemoval(pendingRoamFinishedKey)
   }
 
   clearPlaybackError()
@@ -7123,8 +7122,8 @@ export function setActiveDynamicList(listId) {
 }
 
 /**
- * 用指定曲目列表替换播放队列并立即播放（漫游播放入口使用）。
- * 同时标记当前为漫游动态歌单（驱动自动续填/已播清理逻辑）。
+ * 用指定曲目列表替换播放队列并立即播放。
+ * 传 dynamic:true 时标记为漫游动态歌单（自动续填/已播清理）；默认保留完整队列。
  */
 export async function startPlayTracks(tracks, sourceOverride = '', opts = {}) {
   if (sourceOverride && typeof sourceOverride === 'object') {
@@ -7183,7 +7182,8 @@ export async function startPlayTracks(tracks, sourceOverride = '', opts = {}) {
     playQueue.value = dedup
     playHistory = []
 
-    activeDynamicList.value = listIsPodcast || listIsRadio || opts.dynamic === false ? null : ROAM_PLAYLIST_ID
+    // 仅显式 dynamic:true（漫游入口）才启用已播移除/续填；普通「播放全部」保留完整队列
+    activeDynamicList.value = opts.dynamic === true ? ROAM_PLAYLIST_ID : null
     if (currentQueueIndex.value >= playQueue.value.length) currentQueueIndex.value = -1
     const resumeTime = Number(opts.resumeTime) || 0
     const podcastProgress = opts.podcastProgress === 'skip' ? 'skip' : 'auto'
@@ -7309,6 +7309,8 @@ export function resetPlaybackForAuthChange() {
   try { stopPlay() } catch {
     try { pauseLocalPlayback() } catch {}
   }
+  pendingBackgroundAutoplayResume = false
+  pendingRoamFinishedKey = ''
   playQueue.value = []
   playHistory = []
   currentQueueIndex.value = -1
@@ -7554,8 +7556,12 @@ export async function playTrackAt(index, {
   loadingPlay.value = item.id
   beginPlaybackBuffer()
 
-  // 先停旧声再解锁：避免 capture 阶段 unlock 把上一曲又 play，与新曲叠加
-  muteCurrentAudioForSwitch()
+  // 自动连播：取链前不要 pause/mute 当前曲，否则黑屏会丢掉自动播放权限，且听感上提前掐尾
+  // 用户手势切歌仍立刻停旧声，避免双声
+  const keepPlayingUntilSwap = Boolean(fromAutoAdvance)
+  if (!keepPlayingUntilSwap) {
+    muteCurrentAudioForSwitch()
+  }
   silenceCachedAudioElements()
   silenceOrphanHostAudioElements({ exceptEl: audio })
 
@@ -7564,13 +7570,15 @@ export async function playTrackAt(index, {
   }
 
   if (prevIndex >= 0 && prevIndex !== index) {
-    const prevEntry = playQueue.value[prevIndex]
-    if (prevEntry?.key) stashMediaAudio(prevEntry.key)
-    else {
-      hardStopAudioElement(audio, { clearSrc: true })
-      silenceCachedAudioElements()
+    if (!keepPlayingUntilSwap) {
+      const prevEntry = playQueue.value[prevIndex]
+      if (prevEntry?.key) stashMediaAudio(prevEntry.key)
+      else {
+        hardStopAudioElement(audio, { clearSrc: true })
+        silenceCachedAudioElements()
+      }
     }
-  } else {
+  } else if (!keepPlayingUntilSwap) {
     // 同曲重进或无上一曲：仍清掉缓存里其它在播元素，防止双声叠加
     silenceCachedAudioElements()
   }
@@ -8606,6 +8614,8 @@ export async function togglePause() {
       }
       await audio.play()
       clearPlaybackError()
+      pendingBackgroundAutoplayResume = false
+      if (pendingRoamFinishedKey) commitRoamFinishedRemoval(pendingRoamFinishedKey)
       // 勿只等 playing 事件：本地流/代理偶发不触发时 UI 会一直卡在缓冲（显示暂停图标却无声）
       endPlaybackBuffer()
       isPaused.value = false

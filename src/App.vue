@@ -1717,7 +1717,7 @@ watch(
     if (!ready) return
     const prevId = prev?.[2]
     const prevRole = prev?.[3]
-    if (valid && userId) {
+    if (valid && userId && getToken()) {
       if ((prevId && prevId !== userId) || (prevRole && role && prevRole !== role)) {
         resetSessionScopedAppState()
       } else if (!prevId) {
@@ -1727,7 +1727,8 @@ watch(
       loadLibrarySongColumns(api).catch(() => {})
       loadLibraryHotUpdateSetting(api).catch(() => {})
       initSessionScopedAppState()
-    } else {
+    } else if (!getToken()) {
+      // 仅确认无登录态时清空；sessionValid 短暂 false / 回前台抖动勿清播放队列与插件路由
       resetSessionScopedAppState()
     }
   },

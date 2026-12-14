@@ -166,19 +166,19 @@
           </div>
           <div class="plugin-actions">
             <template v-if="isAdmin">
-              <label class="access-control" :title="`访问权限（清单默认：${accessLabel(p.defaultAccess)}）`">
+              <div class="access-control" :title="`访问权限（清单默认：${accessLabel(p.defaultAccess)}）`">
                 <span class="access-label">访问权限</span>
-                <select
-                  class="access-select"
-                  :value="p.accessOverride || 'default'"
+                <AppSelect
+                  :model-value="p.accessOverride || 'default'"
+                  :options="accessOptionsFor(p)"
+                  size="sm"
+                  block
+                  min-width="140px"
                   :disabled="busyId === p.id"
-                  @change="changeAccess(p, $event.target.value)"
-                >
-                  <option value="default">默认（{{ accessLabel(p.defaultAccess) }}）</option>
-                  <option value="admin">仅管理员</option>
-                  <option value="all">全员可用</option>
-                </select>
-              </label>
+                  :title="`访问权限（清单默认：${accessLabel(p.defaultAccess)}）`"
+                  @change="(v) => changeAccess(p, v)"
+                />
+              </div>
               <button
                 v-if="!p.enabled"
                 type="button"
@@ -312,6 +312,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api.js'
+import AppSelect from '../components/AppSelect.vue'
 import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
@@ -431,6 +432,14 @@ function badgeKind(p) {
 
 function accessLabel(mode) {
   return mode === 'admin' ? '仅管理员' : '全员可用'
+}
+
+function accessOptionsFor(p) {
+  return [
+    { value: 'default', label: `默认（${accessLabel(p?.defaultAccess)}）` },
+    { value: 'admin', label: '仅管理员' },
+    { value: 'all', label: '全员可用' },
+  ]
 }
 
 async function reloadLocal() {
@@ -1004,19 +1013,8 @@ onMounted(async () => {
   font-size: 0.72rem;
   color: var(--text-muted, #888);
 }
-.access-select {
+.access-control :deep(.app-select) {
   width: 100%;
-  box-sizing: border-box;
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
-  background: var(--surface, transparent);
-  color: var(--text, inherit);
-  font-size: 0.8rem;
-}
-.access-select:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
 }
 .linkish {
   text-align: center;
