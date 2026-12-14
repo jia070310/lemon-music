@@ -12,6 +12,10 @@ import { bindOnlineMedia, unbindOnlineMedia } from './onlineMediaRegistry.js'
 import { registerPluginUi } from './uiRegistry.js'
 import { subscribePluginEvent } from './eventBus.js'
 import { createPluginServices } from './pluginServices.js'
+import {
+  parseManifestAccess,
+  rememberPluginDefaultAccess,
+} from './accessControl.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const hostRequire = createRequire(path.join(__dirname, '../../package.json'))
@@ -132,12 +136,14 @@ export function readPluginManifest(pluginDir) {
   if (!capabilities.length) {
     throw Object.assign(new Error('清单未声明 contributes.capabilities'), { code: 'MANIFEST_INVALID' })
   }
+  const access = parseManifestAccess(raw.access)
   return {
     id,
     name,
     version,
     description: String(raw.description || ''),
     main,
+    access,
     permissions: Array.isArray(raw.permissions) ? raw.permissions.map(String) : [],
     contributes: { capabilities },
     engines: { lemonPlugin },
@@ -260,6 +266,7 @@ export async function activatePluginDir(pluginDir, meta = {}) {
   }
 
   rememberPluginDir(manifest.id, pluginDir)
+  rememberPluginDefaultAccess(manifest.id, manifest.access)
   try {
     await activate(api)
   } catch (err) {

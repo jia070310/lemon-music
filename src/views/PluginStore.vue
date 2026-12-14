@@ -146,6 +146,14 @@
                 {{ p.storeBadge }}
               </span>
               <span v-if="p.enabled" class="badge on">已启用</span>
+              <span v-if="p.effectiveAccess === 'admin'" class="badge admin-only">仅管理员</span>
+              <span
+                v-if="isAdmin && p.accessOverride"
+                class="badge override"
+                :title="`清单默认：${accessLabel(p.defaultAccess)}；管理员已覆盖为：${accessLabel(p.accessOverride)}`"
+              >
+                自定义权限
+              </span>
             </div>
             <p class="plugin-desc">{{ p.description || '无简介' }}</p>
             <p class="plugin-meta">
@@ -158,6 +166,19 @@
           </div>
           <div class="plugin-actions">
             <template v-if="isAdmin">
+              <label class="access-control" :title="`访问权限（清单默认：${accessLabel(p.defaultAccess)}）`">
+                <span class="access-label">访问权限</span>
+                <select
+                  class="access-select"
+                  :value="p.accessOverride || 'default'"
+                  :disabled="busyId === p.id"
+                  @change="changeAccess(p, $event.target.value)"
+                >
+                  <option value="default">默认（{{ accessLabel(p.defaultAccess) }}）</option>
+                  <option value="admin">仅管理员</option>
+                  <option value="all">全员可用</option>
+                </select>
+              </label>
               <button
                 v-if="!p.enabled"
                 type="button"
@@ -408,6 +429,10 @@ function badgeKind(p) {
   return 'import'
 }
 
+function accessLabel(mode) {
+  return mode === 'admin' ? '仅管理员' : '全员可用'
+}
+
 async function reloadLocal() {
   loading.value = true
   try {
@@ -579,6 +604,26 @@ async function disable(p) {
     busyId.value = ''
   }
   reloadOnline(false).catch(() => {})
+}
+
+async function changeAccess(p, nextAccess) {
+  const value = String(nextAccess || '').trim()
+  if (!value || busyId.value === p.id) return
+  busyId.value = p.id
+  error.value = ''
+  notice.value = ''
+  try {
+    await applyCatalog(await api.plugins.setAccess(p.id, value))
+    const label = value === 'default'
+      ? `恢复默认（${accessLabel(p.defaultAccess)}）`
+      : accessLabel(value)
+    notice.value = `已更新「${p.name}」访问权限：${label}`
+  } catch (e) {
+    error.value = formatUserError(e, '更新访问权限失败')
+    await reloadLocal().catch(() => {})
+  } finally {
+    busyId.value = ''
+  }
 }
 
 async function enableLocal(p) {
@@ -924,6 +969,14 @@ onMounted(async () => {
 .badge.warn {
   background: color-mix(in srgb, #c80 28%, transparent);
 }
+.badge.admin-only {
+  background: color-mix(in srgb, #c84b31 24%, transparent);
+  color: var(--text, inherit);
+}
+.badge.override {
+  background: color-mix(in srgb, var(--accent, #6a4) 18%, transparent);
+  color: var(--text, inherit);
+}
 .plugin-desc {
   margin: 0 0 8px;
   font-size: 0.9rem;
@@ -940,7 +993,30 @@ onMounted(async () => {
   flex-direction: column;
   gap: 8px;
   align-items: stretch;
-  min-width: 118px;
+  min-width: 148px;
+}
+.access-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.access-label {
+  font-size: 0.72rem;
+  color: var(--text-muted, #888);
+}
+.access-select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
+  background: var(--surface, transparent);
+  color: var(--text, inherit);
+  font-size: 0.8rem;
+}
+.access-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 .linkish {
   text-align: center;
