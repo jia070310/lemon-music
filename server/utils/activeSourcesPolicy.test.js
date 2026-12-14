@@ -15,6 +15,7 @@ import {
   getGlobalActiveSourceIds,
   setGlobalDefaultSourceIds,
   getUserSourcePolicy,
+  isUserSourceDisabled,
   getStoredActiveSourceIds,
   getUserSourceAccessSummary,
   saveActiveSourceIds,
@@ -55,6 +56,9 @@ import { backupRouter } from '../routes/backup.js'
 import { subsonicRouter } from '../routes/subsonic.js'
 import { getPluginBootstrap } from '../plugin/pluginStore.js'
 import { fetchTrackLyric, fetchTrackCover } from './trackMeta.js'
+import { ensureRadioTables } from './radioStore.js'
+import { upsertRadioBrowserStations } from './radioBrowserIndex.js'
+import { ensurePodcastTables } from './podcastStore.js'
 import { onlineMvIdOf } from './subsonicIds.js'
 import {
   searchOnlineMvs,
@@ -1068,4 +1072,451 @@ test('Plan B #10 (SRC-POLICY-004): pluginStore.getPluginBootstrap 读取策略�
   assert.equal(invalidBoot.flags.sourcePolicy, 'disabled')
   assert.equal(invalidBoot.flags.onlineDisabled, true)
   assert.equal(invalidBoot.flags.hasAnyOnline, false)
+})
+
+test('Plan B #11 (SRC-POLICY-001 R3): 电台未登记公共 URL 无法经签发接口绕过 disabled 代理门控，已登记电台/播客正常放行', async () => {
+  registerCapabilities('test.sp.radio.r3', {
+    apiVersion: 1,
+    capabilities: {
+      radio: {},
+    },
+  })
+  ensureRadioTables()
+  ensurePodcastTables()
+  const db = getDB()
+
+  const makeMockRes = () => {
+    const out = { statusCode: 200, body: null, headers: {}, headersSent: false, writableEnded: false, destroyed: false }
+    out.setHeader = (k, v) => { out.headers[k.toLowerCase()] = v }
+    out.status = (code) => { out.statusCode = code; return out }
+    out.json = (obj) => { out.body = obj; out.headersSent = true; out.writableEnded = true; return out }
+    out.end = () => { out.headersSent = true; out.writableEnded = true; return out }
+    out.on = () => out
+    return out
+  }
+
+  let upstreamCalls = 0
+  const proxyHandler = createPlayProxyHandler({
+    isAllowedUrlFn: () => true,
+    assertUrlFn: async (u) => new URL(u),
+    resolveRedirectsFn: async (u) => u,
+    hasCapabilityFn: (cap) => cap === 'radio' || cap === 'podcast',
+    getStreamFn: () => {
+      upstreamCalls += 1
+      const listeners = new Map()
+      return {
+        on(ev, fn) { listeners.set(ev, fn); return this },
+        pipe() {
+          const onHeader = listeners.get('header')
+          if (onHeader) onHeader(200, { 'content-type': 'audio/mpeg' })
+          const onDone = listeners.get('done')
+          if (onDone) onDone()
+        },
+        resume() {},
+      }
+    },
+  })
+
+  try {
+    setUserSourcePolicy(memberB.id, 'disabled')
+    setUserSourcePolicy(memberA.id, 'default')
+
+    // 1) 负例：disabled 账号携带未登记公共 URL 走真实签发入口 POST /api/play/url → 直接 403 SOURCE_POLICY_DISABLED
+    const unregUrl = 'https://8.8.8.8/unregistered-bypass-audio.mp3'
+    const signDenied = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      streamUrl: unregUrl,
+    })
+    assert.equal(signDenied.status, 403)
+    assert.equal(signDenied.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    const signDeniedByUrl = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      url: 'https://1.1.1.1/another-unregistered.mp3',
+    })
+    assert.equal(signDeniedByUrl.status, 403)
+    assert.equal(signDeniedByUrl.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    // 紧接着直接请求 /api/play/proxy?source=radio&url=... 同样返回 403 SOURCE_POLICY_DISABLED
+    const proxyDenied = await reqJson(
+      'GET',
+      `/api/play/proxy?url=${encodeURIComponent(unregUrl)}&source=radio`,
+      memberBToken,
+    )
+    assert.equal(proxyDenied.status, 403)
+    assert.equal(proxyDenied.json?.code, 'SOURCE_POLICY_DISABLED')
+
+    // 2) 负例：default 账号签发未登记直链后被管理员切为 disabled，原签发代理 URL 绝不进入白名单，访问 proxy 仍 403
+    const unregDefaultUrl = 'https://8.8.8.8/default-unregistered-stream.mp3'
+    const defaultSign = await reqJson('POST', '/api/play/url', memberAToken, {
+      source: 'radio',
+      streamUrl: unregDefaultUrl,
+    })
+    assert.equal(defaultSign.status, 200)
+    assert.match(String(defaultSign.json?.url || ''), /\/api\/play\/proxy\?/)
+
+    setUserSourcePolicy(memberA.id, 'disabled')
+    const parsedProxyUrl = new URL(defaultSign.json.url, baseUrl)
+    const afterDisableProxy = await reqJson(
+      'GET',
+      `${parsedProxyUrl.pathname}?url=${encodeURIComponent(parsedProxyUrl.searchParams.get('url'))}&source=radio`,
+      memberAToken,
+    )
+    assert.equal(afterDisableProxy.status, 403)
+    assert.equal(afterDisableProxy.json?.code, 'SOURCE_POLICY_DISABLED')
+    assert.equal(upstreamCalls, 0)
+
+    // 3) 正向：服务端公共电台目录索引中已登记频道 → disabled 账号可走真实签发入口并经代理放行
+    const catalogUuid = 'rb-r3-verified-uuid-1'
+    const catalogUrl = 'https://8.8.8.8/public-catalog-radio.mp3'
+    upsertRadioBrowserStations([{
+      stationuuid: catalogUuid,
+      name: 'Verified Public Radio',
+      url: catalogUrl,
+      countrycode: 'CN',
+      votes: 100,
+    }])
+    const catalogSign = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      radioStationId: catalogUuid,
+    })
+    assert.equal(catalogSign.status, 200)
+    assert.equal(catalogSign.json?.radio, true)
+    const catProxyParsed = new URL(catalogSign.json.url, baseUrl)
+    assert.equal(catProxyParsed.searchParams.get('url'), catalogUrl)
+
+    const catRes = makeMockRes()
+    await proxyHandler({
+      method: 'GET',
+      originalUrl: '/api/play/proxy',
+      query: { url: catProxyParsed.searchParams.get('url'), source: 'radio' },
+      headers: {},
+      user: memberB,
+      on: () => {},
+    }, catRes)
+    assert.equal(catRes.statusCode, 200)
+    assert.equal(upstreamCalls, 1)
+
+    // 4) 正向：用户已收藏电台频道 → disabled 账号可走真实签发入口并经代理放行
+    const savedStationId = 'st-r3-saved-1'
+    const savedStationUrl = 'https://8.8.8.8/saved-station.mp3'
+    db.prepare(`
+      INSERT OR REPLACE INTO radio_stations (id, user_id, name, url, source)
+      VALUES (?, ?, 'Saved FM', ?, 'user')
+    `).run(savedStationId, memberB.id, savedStationUrl)
+
+    const savedSign = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'radio',
+      radioStationId: savedStationId,
+    })
+    assert.equal(savedSign.status, 200)
+    const savedProxyParsed = new URL(savedSign.json.url, baseUrl)
+    const savedRes = makeMockRes()
+    await proxyHandler({
+      method: 'GET',
+      originalUrl: '/api/play/proxy',
+      query: { url: savedProxyParsed.searchParams.get('url'), source: 'radio' },
+      headers: {},
+      user: memberB,
+      on: () => {},
+    }, savedRes)
+    assert.equal(savedRes.statusCode, 200)
+    assert.equal(upstreamCalls, 2)
+
+    // 5) 正向：已订阅播客剧集 → disabled 账号可走真实签发入口并经代理放行
+    const feedId = 'pod-feed-r3-1'
+    const epId = 'pod-ep-r3-1'
+    const epUrl = 'https://8.8.8.8/subscribed-episode.mp3'
+    db.prepare(`
+      INSERT OR REPLACE INTO podcast_feeds (id, user_id, url, title)
+      VALUES (?, ?, 'https://8.8.8.8/feed.xml', 'Tech Pod')
+    `).run(feedId, memberB.id)
+    db.prepare(`
+      INSERT OR REPLACE INTO podcast_episodes (id, feed_id, guid, title, audio_url)
+      VALUES (?, ?, 'guid-r3-1', 'Episode 1', ?)
+    `).run(epId, feedId, epUrl)
+
+    const podSign = await reqJson('POST', '/api/play/url', memberBToken, {
+      source: 'podcast',
+      podcastEpisodeId: epId,
+    })
+    assert.equal(podSign.status, 200)
+    assert.equal(podSign.json?.podcast, true)
+    const podProxyParsed = new URL(podSign.json.url, baseUrl)
+    const podRes = makeMockRes()
+    await proxyHandler({
+      method: 'GET',
+      originalUrl: '/api/play/proxy',
+      query: { url: podProxyParsed.searchParams.get('url'), source: 'podcast' },
+      headers: {},
+      user: memberB,
+      on: () => {},
+    }, podRes)
+    assert.equal(podRes.statusCode, 200)
+    assert.equal(upstreamCalls, 3)
+  } finally {
+    unregisterPlugin('test.sp.radio.r3')
+    setUserSourcePolicy(memberA.id, 'default')
+    setUserSourcePolicy(memberB.id, 'disabled')
+  }
+})
+
+test('Plan B #12 (SRC-POLICY-003 R3): 远程时长探测挂起与暂存校验期间撤权均及时中止、标错且彻底清理临时文件', async () => {
+  await reqJson('PUT', '/api/source/default-active', adminToken, { ids: ['src_one'] })
+  const db = getDB()
+  const saveDir = path.join(tmpRoot, 'dl-r3-save')
+  fs.mkdirSync(saveDir, { recursive: true })
+
+  // 1) 远程时长探测挂起期间撤权
+  let probeRequestStarted
+  const probeEntered = new Promise((resolve) => { probeRequestStarted = resolve })
+  const pendingProbeSockets = new Set()
+  const probeHangServer = http.createServer((req, res) => {
+    pendingProbeSockets.add(req.socket)
+    req.socket.on('close', () => pendingProbeSockets.delete(req.socket))
+    probeRequestStarted()
+    // 故意不返回响应头/数据，模拟慢远程时长探测挂起
+    void res
+  })
+  await new Promise((resolve) => probeHangServer.listen(0, '127.0.0.1', resolve))
+  const probePort = probeHangServer.address().port
+  const probeHangUrl = `http://127.0.0.1:${probePort}/slow-probe.mp3`
+
+  // 2) 暂存校验期间撤权用的快速音频服务（完整下完进入 staging 目录）
+  const audioPayload = Buffer.concat([
+    Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    Buffer.alloc(4096, 0x55),
+  ])
+  const fastAudioServer = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'audio/mpeg',
+      'Content-Length': String(audioPayload.length),
+    })
+    res.end(audioPayload)
+  })
+  await new Promise((resolve) => fastAudioServer.listen(0, '127.0.0.1', resolve))
+  const audioPort = fastAudioServer.address().port
+  const fastAudioUrl = `http://127.0.0.1:${audioPort}/staged-track.mp3`
+
+  setDownloadUrlValidatorForTest(async (u) => new URL(u))
+  try {
+    // 场景 A：远程时长探测挂起期间管理员撤权
+    setUserSourcePolicy(memberA.id, 'default')
+    const probeTaskId = 'dl_r3_probe_hang_1'
+    db.prepare(`
+      INSERT OR REPLACE INTO download_tasks (id, user_id, name, singer, album, source, quality, status, progress, meta)
+      VALUES (?, ?, 'Probe Hang Song', 'Tester', 'AlbumA', 'tx', '128k', 'downloading', 0, ?)
+    `).run(probeTaskId, memberA.id, JSON.stringify({ songId: 'mid_probe_1', source: 'tx', duration: 200 }))
+    const probeTaskRow = db.prepare('SELECT * FROM download_tasks WHERE id = ?').get(probeTaskId)
+
+    const t0 = Date.now()
+    const probeRunPromise = runDownloadTaskForTest(
+      probeTaskRow,
+      { 'download.savePath': saveDir, 'download.fileName': '歌名 - 歌手' },
+      new AbortController(),
+      {
+        resolveDownloadUrlFn: async () => ({ url: probeHangUrl, sourceInfo: { sourceId: 'src_one' } }),
+      },
+    )
+    await probeEntered
+    // 管理员在远程时长探测挂起瞬间撤销在线源权限
+    setUserSourcePolicy(memberA.id, 'disabled')
+    await probeRunPromise
+    const elapsedMs = Date.now() - t0
+    assert.ok(elapsedMs < 4000, `远程时长探测应随撤权立即中止而非苦等超时，实际耗时 ${elapsedMs}ms`)
+
+    const probeAfter = db.prepare('SELECT status, error, file_path FROM download_tasks WHERE id = ?').get(probeTaskId)
+    assert.equal(probeAfter?.status, 'error', '探测期撤权任务必须统一标为 error，绝不可滞留 downloading')
+    assert.match(String(probeAfter?.error || ''), /禁用.*在线音源/)
+    assert.equal(fs.readdirSync(saveDir).length, 0, '探测期撤权不得落盘任何成品')
+
+    // 场景 B：暂存文件时长校验（probeFileDurationSeconds）挂起期间撤权
+    setUserSourcePolicy(memberA.id, 'default')
+    const stageDurTaskId = 'dl_r3_stage_dur_2'
+    db.prepare(`
+      INSERT OR REPLACE INTO download_tasks (id, user_id, name, singer, album, source, quality, status, progress, meta)
+      VALUES (?, ?, 'Staged Dur Song', 'Tester', 'AlbumB', 'tx', '128k', 'downloading', 0, ?)
+    `).run(stageDurTaskId, memberA.id, JSON.stringify({ songId: 'mid_stage_2', source: 'tx', duration: 200 }))
+    const stageDurRow = db.prepare('SELECT * FROM download_tasks WHERE id = ?').get(stageDurTaskId)
+
+    let capturedStagedPath1 = ''
+    let stageDurEnteredResolve
+    const stageDurEntered = new Promise((resolve) => { stageDurEnteredResolve = resolve })
+    let releaseStageDurHang = null
+    const stageDurRun = runDownloadTaskForTest(
+      stageDurRow,
+      { 'download.savePath': saveDir, 'download.fileName': '歌名 - 歌手' },
+      new AbortController(),
+      {
+        resolveDownloadUrlFn: async () => ({ url: fastAudioUrl, sourceInfo: { sourceId: 'src_one' } }),
+        probeRemoteDurationFn: async () => 200,
+        probeFileDurationFn: (stagedPath) => {
+          capturedStagedPath1 = stagedPath
+          stageDurEnteredResolve()
+          return new Promise((resolve) => {
+            releaseStageDurHang = () => resolve(200)
+          })
+        },
+      },
+    )
+    await stageDurEntered
+    assert.ok(capturedStagedPath1 && fs.existsSync(capturedStagedPath1), '进入暂存校验时暂存文件应已真实落盘')
+    const stagingDir1 = path.dirname(capturedStagedPath1)
+
+    setUserSourcePolicy(memberA.id, 'disabled')
+    await stageDurRun
+    if (releaseStageDurHang) releaseStageDurHang()
+
+    const stageDurAfter = db.prepare('SELECT status, error FROM download_tasks WHERE id = ?').get(stageDurTaskId)
+    assert.equal(stageDurAfter?.status, 'error', '暂存时长校验期撤权必须统一标为 error')
+    assert.match(String(stageDurAfter?.error || ''), /禁用.*在线音源/)
+    assert.equal(fs.existsSync(capturedStagedPath1), false, '暂存音频文件必须被彻底清理')
+    assert.equal(fs.existsSync(stagingDir1), false, '暂存目录必须被彻底清理')
+    assert.equal(fs.readdirSync(saveDir).length, 0, '撤权后不得发布成品到下载目录')
+
+    // 场景 C：暂存音质门槛校验（probeLocalFileQuality）挂起期间撤权
+    setUserSourcePolicy(memberA.id, 'default')
+    const stageQualTaskId = 'dl_r3_stage_qual_3'
+    db.prepare(`
+      INSERT OR REPLACE INTO download_tasks (id, user_id, name, singer, album, source, quality, status, progress, meta)
+      VALUES (?, ?, 'Staged Quality Song', 'Tester', 'AlbumC', 'tx', '320k', 'downloading', 0, ?)
+    `).run(
+      stageQualTaskId,
+      memberA.id,
+      JSON.stringify({ songId: 'mid_stage_3', source: 'tx', duration: 200, qualityPolicy: 'floor', qualityFloor: '320k' }),
+    )
+    const stageQualRow = db.prepare('SELECT * FROM download_tasks WHERE id = ?').get(stageQualTaskId)
+
+    let capturedStagedPath2 = ''
+    let stageQualEnteredResolve
+    const stageQualEntered = new Promise((resolve) => { stageQualEnteredResolve = resolve })
+    let releaseStageQualHang = null
+    const stageQualRun = runDownloadTaskForTest(
+      stageQualRow,
+      { 'download.savePath': saveDir, 'download.fileName': '歌名 - 歌手' },
+      new AbortController(),
+      {
+        resolveDownloadUrlFn: async () => ({ url: fastAudioUrl, sourceInfo: { sourceId: 'src_one' } }),
+        probeRemoteDurationFn: async () => 200,
+        probeFileDurationFn: async () => 200,
+        verifyDownloadedAudioFn: async () => null,
+        probeLocalQualityFn: (stagedPath) => {
+          capturedStagedPath2 = stagedPath
+          stageQualEnteredResolve()
+          return new Promise((resolve) => {
+            releaseStageQualHang = () => resolve({ qualityVerified: true, verifiedQuality: '320k', isLossless: false })
+          })
+        },
+      },
+    )
+    await stageQualEntered
+    assert.ok(capturedStagedPath2 && fs.existsSync(capturedStagedPath2), '进入音质门槛校验时暂存文件应已真实落盘')
+    const stagingDir2 = path.dirname(capturedStagedPath2)
+
+    setUserSourcePolicy(memberA.id, 'disabled')
+    await stageQualRun
+    if (releaseStageQualHang) releaseStageQualHang()
+
+    const stageQualAfter = db.prepare('SELECT status, error FROM download_tasks WHERE id = ?').get(stageQualTaskId)
+    assert.equal(stageQualAfter?.status, 'error', '暂存音质校验期撤权必须统一标为 error')
+    assert.match(String(stageQualAfter?.error || ''), /禁用.*在线音源/)
+    assert.equal(fs.existsSync(capturedStagedPath2), false, '音质校验期撤权必须清理暂存文件')
+    assert.equal(fs.existsSync(stagingDir2), false, '音质校验期撤权必须清理暂存目录')
+    assert.equal(fs.readdirSync(saveDir).length, 0, '撤权后不得发布成品到下载目录')
+  } finally {
+    setDownloadUrlValidatorForTest(null)
+    for (const sock of pendingProbeSockets) {
+      try { sock.destroy() } catch {}
+    }
+    try { probeHangServer.closeAllConnections?.() } catch {}
+    try { fastAudioServer.closeAllConnections?.() } catch {}
+    await new Promise((resolve) => probeHangServer.close(resolve))
+    await new Promise((resolve) => fastAudioServer.close(resolve))
+    try { fs.rmSync(saveDir, { recursive: true, force: true }) } catch {}
+    setUserSourcePolicy(memberA.id, 'default')
+  }
+})
+
+test('Plan B #13 (SRC-POLICY-004 R3): 数据库未知/损坏原始策略值按 fail-closed 收紧，缺省与历史 custom 保持 default 兼容', async () => {
+  await reqJson('PUT', '/api/source/default-active', adminToken, { ids: ['src_one'] })
+  const db = getDB()
+  bindOnlineMedia({
+    AVAILABLE_SOURCES: {
+      tx: { name: 'QQ音乐', key: 'tx' },
+      wy: { name: '网易云音乐', key: 'wy' },
+    },
+    searchMusic: async () => ({ list: [], total: 0 }),
+  })
+
+  try {
+    // 1) 直接向数据库写入损坏/未知原始策略值 → activeSources、在线接口与生产 pluginStore.getPluginBootstrap 全部 fail-closed 收紧
+    for (const badRaw of ['corrupted_policy', 'unknown_xxx', 'enabled']) {
+      db.prepare(`
+        INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)
+        ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+      `).run(memberA.id, SOURCE_POLICY_KEY, badRaw)
+
+      assert.equal(getUserSourcePolicy(memberA.id), 'disabled', `未知策略 ${badRaw} 必须 fail-closed 返回 disabled`)
+      assert.equal(isUserSourceDisabled(memberA.id), true)
+      assert.deepEqual(getStoredActiveSourceIds(memberA.id), [])
+      const summary = getUserSourceAccessSummary(memberA.id)
+      assert.equal(summary.sourcePolicy, 'disabled')
+      assert.equal(summary.isFollowingDefault, false)
+      assert.deepEqual(summary.effectiveSourceIds, [])
+
+      // 生产 getPluginBootstrap（不注入 mock getter）真实走 activeSources.getUserSourcePolicy 收紧全部在线能力
+      const boot = getPluginBootstrap(memberA)
+      assert.equal(boot.flags.sourcePolicy, 'disabled')
+      assert.equal(boot.flags.onlineDisabled, true)
+      assert.equal(boot.flags.hasAnyOnline, false)
+      assert.equal(boot.flags.hasOnlineSearch, false)
+      assert.equal(boot.flags.hasDiscover, false)
+      assert.equal(boot.flags.hasPlayUrl, false)
+      assert.equal(boot.flags.hasOnlineDownload, false)
+      assert.equal(boot.flags.hasSourceManage, false)
+      assert.equal(boot.flags.hasOnlineSubsonic, false)
+
+      // 在线 HTTP 接口全部按 403 SOURCE_POLICY_DISABLED 拦截
+      const searchRes = await reqJson('GET', '/api/search?keyword=test&source=tx', memberAToken)
+      assert.equal(searchRes.status, 403)
+      assert.equal(searchRes.json?.code, 'SOURCE_POLICY_DISABLED')
+
+      const proxyRes = await reqJson(
+        'GET',
+        '/api/play/proxy?url=https%3A%2F%2Fcdn.example.com%2Ftrack.mp3&source=tx',
+        memberAToken,
+      )
+      assert.equal(proxyRes.status, 403)
+      assert.equal(proxyRes.json?.code, 'SOURCE_POLICY_DISABLED')
+    }
+
+    // 2) 对照组：未设置（null）、空串 '' 以及历史存量 'custom' 均平滑兼容为 'default'
+    db.prepare('DELETE FROM user_settings WHERE user_id = ? AND key = ?').run(memberA.id, SOURCE_POLICY_KEY)
+    assert.equal(getUserSourcePolicy(memberA.id), 'default')
+    assert.equal(isUserSourceDisabled(memberA.id), false)
+    assert.deepEqual(getStoredActiveSourceIds(memberA.id), ['src_one'])
+    assert.equal(getPluginBootstrap(memberA).flags.sourcePolicy, 'default')
+    assert.equal(getPluginBootstrap(memberA).flags.onlineDisabled, false)
+
+    for (const compatRaw of ['', '   ', 'custom', 'CUSTOM', 'default']) {
+      db.prepare(`
+        INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)
+        ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+      `).run(memberA.id, SOURCE_POLICY_KEY, compatRaw)
+
+      assert.equal(getUserSourcePolicy(memberA.id), 'default', `兼容值 "${compatRaw}" 应平滑解释为 default`)
+      assert.equal(isUserSourceDisabled(memberA.id), false)
+      assert.deepEqual(getStoredActiveSourceIds(memberA.id), ['src_one'])
+      const okBoot = getPluginBootstrap(memberA)
+      assert.equal(okBoot.flags.sourcePolicy, 'default')
+      assert.equal(okBoot.flags.onlineDisabled, false)
+      assert.equal(okBoot.flags.hasAnyOnline, true)
+
+      const okSearch = await reqJson('GET', '/api/search?keyword=test&source=tx', memberAToken)
+      assert.equal(okSearch.status, 200)
+    }
+  } finally {
+    unbindOnlineMedia()
+    setUserSourcePolicy(memberA.id, 'default')
+  }
 })

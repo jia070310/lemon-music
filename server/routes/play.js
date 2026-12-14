@@ -56,6 +56,10 @@ import { isPlatformEnabled } from '../utils/enabledPlatforms.js'
 import { AVAILABLE_SOURCES } from '../plugin/onlineMediaRegistry.js'
 import { getEpisodeForUser } from '../utils/podcastStore.js'
 import { getStationForUser, resolveStreamUrl } from '../utils/radioStore.js'
+import {
+  getRadioBrowserStationFromIndex,
+  getRadioBrowserStationByUrlFromIndex,
+} from '../utils/radioBrowserIndex.js'
 
 export const playRouter = Router()
 
@@ -236,10 +240,25 @@ export async function resolvePlayStreamRel(req) {
   const radioStationId = String(body.radioStationId || '').trim()
   if (source === 'radio' || radioStationId) {
     assertPluginCapability('radio', '电台插件已停用，请在插件商店启用后再收听')
-    const station = getStationForUser(req.user?.id, radioStationId || String(body.id || '').trim())
-    // 允许未收藏的公共台：用请求里的 streamUrl/url 直播放（与先收藏再播等价的取链路径）
+    const lookupId = radioStationId || String(body.id || '').trim()
+    const station = getStationForUser(req.user?.id, lookupId)
     const directUrl = String(body.streamUrl || body.url || '').trim()
-    const rawUrl = String(station?.url || directUrl || '').trim()
+    // 仅将服务端已登记来源（用户已收藏电台或公共目录本地索引）视为可验证的合法电台来源
+    let catalogStation = null
+    if (!station) {
+      if (lookupId) {
+        catalogStation = getRadioBrowserStationFromIndex(lookupId)
+      }
+      if (!catalogStation && directUrl) {
+        catalogStation = getRadioBrowserStationByUrlFromIndex(directUrl)
+      }
+    }
+    const verifiedStation = station || catalogStation
+    if (!verifiedStation && isUserSourceDisabled(req.user?.id)) {
+      throw createSourceDisabledError('管理员已禁用当前账号的在线音源权限，仅可播放已登记电台、已订阅播客或本地音乐库')
+    }
+    // 未禁用在线源的账号继续兼容未命中索引的公共台直链播放，但绝不将未登记客户端直传 URL 写入 disabled 代理放行白名单
+    const rawUrl = String(verifiedStation?.url || directUrl || '').trim()
     if (!rawUrl) throw httpError(404, '电台不存在', { code: 'RADIO_NOT_FOUND' })
     let streamUrl = rawUrl
     try {
@@ -247,7 +266,9 @@ export async function resolvePlayStreamRel(req) {
     } catch (e) {
       throw httpError(400, e?.message || '电台流解析失败', { code: 'RADIO_RESOLVE_FAILED' })
     }
-    rememberAllowedNonOnlineProxyUrl(req.user?.id, 'radio', streamUrl)
+    if (verifiedStation) {
+      rememberAllowedNonOnlineProxyUrl(req.user?.id, 'radio', streamUrl)
+    }
     return { rel: wrapPlayUrl(streamUrl, 'radio'), extra: { radio: true, live: true } }
   }
   const libraryTrackId = pickLibraryTrackId(body)

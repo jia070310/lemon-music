@@ -154,6 +154,16 @@ export function getRadioBrowserStationFromIndex(stationuuid) {
   return rowToStation(row)
 }
 
+export function getRadioBrowserStationByUrlFromIndex(url) {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return null
+  const target = String(url || '').trim()
+  if (!target) return null
+  const row = db.prepare('SELECT * FROM radio_browser_index WHERE url = ? LIMIT 1').get(target)
+  return rowToStation(row)
+}
+
 function escapeLike(s) {
   return String(s || '').replace(/[\\%_]/g, (ch) => `\\${ch}`)
 }

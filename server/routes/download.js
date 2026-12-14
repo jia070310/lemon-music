@@ -2908,7 +2908,13 @@ function restoreTrackIdentity(task, meta, snap) {
   meta.durationMs = snap.durationMs || 0
 }
 
-async function downloadTask(task, settings, abortSignal = null) {
+async function downloadTask(task, settings, abortSignal = null, testHooks = null) {
+  const resolveDownloadUrlFn = testHooks?.resolveDownloadUrlFn || resolveDownloadUrl
+  const probeRemoteDurationFn = testHooks?.probeRemoteDurationFn || probeRemoteAudioDurationSeconds
+  const probeFileDurationFn = testHooks?.probeFileDurationFn || probeFileDurationSeconds
+  const verifyDownloadedAudioFn = testHooks?.verifyDownloadedAudioFn || verifyDownloadedAudioFile
+  const probeLocalQualityFn = testHooks?.probeLocalQualityFn || probeLocalFileQuality
+
   const abort = abortSignal || new AbortController()
   const prevActive = activeDownloads.get(task.id)
   const activeEntry = prevActive && prevActive.abort === abort
@@ -2918,20 +2924,32 @@ async function downloadTask(task, settings, abortSignal = null) {
   activeDownloads.set(task.id, activeEntry)
   const isTaskAborted = () => downloadQueueShuttingDown || abort.signal.aborted
   const isSourcePolicyRevoked = () => Boolean(
-    activeDownloads.get(task.id)?.revokedBySourcePolicy
+    activeEntry.revokedBySourcePolicy
+    || activeDownloads.get(task.id)?.revokedBySourcePolicy
     || abort.signal?.reason?.code === 'SOURCE_POLICY_DISABLED'
     || isUserSourceDisabled(task.user_id),
   )
 
   const meta = parseTaskMeta(task)
   let sourceDisabledHandled = false
-  const handleSourceDisabledRevocation = (extraPartPath = '') => {
+  let taskCompleted = false
+  const handleSourceDisabledRevocation = (extraPaths = []) => {
     if (sourceDisabledHandled) return
     sourceDisabledHandled = true
-    if (extraPartPath) safeUnlink(extraPartPath)
+    const paths = Array.isArray(extraPaths) ? extraPaths : (extraPaths ? [extraPaths] : [])
+    for (const p of paths) {
+      if (p) cleanupDownloadPath(p)
+    }
     cleanupDownloadPath(getTaskPartPath(task.id))
     cleanupStagingDir(task.id)
     markError(task.id, '管理员已禁用当前账号的在线音源权限，下载任务已中止', meta)
+  }
+  const checkAborted = (extraPaths = []) => {
+    if (isSourcePolicyRevoked()) {
+      handleSourceDisabledRevocation(extraPaths)
+      return true
+    }
+    return isTaskAborted()
   }
   if (isSourcePolicyRevoked()) {
     handleSourceDisabledRevocation()
@@ -2962,7 +2980,7 @@ async function downloadTask(task, settings, abortSignal = null) {
   if (isPlaceholderName(task.album)) task.album = ''
   if (isPlaceholderName(meta.album)) meta.album = ''
   await ensureTaskAlbumForGrouping(task, meta, settings)
-  if (isTaskAborted()) return
+  if (checkAborted()) return
   const quality = task.quality || '320k'
   const losslessDownload = isLosslessQuality(quality)
   let lastError = null
@@ -3029,16 +3047,13 @@ async function downloadTask(task, settings, abortSignal = null) {
     let comboLastError = null
 
     for (let attempt = 1; attempt <= SAME_QUALITY_ATTEMPTS; attempt++) {
-      if (isSourcePolicyRevoked()) {
-        handleSourceDisabledRevocation()
-        return 'aborted'
-      }
-      if (downloadQueueShuttingDown || abort.signal.aborted) return 'aborted'
+      if (checkAborted()) return 'aborted'
       const latest = getDB().prepare('SELECT status FROM download_tasks WHERE id = ?').get(task.id)
       if (!latest || latest.status === 'paused') return 'aborted'
 
       let filePath = ''
       let partPath = ''
+      let stagedPath = ''
       let publishedDest = false
       let movedAsidePath = null
       let replacePathForRestore = ''
@@ -3071,21 +3086,17 @@ async function downloadTask(task, settings, abortSignal = null) {
             error: '',
           })
           if (attempt > 1) {
-            await sleep(downloadRetryDelayMs(attempt - 1, lastError, RETRY_DELAY_MS))
-            if (isTaskAborted()) return 'aborted'
+            await raceWithAbortSignal(sleep(downloadRetryDelayMs(attempt - 1, lastError, RETRY_DELAY_MS)), abort.signal)
+            if (checkAborted([partPath])) return 'aborted'
           }
         }
 
-        const { url, sourceInfo } = await resolveDownloadUrl(source, quality, musicInfo, settings, meta, task.user_id, {
+        const { url, sourceInfo } = await resolveDownloadUrlFn(source, quality, musicInfo, settings, meta, task.user_id, {
           lockedSourceId: lockedId || undefined,
           assertUrlFn: downloadUrlValidator,
           signal: abort.signal,
         })
-        if (isSourcePolicyRevoked()) {
-          handleSourceDisabledRevocation(partPath)
-          return 'aborted'
-        }
-        if (isTaskAborted()) return 'aborted'
+        if (checkAborted([partPath])) return 'aborted'
         if (sourceInfo?.sourceId && sourceInfo.sourceId !== meta.sourceApiId) {
           meta.sourceApiId = sourceInfo.sourceId
           if (sourceInfo.switched) {
@@ -3120,7 +3131,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         }
         const stagingDir = getDownloadStagingDir(task.id)
         fs.mkdirSync(stagingDir, { recursive: true })
-        let stagedPath = path.join(stagingDir, path.basename(filePath))
+        stagedPath = path.join(stagingDir, path.basename(filePath))
         // 固定 part 路径，同任务网络重试可续传；换音质则清掉旧半成品
         partPath = getTaskPartPath(task.id)
         if (meta.resumeQuality && meta.resumeQuality !== quality) {
@@ -3164,7 +3175,7 @@ async function downloadTask(task, settings, abortSignal = null) {
           const sameNameAgain = findExistingSameNameFiles(task, settings)
           if (sameNameAgain.length) {
             if (await handleExistingSameNameFile(task, meta, settings)) return 'completed'
-            if (isTaskAborted()) return 'aborted'
+            if (checkAborted([partPath, stagedPath])) return 'aborted'
             if (meta.forceRedownload) {
               delete meta.forceRedownload
               saveTaskMeta(task.id, meta)
@@ -3183,37 +3194,31 @@ async function downloadTask(task, settings, abortSignal = null) {
           duration: meta.duration || musicInfo.duration,
         })
 
-        const remoteSec = await probeRemoteAudioDurationSeconds(url, {
+        const remoteSec = await probeRemoteDurationFn(url, {
           source,
           quality,
           assertUrlFn: downloadUrlValidator,
+          signal: abort.signal,
         })
-        if (isTaskAborted()) return 'aborted'
+        if (checkAborted([partPath, stagedPath])) return 'aborted'
         const preErr = assertNotPreviewClip(remoteSec, expectedSec, { forDownload: true })
         if (preErr) {
           if (!hasAttemptLock) skipCurrentDownloadSource(meta, task.id, source)
           throw preErr
         }
 
-        if (isSourcePolicyRevoked()) {
-          handleSourceDisabledRevocation(partPath)
-          return 'aborted'
-        }
+        if (checkAborted([partPath, stagedPath])) return 'aborted'
         enteredStreamPhase = true
         await streamToFile(url, partPath, task.id, abort, quality, source, {
           assertUrlFn: downloadUrlValidator,
           userId: task.user_id,
         })
-        if (isSourcePolicyRevoked()) {
-          handleSourceDisabledRevocation(partPath)
-          return 'aborted'
-        }
-        if (isTaskAborted()) return 'aborted'
+        if (checkAborted([partPath, stagedPath])) return 'aborted'
         finalizePartFile(partPath, stagedPath)
 
         {
-          const actualSec = await probeFileDurationSeconds(stagedPath)
-          if (isTaskAborted()) return 'aborted'
+          const actualSec = await raceWithAbortSignal(probeFileDurationFn(stagedPath), abort.signal)
+          if (checkAborted([partPath, stagedPath])) return 'aborted'
           const checkSec = actualSec > 0 ? actualSec : remoteSec
           const postErr = assertNotPreviewClip(checkSec, expectedSec, { forDownload: true })
           if (postErr) {
@@ -3229,13 +3234,13 @@ async function downloadTask(task, settings, abortSignal = null) {
           }
 
           // 写标签前核验暂存文件原生内嵌标签与时长，拦住上游吐错歌（如自带无关歌手标签/严重偏长）
-          const wrongAudioErr = await verifyDownloadedAudioFile(stagedPath, {
+          const wrongAudioErr = await raceWithAbortSignal(verifyDownloadedAudioFn(stagedPath, {
             title: task.name || musicInfo.name || '',
             artist: task.singer || meta.albumArtist || musicInfo.singer || '',
             expectedSec,
             actualSec: checkSec,
-          })
-          if (isTaskAborted()) return 'aborted'
+          }), abort.signal)
+          if (checkAborted([partPath, stagedPath])) return 'aborted'
           if (wrongAudioErr) {
             cleanupDownloadPath(stagedPath)
             cleanupStagingDir(task.id)
@@ -3287,8 +3292,8 @@ async function downloadTask(task, settings, abortSignal = null) {
             ? normalizeQualityFloor(meta.qualityFloor)
             : ''
           if (effectiveFloor) {
-            const probedStaged = await probeLocalFileQuality(stagedPath)
-            if (isTaskAborted()) return 'aborted'
+            const probedStaged = await raceWithAbortSignal(probeLocalQualityFn(stagedPath), abort.signal)
+            if (checkAborted([partPath, stagedPath])) return 'aborted'
             const floorEval = evaluateVerifiedQualityFloor(probedStaged, effectiveFloor)
             if (floorEval.meetsQualityFloor !== true) {
               cleanupDownloadPath(stagedPath)
@@ -3332,12 +3337,7 @@ async function downloadTask(task, settings, abortSignal = null) {
 
         // 先写标签到暂存文件，再挪动原文件，缩短「原文件已离开原位」的窗口
         await writeMetaIfNeeded(task, meta, stagedPath, ext, settings, abort)
-        if (isSourcePolicyRevoked()) {
-          cleanupDownloadPath(stagedPath)
-          handleSourceDisabledRevocation(partPath)
-          return 'aborted'
-        }
-        if (isTaskAborted()) return 'aborted'
+        if (checkAborted([partPath, stagedPath])) return 'aborted'
 
         // 发布前同步防覆盖校验（闭合 await writeMetaIfNeeded 期间并发占位归位/并存的 TOCTOU 窗口）
         if (relocatedFromPlaceholder && protectReplacePath
@@ -3348,6 +3348,7 @@ async function downloadTask(task, settings, abortSignal = null) {
           && fs.existsSync(filePath)) {
           filePath = allocateCoexistFilePath(filePath, quality)
         }
+        if (checkAborted([partPath, stagedPath])) return 'aborted'
 
         // 发布前挪走原文件：保留→归档；同路径覆盖→临时备份。失败可回滚。
         if (replacePath && fs.existsSync(replacePath)) {
@@ -3386,6 +3387,7 @@ async function downloadTask(task, settings, abortSignal = null) {
           .run(filePath, task.id)
         // 已成功入库：后续清原文件/备份失败不再回滚，避免已完成任务被 catch 撤掉
         replaceCommitted = true
+        taskCompleted = true
 
         if (replacePath) {
           try {
@@ -3451,8 +3453,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         }
         // 管理员禁用在线源撤权中止：立即清理全部半成品/暂存文件并标记失败，绝不保留 .part 或继续重试
         if (e?.code === 'SOURCE_POLICY_DISABLED' || isSourcePolicyRevoked()) {
-          cleanupDownloadPath(partPath)
-          handleSourceDisabledRevocation(partPath)
+          handleSourceDisabledRevocation([partPath, stagedPath])
           return 'aborted'
         }
         // 暂停或服务优雅停机中止：保留 .part 半成品以便断点续传，直接退出不标失败
@@ -3491,7 +3492,7 @@ async function downloadTask(task, settings, abortSignal = null) {
       }
     }
 
-    if (downloadQueueShuttingDown || abort.signal.aborted) return 'aborted'
+    if (checkAborted()) return 'aborted'
     const feedbackSourceId = meta.sourceApiId || lockedId || ''
     if (feedbackSourceId && comboLastError) {
       recordDownloadSourceFeedback(feedbackSourceId, source, {
@@ -3510,8 +3511,11 @@ async function downloadTask(task, settings, abortSignal = null) {
 
   try {
     // 取链前先按「主文件名」检测本地同名（扩展名不同也算），避免无效请求
-    if (await handleExistingSameNameFile(task, meta, settings)) return
-    if (isTaskAborted()) return
+    if (await handleExistingSameNameFile(task, meta, settings)) {
+      taskCompleted = true
+      return
+    }
+    if (checkAborted()) return
 
     let hadAttemptFailure = false
 
@@ -3542,7 +3546,7 @@ async function downloadTask(task, settings, abortSignal = null) {
             if (outcome === 'completed' || outcome === 'aborted') return
             hadAttemptFailure = true
           }
-          if (downloadQueueShuttingDown || abort.signal.aborted) return
+          if (checkAborted()) return
           if (isNoActiveSourceError(lastError)) break
           if (!allowCrossPlatform) break
           try {
@@ -3560,7 +3564,7 @@ async function downloadTask(task, settings, abortSignal = null) {
             const switched = await tryCrossPlatformSameQuality(task, meta, quality, settings, abort, {
               lockedSourceId: attemptSid || '',
             })
-            if (isTaskAborted()) return
+            if (checkAborted()) return
             if (switched) {
               lastError = null
               continue
@@ -3570,7 +3574,7 @@ async function downloadTask(task, settings, abortSignal = null) {
           }
           break
         }
-        if (downloadQueueShuttingDown || abort.signal.aborted) return
+        if (checkAborted()) return
         if (isNoActiveSourceError(lastError) && si === sourceOrder.length - 1) break
       }
 
@@ -3600,7 +3604,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         )
 
         for (const sid of orderedResume) {
-          if (isTaskAborted()) return
+          if (checkAborted()) return
           const pairKey = `${sid}|${currentPlatform}`
           if (triedPairs.has(pairKey)) continue
           triedPairs.add(pairKey)
@@ -3657,7 +3661,7 @@ async function downloadTask(task, settings, abortSignal = null) {
       }
 
       for (const sid of phase1Sources) {
-        if (isTaskAborted()) return
+        if (checkAborted()) return
         const pairKey = `${sid}|${originalPlatform}`
         if (triedPairs.has(pairKey)) continue
         triedPairs.add(pairKey)
@@ -3693,7 +3697,7 @@ async function downloadTask(task, settings, abortSignal = null) {
       }
 
       // 阶段二：原平台所有激活源均无法交付目标音质 → 再跨平台同档补源（每平台单次搜索，按健康度遍历支持源，绝不重跑已失败组合）
-      if (allowCrossPlatform && !isTaskAborted()) {
+      if (allowCrossPlatform && !checkAborted()) {
         const knownSinger = String(task.singer || meta.albumArtist || '').trim()
         const hasKnownArtist = Boolean(knownSinger && !isPlaceholderName(knownSinger))
         const requireArtistMatch = Boolean(meta.replacePath) || hasKnownArtist
@@ -3703,7 +3707,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         let announcedCrossPlatform = false
 
         for (const targetPlat of candidatePlatforms) {
-          if (isTaskAborted()) return
+          if (checkAborted()) return
           const supporting = activeIds.filter((id) =>
             sourceSupportsPlatformForDownload(task.user_id, id, targetPlat),
           )
@@ -3736,7 +3740,7 @@ async function downloadTask(task, settings, abortSignal = null) {
           } catch (e) {
             console.warn(`[下载] ${task.name} 跨平台搜索(${targetPlat})失败: ${e.message}`)
           }
-          if (isTaskAborted()) return
+          if (checkAborted()) return
           triedPlatforms.add(targetPlat)
           if (!hit) {
             rememberTriedPlatform(meta, targetPlat)
@@ -3750,7 +3754,7 @@ async function downloadTask(task, settings, abortSignal = null) {
           const platHitSnap = snapshotTrackIdentity(task, meta)
 
           for (const sid of orderedForPlat) {
-            if (isTaskAborted()) return
+            if (checkAborted()) return
             const pairKey = `${sid}|${targetPlat}`
             if (triedPairs.has(pairKey)) continue
             triedPairs.add(pairKey)
@@ -3784,7 +3788,7 @@ async function downloadTask(task, settings, abortSignal = null) {
       }
     }
 
-    if (downloadQueueShuttingDown || abort.signal.aborted) return
+    if (checkAborted()) return
     // 失败收尾：不要按路径名删除音乐库里已有成品（仅清本任务跟踪产物与 .part）
     cleanupTaskDownloadArtifacts(task, meta, settings, { onlyTracked: true })
     clearTaskStoredFilePath(task.id)
@@ -3867,14 +3871,19 @@ async function downloadTask(task, settings, abortSignal = null) {
     }
     if (e.name === 'AbortError' || abort?.signal?.aborted || downloadQueueShuttingDown) return
     markError(task.id, e.message || '下载失败', meta)
+  } finally {
+    // 最终兜底：只要未完成落盘且已触发在线源禁用撤权，确保绝不绕过统一清理与标错
+    if (!taskCompleted && isSourcePolicyRevoked() && !sourceDisabledHandled) {
+      handleSourceDisabledRevocation()
+    }
   }
 }
 
 /** 仅限单测进程内受控执行单个下载任务（带 activeDownloads 生命周期注册与释放） */
-export async function runDownloadTaskForTest(task, settings, abort = new AbortController()) {
+export async function runDownloadTaskForTest(task, settings, abort = new AbortController(), testHooks = null) {
   activeDownloads.set(task.id, { abort, userId: task.user_id || null, revokedBySourcePolicy: false })
   try {
-    return await downloadTask(task, settings || taskSettings(task), abort)
+    return await downloadTask(task, settings || taskSettings(task), abort, testHooks)
   } finally {
     activeDownloads.delete(task.id)
   }

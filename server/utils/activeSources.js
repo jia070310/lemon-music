@@ -22,6 +22,19 @@ export function normalizeSourcePolicy(raw, fallback = 'default') {
   return fallback
 }
 
+/**
+ * 解析数据库中已落库的原始音源策略值（严格 fail-closed）：
+ * - 未设置（null / undefined / 空串）及历史存量 'custom' → 平滑兼容为 'default'
+ * - 显式 'default' → 'default'
+ * - 显式 'disabled' 或任何不可识别/损坏的原始策略值 → 统一按 'disabled' 收紧，绝不静默折叠放权
+ */
+export function resolveStoredSourcePolicy(raw) {
+  if (raw == null) return 'default'
+  const v = String(raw).trim().toLowerCase()
+  if (!v || v === 'default' || v === 'custom') return 'default'
+  return 'disabled'
+}
+
 export function createSourceDisabledError(message = '管理员已禁用当前账号的在线音源权限') {
   const err = new Error(message)
   err.status = 403
@@ -99,18 +112,14 @@ export function setGlobalDefaultSourceIds(ids) {
 }
 
 /**
- * 读取用户的音源策略（严格只读，绝不惰性写库）：
- * - 显式配置了 source.policy = 'disabled' → 返回 'disabled'
- * - 其他任意情况（包括 'default'、未设置、以及历史遗留的 'custom' 或个人 source.active）
- *   一律平滑回落为 'default'（跟随管理员维护的全员默认启用源）
+ * 读取用户的音源策略（严格只读，绝不惰性写库；未知/损坏值 fail-closed）：
+ * - 未设置（null / 空串）、'default' 以及历史存量 'custom' → 返回 'default'（跟随管理员维护的全员默认启用源）
+ * - 'disabled' 以及数据库中出现的任何不可识别/损坏的原始策略值 → 统一 fail-closed 返回 'disabled'
  */
 export function getUserSourcePolicy(userId = null) {
   if (!userId) return 'default'
   const rawPolicy = readUserSettingRaw(userId, SOURCE_POLICY_KEY)
-  if (rawPolicy != null && String(rawPolicy).trim().toLowerCase() === 'disabled') {
-    return 'disabled'
-  }
-  return 'default'
+  return resolveStoredSourcePolicy(rawPolicy)
 }
 
 /**
