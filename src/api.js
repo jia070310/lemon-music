@@ -965,6 +965,7 @@ export const api = {
     }),
     enable: (id) => request('/plugins/enable', { method: 'POST', body: { id } }),
     disable: (id) => request('/plugins/disable', { method: 'POST', body: { id } }),
+    setAccess: (id, access) => request('/plugins/access', { method: 'PUT', body: { id, access } }),
     uninstall: (id) => request('/plugins/uninstall', { method: 'POST', body: { id } }),
     importZip: async (file) => {
       const form = new FormData()

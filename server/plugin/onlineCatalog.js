@@ -1114,7 +1114,7 @@ export async function installPluginFromOnline(opts = {}) {
 /** 合并本机状态，便于商店展示「已安装 / 可更新」 */
 export async function getOnlineCatalogWithLocal(opts = {}) {
   const online = await fetchOnlinePluginCatalog(opts)
-  const local = listPluginCatalog()
+  const local = listPluginCatalog({ includeAdminOnly: opts.includeAdminOnly !== false })
   const byId = new Map((local.plugins || []).map((p) => [p.id, p]))
   return {
     ...online,

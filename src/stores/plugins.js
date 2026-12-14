@@ -43,6 +43,14 @@ let lastFetchAt = 0
 let fetchSeq = 0
 const BOOTSTRAP_TTL_MS = 60_000
 
+export function resetPluginBootstrap() {
+  fetchSeq += 1
+  loading = null
+  lastFetchAt = 0
+  pluginBootstrap.value = null
+  pluginBootstrapReady.value = false
+}
+
 export async function refreshPluginBootstrap({ force = false } = {}) {
   if (!force && pluginBootstrapReady.value && (Date.now() - lastFetchAt) < BOOTSTRAP_TTL_MS) {
     return pluginBootstrap.value

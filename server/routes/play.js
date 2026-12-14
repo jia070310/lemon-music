@@ -38,7 +38,6 @@ import { ensureSmoothPlayAac, canSmoothOrRepairTranscode, warmSmoothPlayAac } fr
 import { m4aNeedsBrowserTranscode } from '../utils/audioFormat.js'
 import { ensureFlacCoverSafeForBrowser } from '../meta.js'
 import { assertPluginCapability } from '../plugin/guards.js'
-import { hasCapability } from '../plugin/capabilityRegistry.js'
 import {
   emitPluginEvent,
   hasPluginEventListeners,
@@ -192,14 +191,14 @@ export async function resolvePlayStreamRel(req) {
   const { songId, source, quality, sourceApiId, skipSourceIds, refresh } = body
   const podcastEpisodeId = String(body.podcastEpisodeId || body.episodeId || '').trim()
   if (source === 'podcast' || podcastEpisodeId) {
-    assertPluginCapability('podcast', '播客插件已停用，请在插件商店启用后再收听')
+    assertPluginCapability('podcast', '播客插件已停用，请在插件商店启用后再收听', req.user)
     const ep = getEpisodeForUser(req.user?.id, podcastEpisodeId || String(body.id || '').trim())
     if (!ep?.audioUrl) throw httpError(404, '播客节目不存在', { code: 'PODCAST_NOT_FOUND' })
     return { rel: wrapPlayUrl(ep.audioUrl, 'podcast'), extra: { podcast: true } }
   }
   const radioStationId = String(body.radioStationId || '').trim()
   if (source === 'radio' || radioStationId) {
-    assertPluginCapability('radio', '电台插件已停用，请在插件商店启用后再收听')
+    assertPluginCapability('radio', '电台插件已停用，请在插件商店启用后再收听', req.user)
     const station = getStationForUser(req.user?.id, radioStationId || String(body.id || '').trim())
     // 允许未收藏的公共台：用请求里的 streamUrl/url 直播放（与先收藏再播等价的取链路径）
     const directUrl = String(body.streamUrl || body.url || '').trim()
@@ -259,12 +258,7 @@ export async function resolvePlayStreamRel(req) {
   if (!songId || !source) throw httpError(400, '缺少歌曲信息')
 
   // 仅拦截网络取链试听；/lyric、/cover、标签匹配仍属核心，不检查此能力
-  if (!hasCapability('playUrlResolve')) {
-    throw httpError(403, '当前无网络平台播放功能，请在插件商店导入并启用相应插件', {
-      code: 'PLUGIN_CAPABILITY_DISABLED',
-      capabilityId: 'playUrlResolve',
-    })
-  }
+  assertPluginCapability('playUrlResolve', '当前无网络平台播放功能，请在插件商店导入并启用相应插件', req.user)
 
   if (!isPlatformEnabled(req.user?.id, source)) {
     const name = AVAILABLE_SOURCES[source]?.name || source

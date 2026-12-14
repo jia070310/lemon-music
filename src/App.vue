@@ -853,7 +853,13 @@ import {
   isAuthenticated, needsSetup,
 } from './utils/auth.js'
 import { pluginFlags, refreshPluginBootstrap, thirdPartyNavItems } from './stores/plugins.js'
-import { ensurePluginUiSync, pluginContentFixed, pluginHidePlayerBar } from './stores/pluginUi.js'
+import {
+  ensurePluginUiSync,
+  loadPluginUi,
+  pluginContentFixed,
+  pluginHidePlayerBar,
+  resetPluginUiState,
+} from './stores/pluginUi.js'
 import { useRouter } from 'vue-router'
 import { applyTheme, theme, THEME_KEY, COLOR_SCHEME_KEY, CUSTOM_COLOR_KEY, colorScheme } from './utils/theme.js'
 import {
@@ -1619,6 +1625,7 @@ function toggleTheme() {
 function resetSessionScopedAppState() {
   try { cancelSourceFallback() } catch {}
   try { resetPlaybackForAuthChange() } catch {}
+  try { resetPluginUiState() } catch {}
   downgradePrompt.value = null
   downgradeQueue.splice(0, downgradeQueue.length)
   downloadSourcePrompt.value = null
@@ -1630,7 +1637,7 @@ function resetSessionScopedAppState() {
 
 function initSessionScopedAppState() {
   if (!getToken() || !isSessionValid.value) return
-  refreshPluginBootstrap({ force: true }).catch(() => {})
+  loadPluginUi({ force: true }).catch(() => {})
   checkPluginStoreUpdates().catch(() => {})
   loadPendingDowngradePrompts()
   loadPendingDownloadSourcePrompts()
@@ -1699,17 +1706,21 @@ watch([isAuthReady, isSessionValid], ([ready, valid]) => {
 }, { immediate: true })
 
 watch(
-  () => [isAuthReady.value, isSessionValid.value, currentUser.value?.id],
-  ([ready, valid, userId], prev = []) => {
+  () => [isAuthReady.value, isSessionValid.value, currentUser.value?.id, currentUser.value?.role],
+  ([ready, valid, userId, role], prev = []) => {
     if (!ready) return
     const prevId = prev?.[2]
+    const prevRole = prev?.[3]
     if (valid && userId) {
-      if (prevId && prevId !== userId) resetSessionScopedAppState()
+      if ((prevId && prevId !== userId) || (prevRole && role && prevRole !== role)) {
+        resetSessionScopedAppState()
+      }
       initLibraryUserData(api, currentUser.value).catch(() => {})
       loadLibrarySongColumns(api).catch(() => {})
       loadLibraryHotUpdateSetting(api).catch(() => {})
       initSessionScopedAppState()
     } else {
+      resetPluginUiState()
       resetLibraryUserData()
     }
   },
