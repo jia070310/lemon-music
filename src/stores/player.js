@@ -1104,6 +1104,14 @@ let playbackAheadPromoting = false
 /** 下一曲取链预取（缩短 ended 后空窗，利于黑屏/锁屏连播） */
 let nextUrlPrefetchKey = ''
 let nextUrlPrefetchInFlight = false
+/** 自动连播进行中（供黑屏保活 / 就绪等待降门槛） */
+let autoAdvanceInFlight = false
+/** 黑屏下用静音 loop 保活 Media Session，避免取链空窗丢掉自动播放权限 */
+let backgroundKeepAliveActive = false
+/** 黑屏连播被拦后，回前台自动续播 */
+let pendingBackgroundAutoplayResume = false
+/** 与下方解锁片同源；提前声明供黑屏保活使用 */
+const KEEP_ALIVE_SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
 
 function isDocumentHidden() {
   try {
@@ -1111,6 +1119,36 @@ function isDocumentHidden() {
   } catch {
     return false
   }
+}
+
+async function startBackgroundKeepAlive() {
+  if (!audio || !isDocumentHidden() || dlnaCastingUdn.value) return false
+  suppressAudioFocusPause += 1
+  try {
+    backgroundKeepAliveActive = true
+    try { audio.loop = true } catch {}
+    audio.src = KEEP_ALIVE_SILENT_WAV
+    try { audio.load() } catch {}
+    hasMediaSrc = false
+    try {
+      await audio.play()
+    } catch {
+      backgroundKeepAliveActive = false
+      try { audio.loop = false } catch {}
+      return false
+    }
+    return !audio.paused
+  } finally {
+    suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
+  }
+}
+
+function stopBackgroundKeepAlive() {
+  if (!backgroundKeepAliveActive) return
+  backgroundKeepAliveActive = false
+  try {
+    if (audio) audio.loop = false
+  } catch {}
 }
 
 function stopPlaybackAhead() {
@@ -2476,6 +2514,7 @@ function bindAudioElementEvents(el) {
       flushPodcastProgress()
     }
     maybePrefetchNextPlayUrl()
+    maybeAdvanceNearEnd()
   })
   el.addEventListener('loadedmetadata', () => {
     if (audio !== el) return
@@ -5060,16 +5099,37 @@ function resolveNextIndex(fromAuto = false) {
   return next
 }
 
+/**
+ * 黑屏下 ended 常延迟/丢失：曲终前主动切下一曲，缩小空窗保住自动播放权限。
+ */
+function maybeAdvanceNearEnd() {
+  if (endedHandling || autoAdvanceInFlight || dlnaCastingUdn.value) return
+  if (isPaused.value || !audio || audio.paused || playMode.value === 'single') return
+  if (loadingPlay.value || isSilentUnlockPlayback(audio)) return
+  const dur = Number(audio.duration) || Number(duration.value) || 0
+  const t = Number(audio.currentTime) || 0
+  if (!(dur > 3) || !Number.isFinite(t)) return
+  const remain = dur - t
+  if (remain < -0.5) return
+  // 黑屏更早切入；前台仍靠近曲终再切，避免听感截尾
+  const threshold = isDocumentHidden() ? 0.9 : 0.28
+  if (remain > threshold) return
+  onTrackEnded()
+}
+
 /** 临近曲终时预取下一曲播放链，缩短 ended→play 空窗（黑屏连播关键） */
 function maybePrefetchNextPlayUrl() {
   if (nextUrlPrefetchInFlight || dlnaCastingUdn.value) return
   if (isPaused.value || !audio || audio.paused || audio.ended) return
+  if (backgroundKeepAliveActive || isSilentUnlockPlayback(audio)) return
   if (playMode.value === 'single') return
   if (loadingPlay.value || endedHandling) return
 
   const dur = Number(audio.duration) || Number(duration.value) || 0
   const t = Number(audio.currentTime) || 0
-  if (!(dur > 12) || t < Math.max(6, dur - 50)) return
+  // 黑屏/手机：更早预取（末尾约 2 分钟），前台仍约 50s
+  const prefetchWindowSec = (isDocumentHidden() || isTouchMobileDevice()) ? 120 : 50
+  if (!(dur > 8) || t < Math.max(4, dur - prefetchWindowSec)) return
 
   const nextIdx = resolveNextIndex(true)
   if (nextIdx < 0) return
@@ -5191,6 +5251,23 @@ export function initPlayer() {
       return
     }
     restoreVisualizerAfterBackground().catch(() => {})
+    // 黑屏连播曾被拦：回前台立刻续播已就绪的下一曲
+    if (pendingBackgroundAutoplayResume && audio && hasMediaSrc && !dlnaCastingUdn.value) {
+      pendingBackgroundAutoplayResume = false
+      suppressAudioFocusPause += 1
+      audio.play()
+        .then(() => {
+          isPaused.value = false
+          playerError.value = ''
+          endPlaybackBuffer()
+          syncMediaSessionPlaybackState()
+          syncMediaSessionPosition()
+        })
+        .catch(() => {})
+        .finally(() => {
+          suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
+        })
+    }
     if (
       audio && !audio.paused && hasMediaSrc
       && !shouldAvoidWebAudio()
@@ -5306,6 +5383,8 @@ async function onTrackEnded() {
 
 /** 漫游歌单自动连播：清已播 + 残歌少时自动续填后再播下一首 */
 async function playNextRoamAuto() {
+  autoAdvanceInFlight = true
+  try {
   const finished = playQueue.value[currentQueueIndex.value]
   if (finished) {
     removeRoamTrack(finished.item)
@@ -5326,6 +5405,10 @@ async function playNextRoamAuto() {
     return
   }
 
+  if (isDocumentHidden() && audio && (audio.ended || audio.paused)) {
+    await startBackgroundKeepAlive()
+  }
+
   const maxSkip = Math.min(playQueue.value.length, 8)
   const tried = new Set()
   for (let i = 0; i < maxSkip; i++) {
@@ -5344,11 +5427,18 @@ async function playNextRoamAuto() {
       return
     } catch (e) {
       if (e?.aborted) return
-      if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) return
+      if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) {
+        pendingBackgroundAutoplayResume = true
+        return
+      }
       if (i === 0) showPlayerNotice('当前曲目无法播放，已跳过', 4000)
     }
   }
   isPaused.value = true
+  } finally {
+    autoAdvanceInFlight = false
+    if (!loadingPlay.value) stopBackgroundKeepAlive()
+  }
 }
 
 /**
@@ -5427,22 +5517,28 @@ function scheduleMediaErrorAutoSkip(reason = '') {
 }
 
 async function playNextAuto() {
+  autoAdvanceInFlight = true
   try {
-    const { isMoodRadioActive, playMoodRadioNext } = await import('./moodRadio.js')
-    if (isMoodRadioActive()) {
-      const ok = await playMoodRadioNext()
-      if (ok) return
+    try {
+      const { isMoodRadioActive, playMoodRadioNext } = await import('./moodRadio.js')
+      if (isMoodRadioActive()) {
+        const ok = await playMoodRadioNext()
+        if (ok) return
+      }
+    } catch {}
+    if (!playQueue.value.length) {
+      isPaused.value = true
+      return
     }
-  } catch {}
-  if (!playQueue.value.length) {
-    isPaused.value = true
-    return
-  }
-  const radioMode = queueSource.value === 'radio'
-  const maxSkip = Math.min(playQueue.value.length, 8)
-  const tried = new Set()
-  let skipCount = 0
-  for (let i = 0; i < maxSkip; i++) {
+    // 黑屏：曲终后取链前用静音 loop 保活，避免 Media Session 被系统掐掉
+    if (isDocumentHidden() && audio && (audio.ended || audio.paused)) {
+      await startBackgroundKeepAlive()
+    }
+    const radioMode = queueSource.value === 'radio'
+    const maxSkip = Math.min(playQueue.value.length, 8)
+    const tried = new Set()
+    let skipCount = 0
+    for (let i = 0; i < maxSkip; i++) {
     const prevIdx = currentQueueIndex.value
     const next = resolveNextIndex(true)
     if (next < 0) {
@@ -5485,8 +5581,11 @@ async function playNextAuto() {
       return
     } catch (e) {
       if (e?.aborted) return
-      // 黑屏/锁屏下自动播放被拦：下一曲已切上并就绪，勿再连跳（锁屏点播放即可）
-      if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) return
+      // 黑屏/锁屏下自动播放被拦：下一曲已切上并就绪；回前台自动续播，勿连跳
+      if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) {
+        pendingBackgroundAutoplayResume = true
+        return
+      }
       skipCount += 1
       // 自动连播时跳过无法播放的曲目，继续下一首
       if (i === 0) {
@@ -5502,6 +5601,10 @@ async function playNextAuto() {
   }
   isPaused.value = true
   showPlayerNotice(radioMode ? '连续多台无法播放，已暂停' : '连续多首无法播放，已暂停', 5000)
+  } finally {
+    autoAdvanceInFlight = false
+    if (!loadingPlay.value) stopBackgroundKeepAlive()
+  }
 }
 
 function queueEntryPluginBlockReason(entry) {
@@ -6069,6 +6172,8 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
 
   clearPlaybackKickWatch()
   stopPlaybackAhead()
+  // 换真实曲目前结束静音保活（勿带着 loop 进正片）
+  stopBackgroundKeepAlive()
   // 先把 UI 进度归零，避免上一曲 ended 后进度条仍停在末尾
   if (!resumeTime) currentTime.value = 0
   duration.value = 0
@@ -6168,10 +6273,12 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
 
   unlockAudioFromGesture()
   beginPlaybackBuffer()
+  // 黑屏/自动连播：绝不要等 AudioContext（会拖长空窗并丢掉播放权限）
+  const skipWebAudioKick = isDocumentHidden() || autoAdvanceInFlight || localDirectRemote
   if (earlyPlay && !dlnaCastingUdn.value && stillCurrentIntent()) {
     try {
       // 公网本地直出：先别建 AudioContext，抢 CPU/延迟首声；出声后再挂频谱
-      if (!shouldAvoidWebAudio() && !localDirectRemote) await ensureAudioContextRunning()
+      if (!shouldAvoidWebAudio() && !skipWebAudioKick) await ensureAudioContextRunning()
       if (stopOwnedIfStale()) return
       suppressAudioFocusPause += 1
       try {
@@ -6203,6 +6310,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     isLive,
     preferCanPlay: Boolean(isLive || (isLocal && (repairing || localSmoothUrl))),
     preferCanPlayThrough: Boolean(isLocal && localSmoothUrl),
+    backgroundAdvance: Boolean(isDocumentHidden() || autoAdvanceInFlight),
   })
 
   if (stopOwnedIfStale()) return
@@ -6232,8 +6340,8 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     syncMediaSessionPlaybackState()
   } else {
     try {
-      // 流畅 / CarPlay / 公网本地直出：先别建 AudioContext，出声后再挂
-      if (!shouldAvoidWebAudio() && !localDirectRemote) await ensureAudioContextRunning()
+      // 流畅 / CarPlay / 公网本地直出 / 黑屏连播：先别建 AudioContext，出声后再挂
+      if (!shouldAvoidWebAudio() && !skipWebAudioKick) await ensureAudioContextRunning()
       if (stopOwnedIfStale()) return
       // 早 play 已成功在播则不再二次 play（避免打断）
       if (audio.paused || audio.ended) {
@@ -6255,10 +6363,14 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     } catch (playErr) {
       if (!stillCurrentIntent()) return
       if (isAutoplayBlockedError(playErr)) {
-        // 媒体已就绪：保留缓冲态，等用户再点播放键；切勿重建 <audio>（会丢掉解锁）
+        // 媒体已就绪：保留缓冲态；黑屏连播则回前台自动续，切勿重建 <audio>
         beginPlaybackBuffer()
         isPaused.value = true
-        showPlayerNotice('浏览器拦截了自动播放，请再点一次播放', 6000)
+        if (autoAdvanceInFlight || isDocumentHidden()) {
+          pendingBackgroundAutoplayResume = true
+        } else {
+          showPlayerNotice('浏览器拦截了自动播放，请再点一次播放', 6000)
+        }
         watchPlaybackKickstart({
           intent: playIntentToken,
           isLocal,
@@ -6278,6 +6390,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
       return
     }
     isPaused.value = false
+    pendingBackgroundAutoplayResume = false
   }
 
   clearPlaybackError()
@@ -8136,11 +8249,13 @@ function waitForAudioReady(expectedUrl = '', {
   isLive = false,
   preferCanPlay = false,
   preferCanPlayThrough = false,
+  backgroundAdvance = false,
 } = {}) {
   const repairing = isLocal && /\/api\/play\/local-smooth(?:\?|$)/.test(String(expectedUrl || ''))
   const mobileClient = isMobileAudioClient() || isTouchMobileDevice()
   // 弱网只用真实网络约束；勿把「手机」一律当慢网（局域网 Wi‑Fi 也会被拖成多秒软等待）
   const slowNet = isConstrainedNetwork()
+  const bgAdvance = Boolean(backgroundAdvance || isDocumentHidden() || autoAdvanceInFlight)
   // 手机流量/弱网拉长就绪等待，减少误判超时后连跳又绕回第一首
   let timeoutMs
   if (isLive) {
@@ -8155,6 +8270,8 @@ function waitForAudioReady(expectedUrl = '', {
   } else {
     timeoutMs = slowNet ? 28000 : (mobileClient ? 18000 : 12000)
   }
+  // 黑屏连播：缩短等待，尽快 play 保住会话（宁可边缓冲边播）
+  if (bgAdvance) timeoutMs = Math.min(timeoutMs, isLocal ? 12000 : 9000)
   // 开播门槛：
   // - 本地默认 metadata(1)；卡住重试 preferCanPlay → canplay(3)；流畅转码 → canplaythrough(4)
   // - 网络曲：至少 canplay(3)，并尽量预缓冲数秒再播，减轻「播一半就停等缓冲」
@@ -8162,19 +8279,21 @@ function waitForAudioReady(expectedUrl = '', {
   // 假播放由 watchPlaybackKickstart 兜底
   const minReady = (() => {
     if (preferCanPlayThrough) return 4
+    // 黑屏连播：有当前数据即可，勿死等 canplay
+    if (bgAdvance) return isLocal ? 1 : 2
     if (preferCanPlay || isLive || !isLocal) return 3
     return 1
   })()
   // soft wait：优先出声；本地直出一律 0，公网也勿人为空等
   const softCanPlayMs = (() => {
-    if (isLive) return 0
+    if (bgAdvance || isLive) return 0
     if (preferCanPlay || preferCanPlayThrough) return 0
     if (isLocal) return 0
     if (mobileClient) return slowNet ? 400 : 0
     return slowNet ? 800 : 0
   })()
-  /** 开播前少攒缓冲：本地直出立即放行；在线弱网略攒。直播不预缓冲 */
-  const wantPrebufferSec = isLive
+  /** 开播前少攒缓冲：本地直出立即放行；在线弱网略攒。直播/黑屏连播不预缓冲 */
+  const wantPrebufferSec = (isLive || bgAdvance)
     ? 0
     : (isLocal
       ? 0
