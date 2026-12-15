@@ -44,10 +44,11 @@
     <section class="plugin-section">
       <div class="section-head">
         <h3 class="section-title">在线目录</h3>
-        <span v-if="onlineMeta || onlineLoading" class="section-meta text-muted">
-          <template v-if="onlineLoading">刷新中…</template>
+        <span v-if="onlineMeta || onlineLoading || singleStoreLoading" class="section-meta text-muted">
+          <template v-if="onlineLoading || singleStoreLoading">刷新中…</template>
           <template v-else-if="onlineMeta">
-            <template v-if="enabledStores.length > 1">已启用 {{ enabledStores.length }} 个插件源</template>
+            <template v-if="selectedStoreFilter !== 'all'">{{ selectedStoreName }}</template>
+            <template v-else-if="enabledStores.length > 1">已启用 {{ enabledStores.length }} 个插件源</template>
             <template v-else>官方商店</template>
             <template v-if="onlineMeta.updatedAt"> · 更新于 {{ onlineMeta.updatedAt }}</template>
             <template v-if="onlineMeta.localFallback"> · 本机目录</template>
@@ -71,7 +72,7 @@
           class="store-filter-pill"
           :aria-selected="selectedStoreFilter === 'all'"
           :data-active="selectedStoreFilter === 'all' ? 'true' : 'false'"
-          @click="selectedStoreFilter = 'all'"
+          @click="selectStoreFilter('all')"
         >
           <span>全部</span>
           <span class="pill-count">{{ onlinePlugins.length }}</span>
@@ -85,7 +86,7 @@
           :aria-selected="selectedStoreFilter === s.id"
           :data-active="selectedStoreFilter === s.id ? 'true' : 'false'"
           :data-failed="failedStoreIdSet.has(s.id) ? 'true' : 'false'"
-          @click="selectedStoreFilter = s.id"
+          @click="selectStoreFilter(s.id)"
         >
           <span>{{ s.name }}</span>
           <span v-if="failedStoreIdSet.has(s.id)" class="pill-count pill-warn">失败</span>
@@ -93,7 +94,7 @@
         </button>
       </div>
 
-      <div v-if="storeErrors.length && !onlineError" class="banner warn soft">
+      <div v-if="selectedStoreFilter === 'all' && storeErrors.length && !onlineError" class="banner warn soft">
         <span>部分插件源拉取失败，其它源已正常展示：</span>
         <span v-for="(se, idx) in storeErrors" :key="se.storeId">
           <template v-if="idx > 0">；</template>
@@ -101,14 +102,17 @@
         </span>
       </div>
 
-      <!-- 已有目录数据时不要挡「均已安装」空态；仅首次无数据才显示拉取中 -->
-      <div v-if="onlineLoading && !online" class="empty">正在拉取插件目录…</div>
-      <p v-else-if="onlineError" class="banner error soft">{{ onlineError }}</p>
+      <!-- 已有目录数据时不要挡「均已安装」空态；仅首次无数据或切换单源加载时显示拉取中 -->
+      <div v-if="(onlineLoading && !online) || (selectedStoreFilter !== 'all' && singleStoreLoading && !activeSingleCatalog)" class="empty">正在拉取插件目录…</div>
+      <p v-else-if="selectedStoreFilter === 'all' && onlineError" class="banner error soft">{{ onlineError }}</p>
+      <p v-else-if="selectedStoreFilter !== 'all' && singleStoreError" class="banner error soft">{{ singleStoreError }}</p>
       <div v-else-if="!filteredOnlinePlugins.length" class="empty">
         {{ selectedStoreFilter !== 'all'
           ? (failedStoreIdSet.has(selectedStoreFilter)
             ? '该插件源本次拉取失败，请检查源地址或点击刷新重试'
-            : '该插件源暂无可安装或可更新的插件')
+            : (activeSingleCatalogTotal
+              ? '该插件源中的插件均已在本机安装（有新版本时会出现在此处）'
+              : '该插件源暂无可安装或可更新的插件'))
           : (onlineCatalogTotal
             ? '目录中的插件均已在本机安装（有新版本时会出现在此处）'
             : (enabledStores.length > 1
@@ -116,7 +120,7 @@
               : '在线目录暂无条目（若刚推送 GitHub，点刷新；或确认本机 plugin-packs/catalog.json 已有插件）')) }}
       </div>
       <ul v-else class="plugin-list">
-        <li v-for="p in filteredOnlinePlugins" :key="'online-' + p.id" class="plugin-card card">
+        <li v-for="p in filteredOnlinePlugins" :key="'online-' + (p.storeId || 'official') + '-' + p.id" class="plugin-card card">
           <div class="plugin-main">
             <div class="plugin-title-row">
               <h4>{{ p.name }}</h4>
@@ -401,6 +405,10 @@ const zipInput = ref(null)
 
 const storeList = ref([])
 const selectedStoreFilter = ref('all')
+const singleStoreCatalogs = ref({})
+const singleStoreLoading = ref(false)
+const singleStoreError = ref('')
+let singleStoreReqSeq = 0
 const storeBusy = ref(false)
 const storeModalOpen = ref(false)
 const storeModalEl = ref(null)
@@ -464,46 +472,79 @@ const capabilities = computed(() => catalog.value?.capabilities || [])
 const enabledStores = computed(() => storeList.value.filter((s) => s.builtin || s.enabled !== false))
 const storeErrors = computed(() => (Array.isArray(online.value?.storeErrors) ? online.value.storeErrors : []))
 const failedStoreIdSet = computed(() => new Set(storeErrors.value.map((e) => e.storeId).filter(Boolean)))
+const selectedStoreName = computed(() => {
+  if (selectedStoreFilter.value === 'all') return '全部'
+  const hit = storeList.value.find((s) => s.id === selectedStoreFilter.value)
+  return hit?.name || '第三方商店'
+})
+const activeSingleCatalog = computed(() => {
+  if (selectedStoreFilter.value === 'all') return null
+  return singleStoreCatalogs.value[selectedStoreFilter.value] || null
+})
+const activeSingleCatalogTotal = computed(() => (activeSingleCatalog.value?.plugins || []).length)
 
 watch(enabledStores, (list) => {
   if (selectedStoreFilter.value === 'all') return
-  if (!list.some((s) => s.id === selectedStoreFilter.value)) {
+  if (list.length <= 1 || !list.some((s) => s.id === selectedStoreFilter.value)) {
     selectedStoreFilter.value = 'all'
+    singleStoreReqSeq += 1
+    singleStoreError.value = ''
+    singleStoreLoading.value = false
   }
 })
 
-/** 在线目录：已装本机的隐藏；仅「可更新」仍露出 */
-const onlinePlugins = computed(() => {
-  const list = online.value?.plugins || []
+function filterVisibleOnlinePlugins(list) {
+  const arr = Array.isArray(list) ? list : []
   const localIds = new Set(plugins.value.map((p) => p.id).filter(Boolean))
-  return list.filter((p) => {
+  return arr.filter((p) => {
     const installed = Boolean(p.installed) || localIds.has(p.id)
     if (!installed) return true
     return Boolean(p.updateAvailable)
   })
-})
+}
+
+/** 在线目录：已装本机的隐藏；仅「可更新」仍露出 */
+const onlinePlugins = computed(() => filterVisibleOnlinePlugins(online.value?.plugins || []))
 const visibleCountByStore = computed(() => {
   const counts = {}
-  for (const p of onlinePlugins.value) {
-    const sid = String(p.storeId || 'official')
-    counts[sid] = (counts[sid] || 0) + 1
+  const localIds = new Set(plugins.value.map((p) => p.id).filter(Boolean))
+  for (const p of (online.value?.plugins || [])) {
+    const installed = Boolean(p.installed) || localIds.has(p.id)
+    const srcs = Array.isArray(p.sources) && p.sources.length
+      ? p.sources
+      : [{ storeId: String(p.storeId || 'official'), updateAvailable: Boolean(p.updateAvailable) }]
+    for (const src of srcs) {
+      const sid = String(src?.storeId || 'official')
+      const canShow = !installed || Boolean(src?.updateAvailable)
+      if (canShow) counts[sid] = (counts[sid] || 0) + 1
+    }
+  }
+  for (const [sid, singleData] of Object.entries(singleStoreCatalogs.value || {})) {
+    if (singleData && Array.isArray(singleData.plugins)) {
+      counts[sid] = filterVisibleOnlinePlugins(singleData.plugins).length
+    }
   }
   return counts
 })
 const filteredOnlinePlugins = computed(() => {
   if (selectedStoreFilter.value === 'all') return onlinePlugins.value
-  return onlinePlugins.value.filter((p) => String(p.storeId || 'official') === selectedStoreFilter.value)
+  const single = activeSingleCatalog.value
+  if (single && Array.isArray(single.plugins)) {
+    return filterVisibleOnlinePlugins(single.plugins)
+  }
+  return []
 })
 /** 模板勿写 online.value：ref 已自动解包，null 时读 .value 会抛错并打挂整站路由 */
 const onlineCatalogTotal = computed(() => (online.value?.plugins || []).length)
 const onlineMeta = computed(() => {
-  if (!online.value) return null
+  const src = selectedStoreFilter.value === 'all' ? online.value : (activeSingleCatalog.value || online.value)
+  if (!src) return null
   return {
-    updatedAt: online.value.updatedAt || '',
-    cached: Boolean(online.value.cached),
-    stale: Boolean(online.value.stale),
-    localFallback: Boolean(online.value.localFallback),
-    refreshed: Boolean(online.value.refreshed),
+    updatedAt: src.updatedAt || '',
+    cached: Boolean(src.cached),
+    stale: Boolean(src.stale),
+    localFallback: Boolean(src.localFallback),
+    refreshed: Boolean(src.refreshed),
   }
 })
 
@@ -543,9 +584,47 @@ async function reloadLocal() {
   }
 }
 
+async function loadSingleStoreOnline(storeId, force = false) {
+  const sid = String(storeId || '').trim()
+  if (!sid || sid === 'all') return
+  const seq = ++singleStoreReqSeq
+  singleStoreLoading.value = true
+  singleStoreError.value = ''
+  try {
+    const res = await api.plugins.online({ storeId: sid, refresh: force })
+    if (seq !== singleStoreReqSeq) return
+    const data = res?.data || res
+    singleStoreCatalogs.value = {
+      ...singleStoreCatalogs.value,
+      [sid]: data,
+    }
+  } catch (e) {
+    if (seq !== singleStoreReqSeq) return
+    singleStoreError.value = formatUserError(e, '获取该插件源目录失败（请检查源地址或稍后重试）')
+  } finally {
+    if (seq === singleStoreReqSeq) {
+      singleStoreLoading.value = false
+    }
+  }
+}
+
+function selectStoreFilter(sid) {
+  const target = String(sid || 'all')
+  selectedStoreFilter.value = target
+  singleStoreError.value = ''
+  if (target === 'all') {
+    singleStoreReqSeq += 1
+    singleStoreLoading.value = false
+    return
+  }
+  loadSingleStoreOnline(target, false).catch(() => {})
+}
+
 async function reloadOnline(force = false) {
   onlineLoading.value = true
   onlineError.value = ''
+  singleStoreError.value = ''
+  singleStoreCatalogs.value = {}
   try {
     const res = await api.plugins.online({ refresh: force })
     const data = res?.data || res
@@ -556,6 +635,13 @@ async function reloadOnline(force = false) {
     onlineError.value = formatUserError(e, '获取在线插件列表失败（请检查网络或稍后重试）')
   } finally {
     onlineLoading.value = false
+  }
+  if (
+    selectedStoreFilter.value !== 'all'
+    && enabledStores.value.some((s) => s.id === selectedStoreFilter.value)
+  ) {
+    // 聚合刷新已更新所有启用源的分桶缓存，此处读该源完整目录即可命中最新分桶
+    await loadSingleStoreOnline(selectedStoreFilter.value, false).catch(() => {})
   }
 }
 
@@ -752,8 +838,6 @@ async function installOnline(p) {
     await applyCatalog(await api.plugins.installOnline({
       id: p.id,
       storeId: p.storeId || undefined,
-      zipUrl: p.zipUrlOrigin || p.zipUrl,
-      zipUrls: p.zipUrls,
     }))
     notice.value = p.updateAvailable ? `已更新并启用「${p.name}」` : `已安装并启用「${p.name}」`
   } catch (e) {

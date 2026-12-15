@@ -22,6 +22,8 @@ import {
   getPluginStoreCatalogInfo,
   installPluginFromOnline,
   removePluginStoreCatalog,
+  sanitizeErrorDetails,
+  sanitizeStoreErrorMessage,
   setActivePluginStoreCatalog,
   updatePluginStoreCatalog,
 } from '../plugin/onlineCatalog.js'
@@ -186,7 +188,7 @@ pluginsRouter.get('/online', async (req, res) => {
     res.status(502).json({
       error: formatUserError(e, '获取在线插件列表失败'),
       code,
-      details: e?.details,
+      details: sanitizeErrorDetails(e?.details),
       storeErrors: e?.storeErrors,
     })
   }
@@ -215,7 +217,7 @@ pluginsRouter.post('/store-catalog', requireAdmin, async (req, res) => {
     res.status(status).json({
       error: formatUserError(e, '添加商店失败'),
       code,
-      details: e?.details,
+      details: sanitizeErrorDetails(e?.details),
     })
   }
 })
@@ -248,7 +250,7 @@ pluginsRouter.put('/store-catalog/:id', requireAdmin, async (req, res) => {
     res.status(status).json({
       error: formatUserError(e, '修改商店失败'),
       code,
-      details: e?.details,
+      details: sanitizeErrorDetails(e?.details),
     })
   }
 })
@@ -267,7 +269,11 @@ pluginsRouter.delete('/store-catalog/:id', requireAdmin, (req, res) => {
   }
 })
 
-/** 从在线目录 / zip 链接安装并启用（支持传 id + 可选 storeId 精准定位目标源） */
+/**
+ * 从在线目录或直链 zip 安装并启用：
+ * - 目录安装模式（传 id，可选 storeId）：严禁透传请求体 zipUrl/zipUrls，仅采用服务端目录查到的地址并校验包内 manifest.id；
+ * - 直链安装模式（仅未传 id 时）：使用请求体 zipUrl/zipUrls（受 SSRF 与体积上限护栏保护）。
+ */
 pluginsRouter.post('/install-online', requireAdmin, async (req, res) => {
   try {
     const id = String(req.body?.id || req.body?.pluginId || '').trim()
@@ -277,17 +283,18 @@ pluginsRouter.post('/install-online', requireAdmin, async (req, res) => {
       ? req.body.zipUrls.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 12)
       : []
     if (!id && !zipUrl) return res.status(400).json({ error: '请提供插件 id 或 zipUrl' })
-    const data = await installPluginFromOnline({ id, storeId, zipUrl, zipUrls })
+    const payload = id ? { id, storeId } : { zipUrl, zipUrls }
+    const data = await installPluginFromOnline(payload)
     res.json({ ok: true, data })
   } catch (e) {
     console.error('[plugins] install-online failed:', e?.code || '', e?.message || e)
     const code = e?.code || 'INSTALL_ONLINE_FAILED'
-    const status = code === 'STORE_NOT_FOUND' ? 404 : 400
-    const detail = String(e?.message || '').trim()
-    const msg = detail && /[\u4e00-\u9fff]/.test(detail)
-      ? detail.slice(0, 200)
-      : formatUserError(e, detail ? `在线安装失败：${detail.slice(0, 120)}` : '在线安装失败')
-    res.status(status).json({ error: msg, code, details: e?.details })
+    const status = (code === 'STORE_NOT_FOUND' || code === 'PLUGIN_NOT_IN_CATALOG') ? 404 : 400
+    const safeDetail = sanitizeStoreErrorMessage(e)
+    const msg = safeDetail && /[\u4e00-\u9fff]/.test(safeDetail)
+      ? safeDetail.slice(0, 200)
+      : formatUserError(e, safeDetail ? `在线安装失败：${safeDetail.slice(0, 120)}` : '在线安装失败')
+    res.status(status).json({ error: msg, code, details: sanitizeErrorDetails(e?.details) })
   }
 })
 

@@ -452,8 +452,8 @@ function rmDirSafe(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
 }
 
-export async function importPluginZip(zipPath) {
-  const staging = path.join(getInstalledPluginsRoot(), `.import-${process.pid}-${Date.now()}`)
+export async function importPluginZip(zipPath, opts = {}) {
+  const staging = path.join(getInstalledPluginsRoot(), `.import-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
   try {
     if (!zipPath || !fs.existsSync(zipPath)) {
       throw Object.assign(new Error('上传文件不存在或已失效'), { code: 'UPLOAD_MISSING' })
@@ -467,6 +467,13 @@ export async function importPluginZip(zipPath) {
       )
     }
     const manifest = readPluginManifest(root)
+    const expectedPluginId = String(opts?.expectedPluginId || '').trim()
+    if (expectedPluginId && manifest.id !== expectedPluginId) {
+      throw Object.assign(
+        new Error(`插件包清单 ID（${manifest.id}）与目标插件（${expectedPluginId}）不一致，已拒绝安装`),
+        { code: 'PLUGIN_ID_MISMATCH', expectedPluginId, actualPluginId: manifest.id },
+      )
+    }
     const dest = getPluginInstallDir(manifest.id)
     // 覆盖升级：先停旧实例再替换目录
     const existing = resolvePluginDir(manifest.id, ensureState())

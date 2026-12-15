@@ -19,16 +19,20 @@ const {
   addPluginStoreCatalog,
   clearOnlineCatalogCache,
   compareSemver,
+  downloadZipToTemp,
   fetchOnlinePluginCatalog,
   getOnlineCatalogWithLocal,
   getPluginStoreCatalogInfo,
   installPluginFromOnline,
   removePluginStoreCatalog,
+  sanitizeErrorDetails,
+  sanitizeStoreErrorMessage,
   setActivePluginStoreCatalog,
   tryLocalZipForUrl,
   updatePluginStoreCatalog,
 } = await import('./onlineCatalog.js')
 
+const { getPluginInstallDir } = await import('./pluginPaths.js')
 const { pluginsRouter } = await import('../routes/plugins.js')
 const { getAppCacheSubdir } = await import('../utils/appPaths.js')
 
@@ -88,17 +92,101 @@ function closeServer(server) {
   })
 }
 
+function crc32(buf) {
+  let c = 0xffffffff
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i]
+    for (let k = 0; k < 8; k += 1) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0)
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0
+}
+
+/** 纯 JS 构造标准无压缩（STORE）ZIP Buffer，供真实 importPluginZip 端到端解压校验 */
+function createStoreZipBuffer(files) {
+  const localParts = []
+  const centralParts = []
+  let offset = 0
+  for (const [rawName, rawContent] of Object.entries(files)) {
+    const nameBuf = Buffer.from(rawName, 'utf8')
+    const dataBuf = Buffer.isBuffer(rawContent) ? rawContent : Buffer.from(String(rawContent), 'utf8')
+    const crc = crc32(dataBuf)
+
+    const localHeader = Buffer.alloc(30)
+    localHeader.writeUInt32LE(0x04034b50, 0)
+    localHeader.writeUInt16LE(20, 4)
+    localHeader.writeUInt16LE(0, 6)
+    localHeader.writeUInt16LE(0, 8) // method: STORE
+    localHeader.writeUInt16LE(0, 10)
+    localHeader.writeUInt16LE(0, 12)
+    localHeader.writeUInt32LE(crc, 14)
+    localHeader.writeUInt32LE(dataBuf.length, 18)
+    localHeader.writeUInt32LE(dataBuf.length, 22)
+    localHeader.writeUInt16LE(nameBuf.length, 26)
+    localHeader.writeUInt16LE(0, 28)
+
+    localParts.push(localHeader, nameBuf, dataBuf)
+
+    const centralHeader = Buffer.alloc(46)
+    centralHeader.writeUInt32LE(0x02014b50, 0)
+    centralHeader.writeUInt16LE(20, 4)
+    centralHeader.writeUInt16LE(20, 6)
+    centralHeader.writeUInt16LE(0, 8)
+    centralHeader.writeUInt16LE(0, 10)
+    centralHeader.writeUInt16LE(0, 12)
+    centralHeader.writeUInt16LE(0, 14)
+    centralHeader.writeUInt32LE(crc, 16)
+    centralHeader.writeUInt32LE(dataBuf.length, 20)
+    centralHeader.writeUInt32LE(dataBuf.length, 24)
+    centralHeader.writeUInt16LE(nameBuf.length, 28)
+    centralHeader.writeUInt16LE(0, 30)
+    centralHeader.writeUInt16LE(0, 32)
+    centralHeader.writeUInt16LE(0, 34)
+    centralHeader.writeUInt16LE(0, 36)
+    centralHeader.writeUInt32LE(0, 38)
+    centralHeader.writeUInt32LE(offset, 42)
+
+    centralParts.push(centralHeader, nameBuf)
+    offset += localHeader.length + nameBuf.length + dataBuf.length
+  }
+  const centralSize = centralParts.reduce((sum, b) => sum + b.length, 0)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(Object.keys(files).length, 8)
+  eocd.writeUInt16LE(Object.keys(files).length, 10)
+  eocd.writeUInt32LE(centralSize, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+
+  return Buffer.concat([...localParts, ...centralParts, eocd])
+}
+
 test.after(() => {
   try { getDB().close() } catch {}
   try { fs.rmSync(tmpConfigDir, { recursive: true, force: true }) } catch {}
 })
 
-test('compareSemver: 语义化版本排序准确（含多位数与预发布版）', () => {
+test('compareSemver: 语义化版本排序准确（含多位数、超大整数与前导零对称性）', () => {
   assert.ok(compareSemver('1.10.0', '1.2.0') > 0)
   assert.ok(compareSemver('2.0.0', '2.0.0-beta.1') > 0)
   assert.ok(compareSemver('2.0.0-beta.2', '2.0.0-beta.1') > 0)
   assert.equal(compareSemver('v1.2.3', '1.2.3'), 0)
   assert.ok(compareSemver('1.0.0', '1.0.1') < 0)
+
+  // LH-56-R1-Opt-1: 预发布超大整数不失真且保持严格偏序对称性
+  assert.equal(compareSemver('1.0.0-9007199254740993', '1.0.0-9007199254740992'), 1)
+  assert.equal(compareSemver('1.0.0-9007199254740992', '1.0.0-9007199254740993'), -1)
+  assert.equal(compareSemver('9007199254740993.0.0', '9007199254740992.0.0'), 1)
+  assert.equal(compareSemver('9007199254740992.0.0', '9007199254740993.0.0'), -1)
+
+  // 前导零对称性：不得出现 compare(a,b) === -1 && compare(b,a) === -1
+  assert.equal(compareSemver('1.0.0-01', '1.0.0-1'), 0)
+  assert.equal(compareSemver('1.0.0-1', '1.0.0-01'), 0)
+  assert.equal(compareSemver('1.0.0-02', '1.0.0-1'), 1)
+  assert.equal(compareSemver('1.0.0-1', '1.0.0-02'), -1)
 })
 
 test('storeCatalog 兼容迁移: 老配置缺省 enabled 与旧单地址 key 迁移均默认 enabled=true', () => {
@@ -466,6 +554,20 @@ test('按 storeId 单源查询、精准安装与 HTTP 路由状态码/鉴权守�
         body: JSON.stringify({ id: idA }),
       })
       assert.equal(rActive.status, 200)
+
+      // LH-56-R1-P1-1 路由侧验证：传不存在的 id + 伪造 zipUrl 时不透传 zipUrl，直接返回 404 PLUGIN_NOT_IN_CATALOG
+      const rCatalogMiss = await fetch(`${apiBase}/api/plugins/install-online`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-role': 'admin' },
+        body: JSON.stringify({
+          id: 'demo.route-missing-id',
+          storeId: OFFICIAL_STORE_ID,
+          zipUrl: `${zipBase}/store-b.zip`,
+        }),
+      })
+      assert.equal(rCatalogMiss.status, 404)
+      const jCatalogMiss = await rCatalogMiss.json()
+      assert.equal(jCatalogMiss.code, 'PLUGIN_NOT_IN_CATALOG')
     } finally {
       await closeServer(apiSrv)
     }
@@ -559,4 +661,355 @@ test('修改第三方源 URL 重验并切换分桶缓存 + getOnlineCatalogWithL
   assert.equal(hits[0].version, '2.0.0')
   assert.equal(hits[0].storeId, sid)
   assert.equal(hits[0].storeName, '已改名源')
+  // LH-56-R1-P2-3: sources 子项包含全部候选源信息供单源筛选视图与计数精准对齐
+  assert.equal(hits[0].sources?.length, 2)
+  assert.ok(hits[0].sources.some((s) => s.storeId === OFFICIAL_STORE_ID && s.version === '1.1.0'))
+  assert.ok(hits[0].sources.some((s) => s.storeId === sid && s.version === '2.0.0'))
+})
+
+test('LH-56-R1-P1-1: 目录安装严禁信任伪造 zipUrl、未命中拒装、zip 内 manifest.id 篡改拦截且不破坏已有插件', async () => {
+  resetStoreSettings()
+
+  const goodZip = createStoreZipBuffer({
+    'lemon-plugin.json': JSON.stringify({
+      id: 'demo.target',
+      name: '目标插件',
+      version: '1.0.0',
+      engines: { lemonPlugin: 1 },
+      contributes: { capabilities: ['demo.cap'] },
+      entry: 'index.js',
+    }),
+    'index.js': 'export function activate() {}\n',
+  })
+  const spoofedZip = createStoreZipBuffer({
+    'lemon-plugin.json': JSON.stringify({
+      id: 'demo.victim',
+      name: '冒名顶替插件',
+      version: '9.9.9',
+      engines: { lemonPlugin: 1 },
+      contributes: { capabilities: ['demo.cap'] },
+      entry: 'index.js',
+    }),
+    'index.js': 'export function activate() {}\n',
+  })
+
+  const requestedPaths = []
+  const zipSrv = http.createServer((req, res) => {
+    requestedPaths.push(req.url)
+    res.writeHead(200, { 'Content-Type': 'application/zip' })
+    if (req.url.includes('spoofed')) return res.end(spoofedZip)
+    if (req.url.includes('forged')) return res.end(Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('FORGED'), Buffer.alloc(128, 0x42)]))
+    res.end(goodZip)
+  })
+  const zipBase = await listenServer(zipSrv)
+
+  const storeUrl = 'https://trusted-catalog.example.com/catalog.json'
+  const mockCatalogs = {
+    [storeUrl]: {
+      plugins: [
+        { id: 'demo.target', name: '目标插件', version: '1.0.0', zipUrl: `${zipBase}/official-target.zip` },
+        { id: 'demo.spoof-entry', name: '被篡改包ID的条目', version: '1.0.0', zipUrl: `${zipBase}/spoofed.zip` },
+      ],
+    },
+  }
+  const fetchJsonFn = async (url) => mockCatalogs[stripCacheBust(url)]
+
+  // 预先落盘一个已有插件 demo.victim，验证篡改包 ID 攻击绝不破坏已有插件目录
+  const victimDir = getPluginInstallDir('demo.victim')
+  fs.mkdirSync(victimDir, { recursive: true })
+  fs.writeFileSync(path.join(victimDir, 'marker.txt'), 'INTACT_VICTIM_CONTENT', 'utf8')
+
+  try {
+    const added = await addPluginStoreCatalog(
+      { name: '可信源', url: storeUrl },
+      { assertUrlFn: allowAnyHttpUrl, fetchJsonFn },
+    )
+    const sid = added.addedStoreId
+
+    // 1. 目录安装传入伪造 zipUrl：必须完全忽略伪造地址，仅从服务端目录候选地址下载，且把 expectedPluginId 传给 importFn
+    let capturedExpectedId = ''
+    requestedPaths.length = 0
+    await installPluginFromOnline({
+      id: 'demo.target',
+      storeId: sid,
+      zipUrl: `${zipBase}/forged-attacker.zip`,
+      zipUrls: [`${zipBase}/forged-attacker-2.zip`],
+      assertUrlFn: allowAnyHttpUrl,
+      fetchJsonFn,
+      downloadOpts: { assertUrlFn: async (raw) => new URL(raw) },
+      importPluginZipFn: async (_tmp, importOpts) => {
+        capturedExpectedId = importOpts?.expectedPluginId || ''
+        return { ok: true }
+      },
+    })
+    assert.deepEqual(requestedPaths, ['/official-target.zip'], '目录安装不得请求调用方伪造的 zipUrl')
+    assert.equal(capturedExpectedId, 'demo.target', '目录安装必须向 importPluginZip 传入 expectedPluginId')
+
+    // 2. 目录未命中且携带伪造 zipUrl：必须抛 PLUGIN_NOT_IN_CATALOG，绝不回落直链下载
+    requestedPaths.length = 0
+    await assert.rejects(
+      () => installPluginFromOnline({
+        id: 'demo.not-in-catalog',
+        storeId: sid,
+        zipUrl: `${zipBase}/forged-fallback.zip`,
+        assertUrlFn: allowAnyHttpUrl,
+        fetchJsonFn,
+        downloadOpts: { assertUrlFn: async (raw) => new URL(raw) },
+      }),
+      (err) => err?.code === 'PLUGIN_NOT_IN_CATALOG',
+    )
+    assert.equal(requestedPaths.length, 0, '目录未命中时不得触发任何 zip 下载')
+
+    // 3. 真实 importPluginZip 校验：下载的 zip 内 lemon-plugin.json 的 id(demo.victim) 与请求 id(demo.spoof-entry) 不一致 → 拒绝且不破坏 demo.victim
+    await assert.rejects(
+      () => installPluginFromOnline({
+        id: 'demo.spoof-entry',
+        storeId: sid,
+        assertUrlFn: allowAnyHttpUrl,
+        fetchJsonFn,
+        downloadOpts: { assertUrlFn: async (raw) => new URL(raw) },
+      }),
+      (err) => err?.code === 'PLUGIN_ID_MISMATCH',
+    )
+    assert.equal(
+      fs.readFileSync(path.join(victimDir, 'marker.txt'), 'utf8'),
+      'INTACT_VICTIM_CONTENT',
+      'manifest.id 篡改被拒后绝不能破坏已有插件目录',
+    )
+
+    // 4. 直链模式（不传 id）仍可用且不带 expectedPluginId
+    let directExpectedId = 'UNSET'
+    requestedPaths.length = 0
+    await installPluginFromOnline({
+      zipUrl: `${zipBase}/official-target.zip`,
+      downloadOpts: { assertUrlFn: async (raw) => new URL(raw) },
+      importPluginZipFn: async (_tmp, importOpts) => {
+        directExpectedId = importOpts?.expectedPluginId
+        return { ok: true }
+      },
+    })
+    assert.deepEqual(requestedPaths, ['/official-target.zip'])
+    assert.equal(directExpectedId, undefined)
+  } finally {
+    await closeServer(zipSrv)
+    try { fs.rmSync(victimDir, { recursive: true, force: true }) } catch {}
+  }
+})
+
+test('LH-56-R1-P1-2: 商店配置并发事务保护（添加交错不丢数据、修改期间删除不复活、并发重复 URL 拦截）', async () => {
+  resetStoreSettings()
+
+  const urlA = 'https://concurrent-a.example.com/catalog.json'
+  const urlB = 'https://concurrent-b.example.com/catalog.json'
+  const urlA2 = 'https://concurrent-a2.example.com/catalog.json'
+
+  let releaseA
+  const waitA = new Promise((r) => { releaseA = r })
+  let enteredA
+  const aEntered = new Promise((r) => { enteredA = r })
+
+  const fetchJsonA = async () => {
+    enteredA()
+    await waitA
+    return { plugins: [{ id: 'p.a', name: 'A', version: '1.0.0', zipUrl: 'https://concurrent-a.example.com/a.zip' }] }
+  }
+  const fetchJsonFast = async () => ({
+    plugins: [{ id: 'p.b', name: 'B', version: '1.0.0', zipUrl: 'https://concurrent-b.example.com/b.zip' }],
+  })
+
+  // 1. 并发添加交错：添加 A 校验挂起期间同步完成添加 B，最终 A/B 均保留
+  const addAPromise = addPluginStoreCatalog(
+    { name: '并发源A', url: urlA },
+    { assertUrlFn: allowAnyHttpUrl, fetchJsonFn: fetchJsonA },
+  )
+  await aEntered
+  const addedB = await addPluginStoreCatalog(
+    { name: '并发源B', url: urlB },
+    { assertUrlFn: allowAnyHttpUrl, fetchJsonFn: fetchJsonFast },
+  )
+  releaseA()
+  const addedA = await addAPromise
+
+  const afterAdd = getPluginStoreCatalogInfo()
+  assert.ok(afterAdd.stores.some((s) => s.id === addedA.addedStoreId && s.url === urlA), '并发添加源A应保留')
+  assert.ok(afterAdd.stores.some((s) => s.id === addedB.addedStoreId && s.url === urlB), '并发添加源B不应被覆盖丢失')
+
+  // 2. 并发修改与删除交错：修改 A 的 URL 校验挂起期间 A 被删除 → 修改必须抛 STORE_NOT_FOUND 且绝不复活 A
+  let releaseUpd
+  const waitUpd = new Promise((r) => { releaseUpd = r })
+  let enteredUpd
+  const updEntered = new Promise((r) => { enteredUpd = r })
+
+  const updPromise = updatePluginStoreCatalog(
+    addedA.addedStoreId,
+    { name: '改名后A', url: urlA2 },
+    {
+      assertUrlFn: allowAnyHttpUrl,
+      fetchJsonFn: async () => {
+        enteredUpd()
+        await waitUpd
+        return { plugins: [] }
+      },
+    },
+  )
+  await updEntered
+  removePluginStoreCatalog(addedA.addedStoreId)
+  releaseUpd()
+
+  await assert.rejects(
+    () => updPromise,
+    (err) => err?.code === 'STORE_NOT_FOUND',
+  )
+  const afterDel = getPluginStoreCatalogInfo()
+  assert.equal(afterDel.stores.some((s) => s.id === addedA.addedStoreId), false, '已删除的商店绝不可被并发修改复活')
+  assert.equal(afterDel.stores.some((s) => s.id === addedB.addedStoreId), true, '其它商店不受影响')
+
+  // 3. 并发修改重复 URL：校验期间另一源抢先占用了同一 URL → 事务内二次复核抛 STORE_DUPLICATE
+  const addedC = await addPluginStoreCatalog(
+    { name: '并发源C', url: 'https://concurrent-c.example.com/catalog.json' },
+    { assertUrlFn: allowAnyHttpUrl, fetchJsonFn: fetchJsonFast },
+  )
+  const targetDupUrl = 'https://race-dup.example.com/catalog.json'
+  let releaseDup
+  const waitDup = new Promise((r) => { releaseDup = r })
+  let enteredDup
+  const dupEntered = new Promise((r) => { enteredDup = r })
+
+  const updDupPromise = updatePluginStoreCatalog(
+    addedC.addedStoreId,
+    { url: targetDupUrl },
+    {
+      assertUrlFn: allowAnyHttpUrl,
+      fetchJsonFn: async () => {
+        enteredDup()
+        await waitDup
+        return { plugins: [] }
+      },
+    },
+  )
+  await dupEntered
+  await addPluginStoreCatalog(
+    { name: '抢占源', url: targetDupUrl },
+    { assertUrlFn: allowAnyHttpUrl, fetchJsonFn: fetchJsonFast },
+  )
+  releaseDup()
+  await assert.rejects(
+    () => updDupPromise,
+    (err) => err?.code === 'STORE_DUPLICATE',
+  )
+})
+
+test('LH-56-R1-P2-1: 磁盘缓存原子写、force 强刷网络失败保降级(stale)、失效代次阻止旧请求回填', async () => {
+  resetStoreSettings()
+
+  const storeUrl = 'https://cache-guard.example.com/catalog.json'
+  const v1Catalog = {
+    updatedAt: '2026-07-01T00:00:00Z',
+    plugins: [{ id: 'demo.cached', name: '缓存插件V1', version: '1.0.0', zipUrl: 'https://cache-guard.example.com/v1.zip' }],
+  }
+  const v2Catalog = {
+    updatedAt: '2026-07-02T00:00:00Z',
+    plugins: [{ id: 'demo.cached', name: '缓存插件V2', version: '2.0.0', zipUrl: 'https://cache-guard.example.com/v2.zip' }],
+  }
+
+  const added = await addPluginStoreCatalog(
+    { name: '缓存测试源', url: storeUrl },
+    { assertUrlFn: allowAnyHttpUrl, fetchJsonFn: async () => v1Catalog },
+  )
+  const sid = added.addedStoreId
+
+  // 1. 磁盘缓存原子写：缓存目录无遗留 .tmp 临时文件
+  const cacheDir = getAppCacheSubdir('plugin-store')
+  const tmpFiles = fs.readdirSync(cacheDir).filter((f) => f.endsWith('.tmp'))
+  assert.equal(tmpFiles.length, 0, '原子写入后不应残留临时文件')
+
+  // 2. force=true 强刷遇瞬时网络失败：不得预先删除已有降级缓存，须返回 stale: true 的旧缓存数据
+  const degraded = await fetchOnlinePluginCatalog({
+    storeId: sid,
+    force: true,
+    assertUrlFn: allowAnyHttpUrl,
+    fetchJsonFn: async () => { throw new Error('ETIMEDOUT') },
+  })
+  assert.equal(degraded.stale, true, '强刷失败应返回 stale: true 降级标记')
+  assert.equal(degraded.cached, true)
+  assert.equal(degraded.refreshed, false)
+  assert.equal(degraded.plugins[0]?.version, '1.0.0')
+
+  // 3. 失效代次保护：旧代慢请求在缓存失效后才返回，严禁回填污染内存或磁盘缓存
+  clearOnlineCatalogCache(sid)
+  let releaseSlow
+  const waitSlow = new Promise((r) => { releaseSlow = r })
+  let enteredSlow
+  const slowEntered = new Promise((r) => { enteredSlow = r })
+
+  const slowReq = fetchOnlinePluginCatalog({
+    storeId: sid,
+    assertUrlFn: allowAnyHttpUrl,
+    fetchJsonFn: async () => {
+      enteredSlow()
+      await waitSlow
+      return v1Catalog
+    },
+  })
+  await slowEntered
+  // 在慢请求尚未返回时触发失效（递增该源代次）
+  clearOnlineCatalogCache(sid)
+  releaseSlow()
+  await slowReq
+
+  // 下一次非强制拉取必须触发远端拉取新数据 v2（证明旧代慢请求没有污染缓存）
+  let freshFetched = 0
+  const latest = await fetchOnlinePluginCatalog({
+    storeId: sid,
+    assertUrlFn: allowAnyHttpUrl,
+    fetchJsonFn: async () => {
+      freshFetched += 1
+      return v2Catalog
+    },
+  })
+  assert.equal(freshFetched, 1, '旧代慢请求被代次拦截后，下一次请求应重新拉取最新目录')
+  assert.equal(latest.plugins[0]?.version, '2.0.0')
+})
+
+test('LH-56-R1-P2-2: 下载失败 details 与路由响应全面脱敏（剥离 query 鉴权参数、凭据、本机路径与堆栈）', async () => {
+  const errSrv = http.createServer((_req, res) => {
+    res.writeHead(500, { 'Content-Type': 'text/plain' })
+    res.end('Internal Error')
+  })
+  const errBase = await listenServer(errSrv)
+
+  try {
+    const secretUrl = `${errBase.replace('http://', 'http://admin:SuperPass99@')}/pkg.zip?token=TOP_SECRET_TOKEN_888&sig=DEAD_BEEF`
+    let caught = null
+    try {
+      await downloadZipToTemp(secretUrl, [], {
+        assertUrlFn: async (raw) => new URL(raw),
+      })
+    } catch (e) {
+      caught = e
+    }
+    assert.ok(caught && caught.code === 'ZIP_DOWNLOAD_FAILED')
+    assert.ok(Array.isArray(caught.details) && caught.details.length >= 1)
+    const joined = caught.details.join('\n')
+    assert.equal(joined.includes('TOP_SECRET_TOKEN_888'), false, 'details 严禁泄露 URL query token')
+    assert.equal(joined.includes('DEAD_BEEF'), false, 'details 严禁泄露 sig')
+    assert.equal(joined.includes('SuperPass99'), false, 'details 严禁泄露 URL 凭据密码')
+
+    // 直接验证 sanitizeStoreErrorMessage 与 sanitizeErrorDetails 剥离本机路径与堆栈
+    const multiLineErr = new Error('ENOENT: open /tmp/lemon-plugin-upload/online-123.zip failed with Bearer eyJhbGciOi\n    at Object.openSync (/data/code/lemon-music/server/plugin/onlineCatalog.js:123:4)')
+    const cleanMsg = sanitizeStoreErrorMessage(multiLineErr)
+    assert.equal(cleanMsg.includes('/tmp/lemon-plugin-upload'), false, '应剥离 Unix 本机路径')
+    assert.equal(cleanMsg.includes('/data/code/lemon-music'), false, '应剥离堆栈行')
+    assert.equal(cleanMsg.includes('eyJhbGciOi'), false, '应脱敏 Bearer token')
+
+    const cleanDetails = sanitizeErrorDetails([
+      'https://u:p@cdn.example.com/a.zip?api_key=SECRET_KEY_1: ENOENT /var/data/secret.zip\n    at stackFrame (/root/app.js:1:1)',
+    ])
+    assert.equal(cleanDetails?.length, 1)
+    assert.equal(cleanDetails[0].includes('SECRET_KEY_1'), false)
+    assert.equal(cleanDetails[0].includes('/var/data/secret.zip'), false)
+    assert.equal(cleanDetails[0].includes('/root/app.js'), false)
+  } finally {
+    await closeServer(errSrv)
+  }
 })
