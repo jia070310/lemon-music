@@ -81,7 +81,9 @@ export function getLibraryCacheVersionKey(dbOverride = null) {
   lastCheckedMutationSeq = localMutationSeq
   lastCheckedTotalChanges = tc
   lastCheckedDataVersion = dv
-  lastLibraryFingerprint = `${rev}:${localMutationSeq}:${sig}`
+  // 纳入 PRAGMA data_version：确保外部连接原位 UPDATE（不改变 COUNT/MAX(rowid)/MAX(mtime)）时缓存必然失效；
+  // 同一连接内写其他表时 data_version 与 sig 均不变，仍可复用 10 万行曲库缓存。
+  lastLibraryFingerprint = `${rev}:${localMutationSeq}:${dv}:${sig}`
   return lastLibraryFingerprint
 }
 
@@ -106,10 +108,20 @@ function setBoundedMapEntry(map, key, value, maxSize) {
   }
 }
 
-function prefixUpperBound(prefix) {
-  if (!prefix) return ''
-  const lastCode = prefix.charCodeAt(prefix.length - 1)
-  return prefix.slice(0, -1) + String.fromCharCode(lastCode + 1)
+/**
+ * 计算严格大于所有以 prefix 为前缀字符串的字典序最小上界（供 SQLite B-Tree 范围索引使用）。
+ * 从末尾向前寻找第一个码元 < 0xFFFF 的字符进位；若整个前缀全为 0xFFFF（无上界）返回 null。
+ */
+export function prefixUpperBound(prefix) {
+  const s = String(prefix || '')
+  if (!s) return ''
+  for (let i = s.length - 1; i >= 0; i -= 1) {
+    const code = s.charCodeAt(i)
+    if (code < 0xffff) {
+      return s.slice(0, i) + String.fromCharCode(code + 1)
+    }
+  }
+  return null
 }
 /** 全量曲目物化缓存有效期（ms）：默认 60s，0 表示禁用常驻缓存（#61） */
 const ALLTRACKS_MEMO_MS = (() => {
@@ -336,13 +348,67 @@ function scheduleFileBaseBackfill(db) {
   setImmediate(tick)
 }
 
-function filterIndexedPathsByScope(rows, scope) {
+function normalizeIndexScope(rawRoots) {
+  if (rawRoots && typeof rawRoots === 'object' && !Array.isArray(rawRoots) && Array.isArray(rawRoots.roots)) {
+    return rawRoots
+  }
+  const normalized = []
+  const seen = new Set()
+  let allowAll = false
+  for (const item of (Array.isArray(rawRoots) ? rawRoots : [])) {
+    if (!item || typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed) continue
+    let resolved = ''
+    try {
+      const mapped = mapToContainerPath(trimmed) || trimmed
+      if (!mapped || !String(mapped).trim()) continue
+      resolved = path.resolve(mapped)
+    } catch {
+      continue
+    }
+    if (!resolved) continue
+    // 仅当明确配置为文件系统根目录（POSIX `/`）时才放行全路径，避免空/非法根 fail-open
+    if (process.platform !== 'win32' && resolved === path.parse(resolved).root) {
+      allowAll = true
+    }
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    if (seen.has(key)) continue
+    seen.add(key)
+    normalized.push(resolved)
+  }
+  return {
+    roots: normalized,
+    empty: normalized.length === 0,
+    allowAll,
+  }
+}
+
+function resolveIndexScope({ userId = null, roots = null } = {}) {
+  // 显式传入 roots 数组（含空数组 []）时严格按其生效，绝不回退全库
+  const raw = Array.isArray(roots)
+    ? roots
+    : (userId ? getUserAccessibleRoots(userId) : getAllMusicScanRoots())
+  return normalizeIndexScope(raw)
+}
+
+function isPathInIndexScope(fp, scopeOrArray) {
+  if (!fp) return false
+  const scope = normalizeIndexScope(scopeOrArray)
+  if (scope.empty) return false
+  if (scope.allowAll) return true
+  return isPathUnderMusicDirs(fp, scope.roots)
+}
+
+function filterIndexedPathsByScope(rows, scopeOrArray) {
+  const scope = normalizeIndexScope(scopeOrArray)
+  if (scope.empty) return []
   const found = []
   const seen = new Set()
   for (const row of rows) {
     const fp = normalizePathKey(row.file_path)
     if (!fp || seen.has(fp)) continue
-    if (scope.length && !isPathUnderMusicDirs(fp, scope)) continue
+    if (!isPathInIndexScope(fp, scope)) continue
     try {
       if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) continue
     } catch {
@@ -354,43 +420,25 @@ function filterIndexedPathsByScope(rows, scope) {
   return found
 }
 
-function resolveIndexScope({ userId = null, roots = null } = {}) {
-  if (Array.isArray(roots) && roots.length) return roots
-  return userId ? getUserAccessibleRoots(userId) : getAllMusicScanRoots()
-}
-
-function escapeSqlLike(value) {
-  return String(value || '').replace(/[\\%_]/g, '\\$&')
-}
-
-function buildScopeSqlFilter(scope = []) {
-  if (!Array.isArray(scope) || !scope.length) return { clause: '', params: [] }
-  const prefixes = []
-  const seen = new Set()
-  for (const rawRoot of scope) {
-    if (!rawRoot) continue
-    let resolved = ''
-    try {
-      resolved = path.resolve(mapToContainerPath(rawRoot) || rawRoot)
-    } catch {
-      continue
-    }
-    if (!resolved) continue
-    if (resolved === path.parse(resolved).root) {
-      return { clause: '', params: [] }
-    }
-    const prefix = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`
-    if (seen.has(prefix)) continue
-    seen.add(prefix)
-    prefixes.push(prefix)
-  }
-  if (!prefixes.length) return { clause: '', params: [] }
+export function buildScopeSqlFilter(scopeOrArray = []) {
+  const scope = normalizeIndexScope(scopeOrArray)
+  // fail-closed：空 scope / 无可规范化目录时生成恒假条件，严禁退化为空 WHERE 放行全库
+  if (scope.empty) return { clause: '1 = 0', params: [] }
+  if (scope.allowAll) return { clause: '', params: [] }
   const clauses = []
   const params = []
-  for (const p of prefixes) {
-    clauses.push('(file_path >= ? AND file_path < ?)')
-    params.push(p, prefixUpperBound(p))
+  for (const resolved of scope.roots) {
+    const prefix = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`
+    const upper = prefixUpperBound(prefix)
+    if (upper === null) {
+      clauses.push('(file_path = ? OR file_path >= ?)')
+      params.push(resolved, prefix)
+    } else {
+      clauses.push('(file_path = ? OR (file_path >= ? AND file_path < ?))')
+      params.push(resolved, prefix, upper)
+    }
   }
+  if (!clauses.length) return { clause: '1 = 0', params: [] }
   return { clause: `(${clauses.join(' OR ')})`, params }
 }
 
@@ -406,11 +454,11 @@ function pushBucketIndex(map, key, idx) {
 }
 
 /**
- * 构建/复用按 libraryIndexRevision + localMutationSeq 失效的轻量进程内查找索引。
+ * 构建/复用按 libraryIndexRevision + localMutationSeq + data_version 失效的轻量进程内查找索引。
  * 冷构建单次流式扫全库（无 LIMIT 截断），热查询 O(1) 定位候选桶后再跑 isSameSongForLibraryMatch 复核。
  */
 function getLibraryMatchLookupIndex(db) {
-  const versionKey = getLibraryCacheVersionKey()
+  const versionKey = getLibraryCacheVersionKey(db)
   if (matchLookupCache && matchLookupCache.db === db && matchLookupCache.versionKey === versionKey) {
     return matchLookupCache
   }
@@ -481,9 +529,9 @@ function getLibraryMatchLookupIndex(db) {
   return matchLookupCache
 }
 
-function checkIndexedFilePath(fp, scope, { statCache = null, verifyDisk = true } = {}) {
+function checkIndexedFilePath(fp, scopeOrArray, { statCache = null, verifyDisk = true } = {}) {
   if (!fp) return false
-  if (scope.length && !isPathUnderMusicDirs(fp, scope)) return false
+  if (!isPathInIndexScope(fp, scopeOrArray)) return false
   if (!verifyDisk) return true
   if (statCache && statCache.has(fp)) return statCache.get(fp)
   let ok = false
@@ -498,16 +546,18 @@ function checkIndexedFilePath(fp, scope, { statCache = null, verifyDisk = true }
 
 function lookupExistingInIndex(index, task, {
   baseName = '',
-  scope = [],
+  scope = null,
   statCache = null,
   verifyDisk = true,
 } = {}) {
+  const scopeInfo = normalizeIndexScope(scope)
+  if (scopeInfo.empty) return []
   const seen = new Set()
   const out = []
   const MAX_RESULTS = 50
   const acceptPath = (fp) => {
     if (!fp || seen.has(fp)) return false
-    if (!checkIndexedFilePath(fp, scope, { statCache, verifyDisk })) return false
+    if (!checkIndexedFilePath(fp, scopeInfo, { statCache, verifyDisk })) return false
     seen.add(fp)
     out.push(fp)
     return true
@@ -534,7 +584,7 @@ function lookupExistingInIndex(index, task, {
       for (const idx of bucket) {
         const fp = index.paths[idx]
         if (!fp || seen.has(fp)) continue
-        if (scope.length && !isPathUnderMusicDirs(fp, scope)) continue
+        if (!isPathInIndexScope(fp, scopeInfo)) continue
 
         let matched = isSameSongForLibraryMatch(probe, {
           name: index.titles[idx] || '',
@@ -582,6 +632,8 @@ export function matchOnlineSongsInLibrary(songs = [], {
   if (!db) return { matches: {}, checked: list.length }
 
   const scope = resolveIndexScope({ userId, roots })
+  if (scope.empty) return { matches: {}, checked: list.length }
+
   const index = getLibraryMatchLookupIndex(db)
   const statCache = verifyDisk ? new Map() : null
   const matches = {}
@@ -617,6 +669,9 @@ export function findIndexedFilesByAudioBase(baseName, { userId = null, roots = n
   const db = getDB()
   if (!db) return []
 
+  const scope = resolveIndexScope({ userId, roots })
+  if (scope.empty) return []
+
   let rows = []
   try {
     rows = db.prepare(`
@@ -626,7 +681,7 @@ export function findIndexedFilesByAudioBase(baseName, { userId = null, roots = n
     return []
   }
   if (!rows.length) return []
-  return filterIndexedPathsByScope(rows, resolveIndexScope({ userId, roots }))
+  return filterIndexedPathsByScope(rows, scope)
 }
 
 /**
@@ -646,6 +701,7 @@ export function findIndexedExistingForDownload(task, {
   const db = getDB()
   if (!db) return []
   const scope = resolveIndexScope({ userId, roots })
+  if (scope.empty) return []
 
   // 常规路径：直接走 revision-cached 内存查找索引（涵盖 file_base + title/artist + 文件名解析）
   if (!Array.isArray(indexRows)) {
@@ -688,7 +744,7 @@ export function findIndexedExistingForDownload(task, {
       if (!row?.file_path) continue
       const fp = normalizePathKey(row.file_path)
       if (!fp || seen.has(fp)) continue
-      if (scope.length && !isPathUnderMusicDirs(fp, scope)) continue
+      if (!isPathInIndexScope(fp, scope)) continue
       let ok = isSameSongForLibraryMatch(probe, {
         name: row.title || '',
         singer: row.artist || '',
@@ -841,20 +897,27 @@ function rowToSlimFile(row) {
   return attachTrackId(out, row)
 }
 
-export function buildDirSqlFilter(dirs) {
-  const musicDirs = (dirs || []).filter(Boolean)
+export function buildDirSqlFilter(dirs, { pathImpl = path } = {}) {
+  const musicDirs = (dirs || []).filter((d) => typeof d === 'string' && d.trim())
   if (!musicDirs.length) return null
+  const sep = pathImpl?.sep || path.sep
+  const resolveFn = typeof pathImpl?.resolve === 'function' ? pathImpl.resolve : path.resolve
   const clauses = []
   const params = []
   const seen = new Set()
   for (const dir of musicDirs) {
-    const base = normalizePathKey(dir)
+    const base = resolveFn(String(dir).trim())
     if (!base || seen.has(base)) continue
     seen.add(base)
-    const prefix = base.endsWith(path.sep) ? base : `${base}${path.sep}`
+    const prefix = base.endsWith(sep) ? base : `${base}${sep}`
     const upper = prefixUpperBound(prefix)
-    clauses.push('(file_path = ? OR (file_path >= ? AND file_path < ?))')
-    params.push(base, prefix, upper)
+    if (upper === null) {
+      clauses.push('(file_path = ? OR file_path >= ?)')
+      params.push(base, prefix)
+    } else {
+      clauses.push('(file_path = ? OR (file_path >= ? AND file_path < ?))')
+      params.push(base, prefix, upper)
+    }
   }
   if (!clauses.length) return null
   return {
@@ -867,16 +930,15 @@ export function getAllCachedTracks(dirsOverride = null) {
   ensureLibraryCacheTable()
   const db = getDB()
   if (!db) return []
-  const dirs = (Array.isArray(dirsOverride) ? dirsOverride : getMusicPaths()).filter(Boolean)
+  const dirs = (Array.isArray(dirsOverride) ? dirsOverride : getMusicPaths()).filter((d) => typeof d === 'string' && d.trim())
   if (!dirs.length) return []
 
-  const revision = getLibraryIndexRevision()
+  const versionKey = getLibraryCacheVersionKey(db)
   const dirsKey = dirs.map((d) => normalizePathKey(d)).sort().join('\n')
   const memoFresh = ALLTRACKS_MEMO_MS > 0
     && allTracksMemo
     && allTracksMemo.db === db
-    && allTracksMemo.revision === revision
-    && allTracksMemo.mutationSeq === localMutationSeq
+    && allTracksMemo.versionKey === versionKey
     && allTracksMemo.dirsKey === dirsKey
     && Array.isArray(allTracksMemo.tracks)
     && Date.now() - (allTracksMemo.at || 0) < ALLTRACKS_MEMO_MS
@@ -885,16 +947,15 @@ export function getAllCachedTracks(dirsOverride = null) {
   }
 
   const filter = buildDirSqlFilter(dirs)
+  if (!filter) return []
   // iterate 流式转换，避免一次性物化全部 rows（#61）
   const baseSql = 'SELECT file_path, mtime, size, meta_json, track_id FROM library_index'
-  const sql = filter
-    ? `${baseSql} WHERE ${filter.where} ORDER BY mtime DESC`
-    : `${baseSql} ORDER BY mtime DESC`
+  const sql = `${baseSql} WHERE ${filter.where} ORDER BY mtime DESC`
   const stmt = db.prepare(sql)
-  const iter = filter ? stmt.iterate(...filter.params) : stmt.iterate()
+  const iter = stmt.iterate(...filter.params)
   const tracks = []
   for (const row of iter) tracks.push(rowToSlimFile(row))
-  allTracksMemo = { db, revision, mutationSeq: localMutationSeq, dirsKey, tracks, at: Date.now() }
+  allTracksMemo = { db, versionKey, dirsKey, tracks, at: Date.now() }
   return tracks
 }
 

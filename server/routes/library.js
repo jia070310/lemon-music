@@ -1099,6 +1099,19 @@ libraryRouter.post('/scan-fake-flac', async (req, res) => {
   try {
     const dirRaw = String(req.body?.dirPath || '').trim()
     let roots = collectFakeFlacScanRoots(req.user?.id)
+    const allowedRealRoots = []
+    const seenRealRoots = new Set()
+    for (const root of roots) {
+      try {
+        const real = await fs.promises.realpath(root)
+        const key = process.platform === 'win32' ? real.toLowerCase() : real
+        if (!seenRealRoots.has(key)) {
+          seenRealRoots.add(key)
+          allowedRealRoots.push(real)
+        }
+      } catch {}
+    }
+
     if (dirRaw) {
       const resolved = path.resolve(dirRaw)
       try {
@@ -1113,6 +1126,21 @@ libraryRouter.post('/scan-fake-flac', async (req, res) => {
       })
       if (!under) {
         return res.status(400).json({ error: '目录不在已配置的音乐库/下载路径内' })
+      }
+      let dirReal = ''
+      try {
+        dirReal = await fs.promises.realpath(resolved)
+      } catch {
+        return res.status(400).json({ error: `目录不存在：${dirRaw}` })
+      }
+      const realUnder = allowedRealRoots.some((rootReal) => {
+        const a = process.platform === 'win32' ? dirReal.toLowerCase() : dirReal
+        const b = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal
+        const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`
+        return a === b || a.startsWith(prefix)
+      })
+      if (!realUnder) {
+        return res.status(403).json({ error: '目录真实路径超出已配置的音乐库/下载路径范围' })
       }
       roots = [resolved]
     }
@@ -1133,7 +1161,7 @@ libraryRouter.post('/scan-fake-flac', async (req, res) => {
         exists = true
       } catch {}
       if (!exists) continue
-      const files = await listAudioFilesAsync(root)
+      const files = await listAudioFilesAsync(root, { allowedRealRoots })
       const flacFiles = files.filter((fp) => path.extname(fp).toLowerCase() === '.flac')
 
       for (let i = 0; i < flacFiles.length && fakes.length < MAX_FAKES; i += BATCH_SIZE) {
@@ -1397,6 +1425,9 @@ libraryRouter.post('/match-online', (req, res) => {
     }
     const userId = req.user?.id || null
     const roots = getUserAccessibleRoots(userId)
+    if (!Array.isArray(roots) || !roots.length) {
+      return res.json({ ok: true, matches: {}, checked: songs.length })
+    }
 
     const cacheKey = buildMatchOnlineCacheKey(userId, roots, songs)
     const now = Date.now()

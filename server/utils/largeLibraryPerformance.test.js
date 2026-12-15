@@ -36,8 +36,12 @@ initDB(cfgDir)
 const {
   ensureLibraryCacheTable,
   buildDirSqlFilter,
+  buildScopeSqlFilter,
+  prefixUpperBound,
+  getLibraryCacheVersionKey,
   matchOnlineSongsInLibrary,
   findIndexedExistingForDownload,
+  findIndexedFilesByAudioBase,
   queryArtists,
   queryAlbums,
   queryGenres,
@@ -47,8 +51,22 @@ const {
   upsertCacheEntry,
   removeCachePaths,
   clearAllCachedTracksMemo,
+  getAllCachedTracks,
 } = await import('./libraryCache.js')
-const { addMusicPath } = await import('./filePaths.js')
+const {
+  addMusicPath,
+  setPathsAccessPolicy,
+  addPersonalMusicPath,
+  removePersonalMusicPath,
+  setPersonalDownloadSavePath,
+} = await import('./filePaths.js')
+const {
+  listAudioFiles,
+  listAudioFilesAsync,
+  listDirEntries,
+  listDirEntriesAsync,
+} = await import('./audioScan.js')
+const { default: Database } = await import('better-sqlite3')
 const { downloadRouter } = await import('../routes/download.js')
 const { tagRouter } = await import('../routes/tag.js')
 const { libraryRouter } = await import('../routes/library.js')
@@ -228,7 +246,9 @@ function startTestServer() {
   const app = express()
   app.use(express.json({ limit: '2mb' }))
   app.use((req, _res, next) => {
-    req.user = { id: 'u-perf', username: 'perf', role: 'admin' }
+    const uid = String(req.headers['x-test-user-id'] || 'u-perf')
+    const role = String(req.headers['x-test-user-role'] || 'admin')
+    req.user = { id: uid, username: uid, role }
     next()
   })
   app.use('/api/download', downloadRouter)
@@ -243,10 +263,13 @@ function startTestServer() {
   })
 }
 
-async function reqJson(baseUrl, urlPath, { method = 'GET', body = null } = {}) {
+async function reqJson(baseUrl, urlPath, { method = 'GET', body = null, headers = {} } = {}) {
   const res = await fetch(`${baseUrl}${urlPath}`, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : {},
+    headers: {
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...headers,
+    },
     body: body ? JSON.stringify(body) : undefined,
   })
   const json = await res.json()
@@ -517,4 +540,376 @@ test('5. 文件管理 POST /api/tag/scan 索引分页、list-dir 批量查库与
   assert.equal(fakeResp.json.data.fakeCount, 2)
   const fakePaths = fakeResp.json.data.files.map((f) => f.filePath).sort()
   assert.deepEqual(fakePaths, [flacSamples.fakeMp3Flac, flacSamples.tinyFlac].sort())
+})
+
+test('6. [LH-PERF-R1-P1-1] 空 scope 严格 fail-closed 与多角色/多目录隔离', async () => {
+  // 6.1 buildScopeSqlFilter 对空数组与无效根必须返回恒假 1 = 0；仅明确传入文件系统根 `/` 时无前缀限制
+  const emptySql = buildScopeSqlFilter([])
+  assert.equal(emptySql.clause, '1 = 0')
+  assert.deepEqual(emptySql.params, [])
+  const emptyCount = db.prepare(`SELECT COUNT(*) AS n FROM library_index WHERE ${emptySql.clause}`).get(...emptySql.params)?.n
+  assert.equal(emptyCount, 0)
+
+  const invalidSql = buildScopeSqlFilter(['', '   ', null, undefined])
+  assert.equal(invalidSql.clause, '1 = 0')
+  assert.deepEqual(invalidSql.params, [])
+
+  const fsRootSql = buildScopeSqlFilter(['/'])
+  assert.equal(fsRootSql.clause, '')
+  assert.deepEqual(fsRootSql.params, [])
+
+  // 6.2 显式 roots: [] / 无效 roots 在 matchOnlineSongsInLibrary、findIndexedExistingForDownload、findIndexedFilesByAudioBase 全部 fail-closed
+  const probeSongs = [
+    { key: 's1', name: '晴天', singer: '周杰伦' },
+    { key: 's2', name: '富士山下', singer: '陈奕迅' },
+  ]
+  const emptyMatch = matchOnlineSongsInLibrary(probeSongs, { roots: [] })
+  assert.deepEqual(emptyMatch.matches, {})
+  const invalidMatch = matchOnlineSongsInLibrary(probeSongs, { roots: ['', '   '] })
+  assert.deepEqual(invalidMatch.matches, {})
+
+  assert.deepEqual(findIndexedExistingForDownload({ name: '晴天', singer: '周杰伦' }, { roots: [] }), [])
+  assert.deepEqual(
+    findIndexedExistingForDownload(
+      { name: '晴天', singer: '周杰伦' },
+      { roots: [], indexRows: [{ file_path: realFiles.early, title: '晴天', artist: '周杰伦' }] },
+    ),
+    [],
+  )
+  assert.deepEqual(findIndexedFilesByAudioBase('周杰伦 - 晴天.flac', { roots: [] }), [])
+
+  // 6.3 构造「有专属目录普通用户」「无曲库目录普通用户」「管理员/多目录用户」
+  const personalDir = path.join(tmpRoot, 'user-personal-lib')
+  const emptyPersonalDir = path.join(tmpRoot, 'user-empty-lib')
+  fs.mkdirSync(personalDir, { recursive: true })
+  fs.mkdirSync(emptyPersonalDir, { recursive: true })
+  const personalTrack = path.join(personalDir, '个人歌手 - 专属歌.flac')
+  fs.writeFileSync(personalTrack, Buffer.from('fLaC' + '0'.repeat(64)))
+  upsertCacheEntry(personalTrack, Date.now(), 68, {
+    fileName: path.basename(personalTrack),
+    title: '专属歌',
+    artist: '个人歌手',
+    album: '个人专辑',
+    format: 'flac',
+  })
+
+  try {
+    db.prepare(`
+      INSERT OR IGNORE INTO users (id, username, password_hash, role) VALUES (?, ?, 'test-hash', 'user')
+    `).run('u-personal', 'u-personal')
+    db.prepare(`
+      INSERT OR IGNORE INTO users (id, username, password_hash, role) VALUES (?, ?, 'test-hash', 'user')
+    `).run('u-empty', 'u-empty')
+
+    // 有目录普通用户 u-personal：切 personal 后添加个人目录并移除自动拷贝的共享目录
+    setPathsAccessPolicy('u-personal', 'personal')
+    addPersonalMusicPath('u-personal', personalDir)
+    removePersonalMusicPath('u-personal', musicRoot)
+    setPersonalDownloadSavePath('u-personal', personalDir)
+
+    const personalRes = matchOnlineSongsInLibrary([
+      { key: 'own', name: '专属歌', singer: '个人歌手' },
+      { key: 'shared', name: '晴天', singer: '周杰伦' },
+      { key: 'sib', name: '十年', singer: '陈奕迅' },
+    ], { userId: 'u-personal' })
+    assert.equal(personalRes.matches.own?.path, personalTrack, '有目录普通用户应命中个人目录曲目')
+    assert.equal(personalRes.matches.shared, undefined, '有目录普通用户不得泄露共享目录曲目')
+    assert.equal(personalRes.matches.sib, undefined, '有目录普通用户不得泄露跨目录曲目')
+
+    const personalDl = findIndexedExistingForDownload({ name: '晴天', singer: '周杰伦' }, { userId: 'u-personal' })
+    assert.deepEqual(personalDl, [], '普通用户下载查重不得命中共享目录曲目')
+
+    // 无曲库目录普通用户 u-empty：仅绑定空白个人目录，不得泄露任何共享曲库
+    setPathsAccessPolicy('u-empty', 'personal')
+    addPersonalMusicPath('u-empty', emptyPersonalDir)
+    removePersonalMusicPath('u-empty', musicRoot)
+    setPersonalDownloadSavePath('u-empty', emptyPersonalDir)
+
+    const emptyUserRes = matchOnlineSongsInLibrary([
+      { key: 'own', name: '专属歌', singer: '个人歌手' },
+      { key: 'shared', name: '晴天', singer: '周杰伦' },
+    ], { userId: 'u-empty' })
+    assert.deepEqual(emptyUserRes.matches, {}, '无曲库普通用户必须严格隔离，不得泄露他人或共享目录')
+
+    // 经真实 HTTP POST /api/library/match-online 验证普通用户隔离
+    const httpUserRes = await reqJson(baseUrl, '/api/library/match-online', {
+      method: 'POST',
+      headers: { 'x-test-user-id': 'u-personal', 'x-test-user-role': 'user' },
+      body: {
+        songs: [
+          { key: 'own', name: '专属歌', singer: '个人歌手' },
+          { key: 'shared', name: '晴天', singer: '周杰伦' },
+        ],
+      },
+    })
+    assert.equal(httpUserRes.status, 200)
+    assert.equal(httpUserRes.json.matches.own?.path, personalTrack)
+    assert.equal(httpUserRes.json.matches.shared, undefined)
+
+    // 管理员 / 多目录用户：同时覆盖 musicRoot + personalDir
+    const multiRootRes = matchOnlineSongsInLibrary([
+      { key: 'own', name: '专属歌', singer: '个人歌手' },
+      { key: 'shared', name: '晴天', singer: '周杰伦' },
+      { key: 'tail', name: '富士山下', singer: '陈奕迅' },
+    ], { roots: [musicRoot, personalDir] })
+    assert.equal(multiRootRes.matches.own?.path, personalTrack)
+    assert.equal(multiRootRes.matches.shared?.path, realFiles.early)
+    assert.equal(multiRootRes.matches.tail?.path, realFiles.atTail)
+  } finally {
+    removeCachePaths([personalTrack])
+  }
+})
+
+test('7. [LH-PERF-R1-P1-2] tag.js 与 audioScan.js 符号链接 realpath 越界与环形防死循环', async () => {
+  const outsideDir = path.join(tmpRoot, 'outside-secret')
+  const symWorkDir = path.join(musicRoot, 'sym-security-suite')
+  const insideTargetDir = path.join(musicRoot, 'sym-inside-target')
+  const symlinkMusicTarget = path.join(tmpRoot, 'nas-real-mount')
+  const symlinkMusicRoot = path.join(tmpRoot, 'nas-symlink-root')
+
+  fs.mkdirSync(outsideDir, { recursive: true })
+  fs.mkdirSync(symWorkDir, { recursive: true })
+  fs.mkdirSync(insideTargetDir, { recursive: true })
+  fs.mkdirSync(symlinkMusicTarget, { recursive: true })
+
+  const outsideAudio = path.join(outsideDir, 'secret-outside.flac')
+  const insideNormalAudio = path.join(symWorkDir, 'normal-inside.flac')
+  const insideTargetAudio = path.join(insideTargetDir, 'target-inside.flac')
+  const mountAudio = path.join(symlinkMusicTarget, 'mounted-track.flac')
+  for (const fp of [outsideAudio, insideNormalAudio, insideTargetAudio, mountAudio]) {
+    fs.writeFileSync(fp, Buffer.from('fLaC' + '0'.repeat(64)))
+  }
+
+  // ① 指向音乐库外的目录/文件 symlink
+  const escapeDirLink = path.join(symWorkDir, 'escape-dir')
+  const escapeFileLink = path.join(symWorkDir, 'escape-file.flac')
+  fs.symlinkSync(outsideDir, escapeDirLink, 'dir')
+  fs.symlinkSync(outsideAudio, escapeFileLink, 'file')
+
+  // ② 目录环形 symlink（自环 + 指向祖先目录）
+  const loopSelfLink = path.join(symWorkDir, 'loop-self')
+  const loopParentLink = path.join(symWorkDir, 'loop-parent')
+  fs.symlinkSync(symWorkDir, loopSelfLink, 'dir')
+  fs.symlinkSync(musicRoot, loopParentLink, 'dir')
+
+  // ③ 库内合法目录/文件 symlink
+  const validDirLink = path.join(symWorkDir, 'valid-inside-dir-link')
+  const validFileLink = path.join(symWorkDir, 'valid-inside-file-link.flac')
+  fs.symlinkSync(insideTargetDir, validDirLink, 'dir')
+  fs.symlinkSync(insideTargetAudio, validFileLink, 'file')
+
+  // ④ 音乐库根目录本身是 symlink（模拟 NAS 挂载点软链）
+  fs.symlinkSync(symlinkMusicTarget, symlinkMusicRoot, 'dir')
+  addMusicPath(symlinkMusicRoot)
+
+  // 7.1 assertMusicDirAccessAsync 必须拒绝直接访问指向库外的 symlink 目录
+  const scanEscape = await reqJson(baseUrl, '/api/tag/scan', {
+    method: 'POST',
+    body: { dirPath: escapeDirLink, recursive: true, forceDisk: true },
+  })
+  assert.equal(scanEscape.status, 403, 'POST /api/tag/scan 必须拒绝 realpath 越界目录')
+
+  const listEscape = await reqJson(baseUrl, '/api/tag/list-dir', {
+    method: 'POST',
+    body: { dirPath: escapeDirLink },
+  })
+  assert.equal(listEscape.status, 403, 'POST /api/tag/list-dir 必须拒绝 realpath 越界目录')
+
+  const fakeFlacEscape = await reqJson(baseUrl, '/api/library/scan-fake-flac', {
+    method: 'POST',
+    body: { dirPath: escapeDirLink },
+  })
+  assert.equal(fakeFlacEscape.status, 403, 'POST /api/library/scan-fake-flac 必须拒绝 realpath 越界目录')
+
+  // 7.2 list-dir 列出父目录时必须过滤越界 symlink（目录与文件），但允许合法库内 symlink
+  const listParent = await reqJson(baseUrl, '/api/tag/list-dir', {
+    method: 'POST',
+    body: { dirPath: symWorkDir },
+  })
+  assert.equal(listParent.status, 200)
+  const dirNames = listParent.json.data.dirs.map((d) => d.name)
+  const fileNames = listParent.json.data.files.map((f) => f.fileName)
+  assert.ok(!dirNames.includes('escape-dir'), 'list-dir 不得暴露越界目录 symlink')
+  assert.ok(!fileNames.includes('escape-file.flac'), 'list-dir 不得暴露越界文件 symlink')
+  assert.ok(dirNames.includes('valid-inside-dir-link'), 'list-dir 应保留库内合法目录 symlink')
+  assert.ok(fileNames.includes('valid-inside-file-link.flac'), 'list-dir 应保留库内合法文件 symlink')
+
+  // 7.3 异步/同步递归扫描器：跳过越界 symlink，遇到环形 symlink 正常终止且不打满 maxFiles
+  const asyncFiles = await listAudioFilesAsync(symWorkDir, { maxFiles: 100, allowedRealRoots: [musicRoot] })
+  const syncFiles = listAudioFiles(symWorkDir, { maxFiles: 100, allowedRealRoots: [musicRoot] })
+  for (const [label, list] of [['async', asyncFiles], ['sync', syncFiles]]) {
+    assert.ok(list.length < 100, `${label} 遇环形 symlink 必须正常终止而不打满 maxFiles (got ${list.length})`)
+    assert.ok(list.includes(insideNormalAudio), `${label} 应包含正常库内音频`)
+    assert.ok(list.includes(validFileLink), `${label} 应包含库内合法文件 symlink`)
+    assert.ok(
+      list.some((fp) => fp.endsWith('target-inside.flac')),
+      `${label} 应正常遍历库内合法目录 symlink`,
+    )
+    assert.ok(
+      !list.some((fp) => fp.includes('escape-dir') || fp.includes('escape-file') || fp.includes('secret-outside')),
+      `${label} 严禁扫描或返回任何越界 symlink 路径`,
+    )
+    assert.equal(new Set(list).size, list.length, `${label} 返回路径不应因环或软链产生重复`)
+  }
+
+  // 同步 listDirEntries 同样拦截越界 symlink
+  const syncListed = listDirEntries(symWorkDir, { allowedRealRoots: [musicRoot] })
+  assert.ok(!syncListed.dirs.some((d) => d.name === 'escape-dir'))
+  assert.ok(!syncListed.audioFiles.some((f) => f.includes('escape-file')))
+  const asyncListed = await listDirEntriesAsync(symWorkDir, { allowedRealRoots: [musicRoot] })
+  assert.ok(!asyncListed.dirs.some((d) => d.name === 'escape-dir'))
+  assert.ok(!asyncListed.audioFiles.some((f) => f.includes('escape-file')))
+
+  // 7.4 音乐库根目录本身为合法 symlink（如 NAS 挂载点）时，POST /api/tag/scan 正常放行
+  const mountScan = await reqJson(baseUrl, '/api/tag/scan', {
+    method: 'POST',
+    body: { dirPath: symlinkMusicRoot, recursive: true, forceDisk: true },
+  })
+  assert.equal(mountScan.status, 200)
+  assert.equal(mountScan.json.ok, true)
+  assert.equal(mountScan.json.total, 1)
+  assert.equal(mountScan.json.data[0].fileName, 'mounted-track.flac')
+
+  // 清理测试创建的 symlink 目录，避免影响后续统计
+  fs.rmSync(symWorkDir, { recursive: true, force: true })
+  fs.rmSync(insideTargetDir, { recursive: true, force: true })
+})
+
+test('8. [LH-PERF-R1-P2-1] GET /api/download/summary 在极端积压下强制 LIMIT 200 且保持精确 counts', async () => {
+  const burstUser = 'u-burst-limit'
+  const bigQualitys = Array.from({ length: 20 }, (_, k) => ({ type: `q${k}`, size: '30MB' }))
+  const insertDl = db.prepare(`
+    INSERT INTO download_tasks (
+      id, name, singer, source, album, interval, quality, file_path, status,
+      progress, total_size, downloaded_size, meta, error, created_at, updated_at, user_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const seedBurst = db.transaction(() => {
+    const baseTs = 1710000000
+    for (let i = 1; i <= 260; i += 1) {
+      insertDl.run(
+        `burst_w_${i}`, `等待歌曲_${i}`, '歌手W', 'wy', '专辑W', '03:00', 'flac', '',
+        'waiting', 0, 0, 0, JSON.stringify({ qualitys: bigQualitys }), '', baseTs + i, baseTs + i, burstUser,
+      )
+    }
+    for (let i = 1; i <= 250; i += 1) {
+      insertDl.run(
+        `burst_a_${i}`, `待确认歌曲_${i}`, '歌手A', 'wy', '专辑A', '03:00', 'flac', '',
+        'await_confirm', 0, 0, 0,
+        JSON.stringify({ qualitys: bigQualitys, downgradeOffer: { fromQuality: 'flac', toQuality: '320k' } }),
+        '', baseTs + 500 + i, baseTs + 500 + i, burstUser,
+      )
+    }
+  })
+  seedBurst()
+
+  try {
+    const resp = await reqJson(baseUrl, '/api/download/summary', {
+      headers: { 'x-test-user-id': burstUser, 'x-test-user-role': 'user' },
+    })
+    assert.equal(resp.status, 200)
+    assert.equal(resp.json.ok, true)
+    assert.equal(resp.json.counts.waiting, 260)
+    assert.equal(resp.json.counts.await, 250)
+    assert.equal(resp.json.counts.all, 510)
+    // activeCount 必须基于准确聚合 counts，不被 activeTasks LIMIT 200 截断
+    assert.equal(resp.json.activeCount, 260)
+    assert.equal(resp.json.hasActive, true)
+    assert.equal(resp.json.activeTasks.length, 200)
+    assert.equal(resp.json.activeTasksTruncated, true)
+    assert.equal(resp.json.pending.downgrade.length, 200)
+    assert.equal(resp.json.pendingTruncated, true)
+    assert.equal(resp.json.pending.downgrade[0].meta.qualitys, undefined, 'pending 列表应保持 slim 轻量字段')
+  } finally {
+    db.prepare('DELETE FROM download_tasks WHERE user_id = ?').run(burstUser)
+  }
+})
+
+test('9. [LH-PERF-R1-P2-2] buildDirSqlFilter / prefixUpperBound 全边界与多连接原位 UPDATE 缓存失效', () => {
+  // 9.1 prefixUpperBound 边界：POSIX `/` -> `0`、Windows `\` -> `]`、高码点 \uFFFF 进位与全 \uFFFF 无上界
+  assert.equal(prefixUpperBound('/'), '0')
+  assert.equal(prefixUpperBound('/music/'), '/music0')
+  assert.equal(prefixUpperBound('C:\\Music\\'), 'C:\\Music]')
+  assert.equal(prefixUpperBound('abc\uFFFF'), 'abd')
+  assert.equal(prefixUpperBound('a\uFFFF\uFFFF'), 'b')
+  assert.equal(prefixUpperBound('\uFFFF\uFFFF'), null)
+
+  // 9.2 buildDirSqlFilter 根目录 /、尾斜杠等价去重、兄弟目录、大小写隔离、Windows 分隔符
+  const rootFilter = buildDirSqlFilter(['/'], { pathImpl: path.posix })
+  assert.ok(rootFilter)
+  assert.deepEqual(rootFilter.params, ['/', '/', '0'])
+  assert.ok('/music/a.flac' >= rootFilter.params[1] && '/music/a.flac' < rootFilter.params[2])
+
+  const trailingFilter = buildDirSqlFilter(['/music/', '/music'], { pathImpl: path.posix })
+  assert.ok(trailingFilter)
+  assert.deepEqual(trailingFilter.params, ['/music', '/music/', '/music0'], '带尾斜杠应规范化并与无尾斜杠去重')
+  const matchPosix = (fp) => fp === trailingFilter.params[0]
+    || (fp >= trailingFilter.params[1] && fp < trailingFilter.params[2])
+  assert.equal(matchPosix('/music/a.flac'), true)
+  assert.equal(matchPosix('/music/sub/b.flac'), true)
+  assert.equal(matchPosix('/music2/a.flac'), false, '兄弟目录 /music2 必须隔离')
+  assert.equal(matchPosix('/music-alt/a.flac'), false, '兄弟目录 /music-alt 必须隔离')
+  assert.equal(matchPosix('/music.bak/a.flac'), false, '兄弟目录 /music.bak 必须隔离')
+  assert.equal(matchPosix('/music_1/a.flac'), false, '兄弟目录 /music_1 必须隔离')
+  assert.equal(matchPosix('/Music/a.flac'), false, 'POSIX BINARY 排序下大小写不同目录必须隔离')
+
+  const winFilter = buildDirSqlFilter(['C:\\Music\\', 'C:\\Music'], { pathImpl: path.win32 })
+  assert.ok(winFilter)
+  assert.deepEqual(winFilter.params, ['C:\\Music', 'C:\\Music\\', 'C:\\Music]'])
+  const matchWin = (fp) => fp === winFilter.params[0]
+    || (fp >= winFilter.params[1] && fp < winFilter.params[2])
+  assert.equal(matchWin('C:\\Music\\song.flac'), true)
+  assert.equal(matchWin('C:\\Music2\\song.flac'), false)
+  assert.equal(matchWin('C:\\Music-alt\\song.flac'), false)
+  assert.equal(matchWin('C:\\Music_1\\song.flac'), false)
+
+  // 9.3 独立第二个 SQLite 连接对现有行执行原位 UPDATE（不改 COUNT / MAX(rowid) / MAX(mtime)），验证 PRAGMA data_version 触发缓存失效
+  clearAllCachedTracksMemo()
+  const beforeKey = getLibraryCacheVersionKey()
+  const beforeMatch = matchOnlineSongsInLibrary(
+    [{ key: 'inplace', name: '原位改名晴天', singer: '原位改名周杰伦' }],
+    { roots: [musicRoot] },
+  )
+  assert.equal(beforeMatch.matches.inplace, undefined)
+  const beforeArtist = queryArtists({ dirs: [musicRoot], q: '原位改名周杰伦' })
+  assert.equal(beforeArtist.total, 0)
+  // 顺便预热 getAllCachedTracks
+  const beforeTracks = getAllCachedTracks([subDirA])
+  assert.ok(beforeTracks.length > 0)
+
+  const statsBefore = db.prepare(
+    'SELECT COUNT(*) AS c, MAX(rowid) AS r, MAX(mtime) AS m FROM library_index',
+  ).get()
+
+  const dbPath = db.name || path.join(cfgDir, 'lx-music.db')
+  const db2 = new Database(dbPath)
+  try {
+    // 原位修改 title / artist，不改 mtime、不增删行
+    db2.prepare(
+      "UPDATE library_index SET title = '原位改名晴天', artist = '原位改名周杰伦' WHERE file_path = ?",
+    ).run(realFiles.early)
+
+    const statsAfter = db.prepare(
+      'SELECT COUNT(*) AS c, MAX(rowid) AS r, MAX(mtime) AS m FROM library_index',
+    ).get()
+    assert.deepEqual(statsAfter, statsBefore, '原位 UPDATE 不得改变 COUNT / MAX(rowid) / MAX(mtime)')
+
+    const afterKey = getLibraryCacheVersionKey()
+    assert.notEqual(afterKey, beforeKey, '独立连接原位 UPDATE 必须通过 PRAGMA data_version 引起 versionKey 变更')
+
+    const afterMatch = matchOnlineSongsInLibrary(
+      [{ key: 'inplace', name: '原位改名晴天', singer: '原位改名周杰伦' }],
+      { roots: [musicRoot] },
+    )
+    assert.equal(afterMatch.matches.inplace?.path, realFiles.early, '内存 lookup 索引必须自动失效并命中原位更新后标题')
+
+    const afterArtist = queryArtists({ dirs: [musicRoot], q: '原位改名周杰伦' })
+    assert.equal(afterArtist.total, 1, '聚合缓存必须自动失效并查出原位更新后歌手')
+  } finally {
+    // 还原原位修改，保持库状态洁净
+    db2.prepare(
+      "UPDATE library_index SET title = '晴天', artist = '周杰伦' WHERE file_path = ?",
+    ).run(realFiles.early)
+    db2.close()
+  }
 })

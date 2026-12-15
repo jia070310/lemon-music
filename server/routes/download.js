@@ -395,26 +395,29 @@ function dlBroadcast(type, data, explicitUserId = undefined) {
   broadcast(type, data, userId)
 }
 
+const DOWNLOAD_SUMMARY_LIST_LIMIT = 200
+
 downloadRouter.get('/summary', (req, res) => {
   try {
     reconcileStaleDownloads()
     const db = getDB()
     const scope = buildDownloadUserScope(req.user)
     const counts = queryDownloadStatusCounts(req.user)
+    const activeCount = (Number(counts.waiting) || 0) + (Number(counts.downloading) || 0)
 
     const activeWhere = scope.clause
       ? `WHERE ${scope.clause} AND status IN ('waiting', 'downloading')`
       : "WHERE status IN ('waiting', 'downloading')"
     const activeTasks = db.prepare(`
-      SELECT id, status FROM download_tasks ${activeWhere} ORDER BY created_at DESC
-    `).all(...scope.params)
+      SELECT id, status FROM download_tasks ${activeWhere} ORDER BY created_at DESC LIMIT ?
+    `).all(...scope.params, DOWNLOAD_SUMMARY_LIST_LIMIT)
 
     const pendingWhere = scope.clause
       ? `WHERE ${scope.clause} AND status IN ('await_confirm', 'await_source', 'await_exist')`
       : "WHERE status IN ('await_confirm', 'await_source', 'await_exist')"
     const pendingRows = db.prepare(`
-      SELECT * FROM download_tasks ${pendingWhere} ORDER BY created_at DESC
-    `).all(...scope.params)
+      SELECT * FROM download_tasks ${pendingWhere} ORDER BY created_at DESC LIMIT ?
+    `).all(...scope.params, DOWNLOAD_SUMMARY_LIST_LIMIT)
 
     const pending = { downgrade: [], source: [], exist: [] }
     for (const row of pendingRows) {
@@ -427,10 +430,12 @@ downloadRouter.get('/summary', (req, res) => {
     res.json({
       ok: true,
       counts,
-      activeCount: activeTasks.length,
-      hasActive: activeTasks.length > 0,
+      activeCount,
+      hasActive: activeCount > 0,
       activeTasks,
+      activeTasksTruncated: activeCount > activeTasks.length,
       pending,
+      pendingTruncated: (Number(counts.await) || 0) > pendingRows.length,
     })
   } catch (e) {
     res.status(500).json({ error: e.message })

@@ -44,9 +44,9 @@ export function syncDownloadBadgeFromSummary(summary) {
       activeIds.add(String(t.id))
     }
   }
-  const fallbackCount = Number(summary?.activeCount)
-  if (!activeIds.size && Number.isFinite(fallbackCount) && fallbackCount > 0) {
-    activeDownloadCount.value = fallbackCount
+  const reportedCount = Number(summary?.activeCount)
+  if (Number.isFinite(reportedCount) && reportedCount > activeIds.size) {
+    activeDownloadCount.value = reportedCount
     return
   }
   syncCount()

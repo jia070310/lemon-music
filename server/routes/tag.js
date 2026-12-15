@@ -11,7 +11,16 @@ import {
   setCachedCover,
 } from '../utils/coverCache.js'
 import { requireAdmin } from '../middleware/auth.js'
-import { getMusicPaths, getMusicPathsForUser, addMusicPath, removeMusicPath, isUnderConfiguredMusicDir, isAllowedMediaPath } from '../utils/filePaths.js'
+import {
+  getMusicPaths,
+  getMusicPathsForUser,
+  getAllMusicScanRoots,
+  mapToContainerPath,
+  addMusicPath,
+  removeMusicPath,
+  isUnderConfiguredMusicDir,
+  isAllowedMediaPath,
+} from '../utils/filePaths.js'
 import { listAudioFiles, listAudioFilesAsync, listDirEntries, listDirEntriesAsync, probeDir, probeDirAsync } from '../utils/audioScan.js'
 import { mapWithConcurrency } from '../utils/asyncPool.js'
 import { notifyLibraryChanged } from '../utils/libraryNotify.js'
@@ -127,19 +136,71 @@ async function buildFileStubsAsync(filePaths) {
   return out
 }
 
+function isRealDirUnderRoots(realDir, realRoots) {
+  if (!realDir || !Array.isArray(realRoots) || !realRoots.length) return false
+  const target = process.platform === 'win32' ? realDir.toLowerCase() : realDir
+  for (const root of realRoots) {
+    if (!root) continue
+    const r = process.platform === 'win32' ? root.toLowerCase() : root
+    if (target === r) return true
+    const prefix = r.endsWith(path.sep) ? r : `${r}${path.sep}`
+    if (target.startsWith(prefix)) return true
+  }
+  return false
+}
+
+async function resolveAllowedMusicRealRootsAsync(userId = null) {
+  const source = userId ? getMusicPathsForUser(userId) : getAllMusicScanRoots()
+  const out = []
+  const seen = new Set()
+  for (const rawRoot of source || []) {
+    if (!rawRoot || typeof rawRoot !== 'string' || !rawRoot.trim()) continue
+    let resolved = ''
+    try {
+      const mapped = mapToContainerPath(rawRoot.trim()) || rawRoot.trim()
+      resolved = path.resolve(mapped)
+    } catch {
+      continue
+    }
+    let real = ''
+    try {
+      real = await fs.promises.realpath(resolved)
+    } catch {
+      continue
+    }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(real)
+  }
+  return out
+}
+
 async function assertMusicDirAccessAsync(dirPath, userId = null) {
-  if (!dirPath) {
+  const raw = String(dirPath || '').trim()
+  if (!raw) {
     return { ok: false, status: 400, error: `目录不存在：${dirPath || ''}` }
   }
+  const mappedDir = mapToContainerPath(raw) || raw
   try {
-    await fs.promises.access(dirPath)
+    await fs.promises.access(mappedDir)
   } catch {
     return { ok: false, status: 400, error: `目录不存在：${dirPath || ''}` }
   }
-  if (!isUnderConfiguredMusicDir(dirPath, userId)) {
+  if (!isUnderConfiguredMusicDir(mappedDir, userId)) {
     return { ok: false, status: 400, error: '该目录未在音乐库路径中配置，请先在设置中添加' }
   }
-  const probe = await probeDirAsync(dirPath)
+  let realDir = ''
+  try {
+    realDir = await fs.promises.realpath(mappedDir)
+  } catch {
+    return { ok: false, status: 400, error: `目录不存在：${dirPath || ''}` }
+  }
+  const allowedRealRoots = await resolveAllowedMusicRealRootsAsync(userId)
+  if (!isRealDirUnderRoots(realDir, allowedRealRoots)) {
+    return { ok: false, status: 403, error: '该目录真实路径超出已配置的音乐库范围，已拒绝访问' }
+  }
+  const probe = await probeDirAsync(mappedDir)
   if (!probe.readable) {
     return {
       ok: false,
@@ -148,7 +209,7 @@ async function assertMusicDirAccessAsync(dirPath, userId = null) {
       probe,
     }
   }
-  return { ok: true, probe }
+  return { ok: true, probe, realDir, allowedRealRoots }
 }
 
 /** 并发解封面上限，避免首屏专辑墙同时砸开大量音乐文件 */
@@ -373,7 +434,10 @@ tagRouter.post('/list-dir', async (req, res) => {
       return res.status(access.status).json({ error: access.error, probe: access.probe })
     }
 
-    const { dirs, audioFiles, error } = await listDirEntriesAsync(dirPath, { dirsOnly: Boolean(dirsOnly) })
+    const { dirs, audioFiles, error } = await listDirEntriesAsync(dirPath, {
+      dirsOnly: Boolean(dirsOnly),
+      allowedRealRoots: access.allowedRealRoots,
+    })
     if (error) {
       return res.status(400).json({ error: `读取目录失败：${error}` })
     }
@@ -447,10 +511,10 @@ tagRouter.post('/scan', async (req, res) => {
     let filePaths = []
     let scanErrors = []
     if (recursive) {
-      filePaths = await listAudioFilesAsync(dirPath)
+      filePaths = await listAudioFilesAsync(dirPath, { allowedRealRoots: access.allowedRealRoots })
       scanErrors = listAudioFilesAsync.lastErrors?.slice(0, 5) || []
     } else {
-      const listed = await listDirEntriesAsync(dirPath)
+      const listed = await listDirEntriesAsync(dirPath, { allowedRealRoots: access.allowedRealRoots })
       if (listed.error) {
         return res.status(400).json({ error: `读取目录失败：${listed.error}` })
       }
