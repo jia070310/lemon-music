@@ -4,7 +4,7 @@
       <div>
         <h2>插件商店</h2>
         <p class="page-desc">
-          浏览并管理扩展能力：官方预置可一键启用；可从在线商店目录安装，或本地导入 zip。可添加多个第三方商店并切换。
+          浏览并管理扩展能力：官方预置可一键启用；可从在线商店目录安装，或本地导入 zip。添加第三方商店后默认启用并与官方源聚合展示。
         </p>
       </div>
       <div class="head-actions">
@@ -47,34 +47,93 @@
         <span v-if="onlineMeta || onlineLoading" class="section-meta text-muted">
           <template v-if="onlineLoading">刷新中…</template>
           <template v-else-if="onlineMeta">
-            <template v-if="activeStoreName">{{ activeStoreName }} · </template>
-            <template v-if="onlineMeta.updatedAt">更新于 {{ onlineMeta.updatedAt }}</template>
-            <template v-if="storeCustom"> · 第三方</template>
-            <template v-else-if="onlineMeta.localFallback"> · 本机目录</template>
-            <template v-else-if="onlineMeta.refreshed"> · 已清缓存</template>
+            <template v-if="enabledStores.length > 1">已启用 {{ enabledStores.length }} 个插件源</template>
+            <template v-else>官方商店</template>
+            <template v-if="onlineMeta.updatedAt"> · 更新于 {{ onlineMeta.updatedAt }}</template>
+            <template v-if="onlineMeta.localFallback"> · 本机目录</template>
+            <template v-else-if="onlineMeta.refreshed"> · 已刷新</template>
             <template v-else-if="onlineMeta.cached"> · 缓存</template>
             <template v-if="onlineMeta.stale"> · 离线缓存</template>
-            <template v-if="onlinePlugins.length"> · {{ onlinePlugins.length }} 项</template>
+            <template v-if="filteredOnlinePlugins.length"> · {{ filteredOnlinePlugins.length }} 项</template>
           </template>
+        </span>
+      </div>
+
+      <div
+        v-if="enabledStores.length > 1"
+        class="store-filter-bar"
+        role="tablist"
+        aria-label="按插件源筛选"
+      >
+        <button
+          type="button"
+          role="tab"
+          class="store-filter-pill"
+          :aria-selected="selectedStoreFilter === 'all'"
+          :data-active="selectedStoreFilter === 'all' ? 'true' : 'false'"
+          @click="selectedStoreFilter = 'all'"
+        >
+          <span>全部</span>
+          <span class="pill-count">{{ onlinePlugins.length }}</span>
+        </button>
+        <button
+          v-for="s in enabledStores"
+          :key="s.id"
+          type="button"
+          role="tab"
+          class="store-filter-pill"
+          :aria-selected="selectedStoreFilter === s.id"
+          :data-active="selectedStoreFilter === s.id ? 'true' : 'false'"
+          :data-failed="failedStoreIdSet.has(s.id) ? 'true' : 'false'"
+          @click="selectedStoreFilter = s.id"
+        >
+          <span>{{ s.name }}</span>
+          <span v-if="failedStoreIdSet.has(s.id)" class="pill-count pill-warn">失败</span>
+          <span v-else class="pill-count">{{ visibleCountByStore[s.id] || 0 }}</span>
+        </button>
+      </div>
+
+      <div v-if="storeErrors.length && !onlineError" class="banner warn soft">
+        <span>部分插件源拉取失败，其它源已正常展示：</span>
+        <span v-for="(se, idx) in storeErrors" :key="se.storeId">
+          <template v-if="idx > 0">；</template>
+          <strong>{{ se.storeName }}</strong>（{{ se.error || '拉取失败' }}）
         </span>
       </div>
 
       <!-- 已有目录数据时不要挡「均已安装」空态；仅首次无数据才显示拉取中 -->
       <div v-if="onlineLoading && !online" class="empty">正在拉取插件目录…</div>
       <p v-else-if="onlineError" class="banner error soft">{{ onlineError }}</p>
-      <div v-else-if="!onlinePlugins.length" class="empty">
-        {{ onlineCatalogTotal
-          ? '目录中的插件均已在本机安装（有新版本时会出现在此处）'
-          : (storeCustom
-            ? '第三方商店目录暂无条目（请检查商店地址或点刷新）'
-            : '在线目录暂无条目（若刚推送 GitHub，点刷新；或确认本机 plugin-packs/catalog.json 已有插件）') }}
+      <div v-else-if="!filteredOnlinePlugins.length" class="empty">
+        {{ selectedStoreFilter !== 'all'
+          ? (failedStoreIdSet.has(selectedStoreFilter)
+            ? '该插件源本次拉取失败，请检查源地址或点击刷新重试'
+            : '该插件源暂无可安装或可更新的插件')
+          : (onlineCatalogTotal
+            ? '目录中的插件均已在本机安装（有新版本时会出现在此处）'
+            : (enabledStores.length > 1
+              ? '已启用商店目录暂无条目（请检查商店地址或点刷新）'
+              : '在线目录暂无条目（若刚推送 GitHub，点刷新；或确认本机 plugin-packs/catalog.json 已有插件）')) }}
       </div>
       <ul v-else class="plugin-list">
-        <li v-for="p in onlinePlugins" :key="'online-' + p.id" class="plugin-card card">
+        <li v-for="p in filteredOnlinePlugins" :key="'online-' + p.id" class="plugin-card card">
           <div class="plugin-main">
             <div class="plugin-title-row">
               <h4>{{ p.name }}</h4>
-              <span v-if="p.badge" class="badge" :data-kind="badgeKind(p)">{{ p.badge }}</span>
+              <span
+                class="badge source-badge"
+                :data-kind="p.storeCustom ? 'sources' : 'preset'"
+                :title="`来自：${pluginSourceLabel(p)}`"
+              >
+                {{ pluginSourceLabel(p) }}
+              </span>
+              <span
+                v-if="p.badge && p.badge !== pluginSourceLabel(p)"
+                class="badge"
+                :data-kind="badgeKind(p)"
+              >
+                {{ p.badge }}
+              </span>
               <span v-if="p.enabled" class="badge on">已启用</span>
               <span v-else-if="p.installed" class="badge">已安装</span>
               <span v-if="p.updateAvailable" class="badge warn">可更新</span>
@@ -229,7 +288,7 @@
           <div class="store-modal-head">
             <div>
               <h3 id="store-modal-title">商店列表</h3>
-              <p class="text-muted tip">官方不可改删。GitHub 走加速、其它直连；添加/改地址时会校验 catalog.json 是否规范。</p>
+              <p class="text-muted tip">官方商店默认启用且不可改删；第三方商店添加即自动启用，所有已启用源同时生效。GitHub 走加速、其它直连。</p>
             </div>
             <div class="store-modal-head-actions">
               <button
@@ -250,28 +309,33 @@
               v-for="s in storeList"
               :key="s.id"
               class="store-entry"
-              :data-active="s.id === activeStoreId ? 'true' : 'false'"
+              :data-enabled="s.builtin || s.enabled !== false ? 'true' : 'false'"
             >
-              <button
-                type="button"
-                class="store-select"
-                :disabled="storeBusy || s.id === activeStoreId || !isAdmin"
-                :title="!isAdmin ? '仅管理员可切换商店' : (s.id === activeStoreId ? '当前商店' : '切换到此商店')"
-                @click="switchStore(s)"
-              >
-                <span class="store-radio" :data-on="s.id === activeStoreId ? 'true' : 'false'" />
-                <span class="store-entry-main">
+              <div class="store-entry-info">
+                <div class="store-entry-main">
                   <span class="store-entry-name">
                     {{ s.name }}
                     <span v-if="s.builtin" class="badge" data-kind="preset">官方</span>
+                    <span v-if="s.builtin" class="badge on">默认启用（不可改删）</span>
+                    <template v-else>
+                      <span v-if="s.enabled !== false" class="badge on">已启用</span>
+                      <span v-else class="badge off">已停用</span>
+                    </template>
                     <span v-if="s.github" class="badge" data-kind="sources">GitHub 加速</span>
                     <span v-else class="badge">直连</span>
-                    <span v-if="s.id === activeStoreId" class="badge on">当前</span>
                   </span>
                   <span class="store-entry-url text-muted">{{ s.url }}</span>
-                </span>
-              </button>
+                </div>
+              </div>
               <div v-if="isAdmin && !s.builtin" class="store-entry-actions">
+                <button
+                  type="button"
+                  class="btn-ghost btn-sm"
+                  :disabled="storeBusy"
+                  @click="toggleStoreEnabled(s)"
+                >
+                  {{ s.enabled !== false ? '停用' : '启用' }}
+                </button>
                 <button type="button" class="btn-ghost btn-sm" :disabled="storeBusy" @click="openEditStore(s)">修改</button>
                 <button type="button" class="btn-ghost btn-sm danger" :disabled="storeBusy" @click="removeStore(s)">删除</button>
               </div>
@@ -295,11 +359,11 @@
                 :disabled="storeBusy"
                 @keydown.enter.prevent="submitStoreForm"
               />
-              <span class="tip">须为规范 catalog.json（含 plugins 数组即可，可为空）。GitHub 走加速，其它直连。</span>
+              <span class="tip">须为规范 catalog.json（含 plugins 数组即可，可为空）。添加校验通过后自动启用。</span>
             </label>
             <div class="store-form-actions">
               <button type="button" class="btn-primary btn-sm" :disabled="storeBusy || !storeFormUrl.trim()" @click="submitStoreForm">
-                {{ storeBusy ? '校验中…' : (storeFormMode === 'edit' ? '保存' : '添加并切换') }}
+                {{ storeBusy ? '校验中…' : (storeFormMode === 'edit' ? '保存' : '添加商店') }}
               </button>
               <button type="button" class="btn-ghost btn-sm" :disabled="storeBusy" @click="closeStoreForm">取消</button>
             </div>
@@ -336,10 +400,7 @@ const online = ref(null)
 const zipInput = ref(null)
 
 const storeList = ref([])
-const activeStoreId = ref('official')
-const activeStoreName = ref('官方商店')
-const storeUrl = ref(DEFAULT_FALLBACK_STORE)
-const storeCustom = ref(false)
+const selectedStoreFilter = ref('all')
 const storeBusy = ref(false)
 const storeModalOpen = ref(false)
 const storeModalEl = ref(null)
@@ -382,12 +443,11 @@ function applyStoreInfo(info) {
   if (!info || typeof info !== 'object') return
   const list = Array.isArray(info.stores) ? info.stores : []
   storeList.value = list.length
-    ? list
-    : [{ id: 'official', name: '官方商店', url: DEFAULT_FALLBACK_STORE, builtin: true }]
-  activeStoreId.value = String(info.activeId || info.storeId || 'official')
-  activeStoreName.value = String(info.name || info.storeName || '官方商店')
-  storeUrl.value = String(info.url || info.storeUrl || DEFAULT_FALLBACK_STORE).trim()
-  storeCustom.value = Boolean(info.custom ?? info.storeCustom)
+    ? list.map((s) => ({
+      ...s,
+      enabled: s.builtin ? true : s.enabled !== false,
+    }))
+    : [{ id: 'official', name: '官方商店', url: DEFAULT_FALLBACK_STORE, builtin: true, enabled: true, github: true }]
 }
 
 function openImportPicker() {
@@ -401,6 +461,17 @@ function openImportPicker() {
 
 const plugins = computed(() => catalog.value?.plugins || [])
 const capabilities = computed(() => catalog.value?.capabilities || [])
+const enabledStores = computed(() => storeList.value.filter((s) => s.builtin || s.enabled !== false))
+const storeErrors = computed(() => (Array.isArray(online.value?.storeErrors) ? online.value.storeErrors : []))
+const failedStoreIdSet = computed(() => new Set(storeErrors.value.map((e) => e.storeId).filter(Boolean)))
+
+watch(enabledStores, (list) => {
+  if (selectedStoreFilter.value === 'all') return
+  if (!list.some((s) => s.id === selectedStoreFilter.value)) {
+    selectedStoreFilter.value = 'all'
+  }
+})
+
 /** 在线目录：已装本机的隐藏；仅「可更新」仍露出 */
 const onlinePlugins = computed(() => {
   const list = online.value?.plugins || []
@@ -410,6 +481,18 @@ const onlinePlugins = computed(() => {
     if (!installed) return true
     return Boolean(p.updateAvailable)
   })
+})
+const visibleCountByStore = computed(() => {
+  const counts = {}
+  for (const p of onlinePlugins.value) {
+    const sid = String(p.storeId || 'official')
+    counts[sid] = (counts[sid] || 0) + 1
+  }
+  return counts
+})
+const filteredOnlinePlugins = computed(() => {
+  if (selectedStoreFilter.value === 'all') return onlinePlugins.value
+  return onlinePlugins.value.filter((p) => String(p.storeId || 'official') === selectedStoreFilter.value)
 })
 /** 模板勿写 online.value：ref 已自动解包，null 时读 .value 会抛错并打挂整站路由 */
 const onlineCatalogTotal = computed(() => (online.value?.plugins || []).length)
@@ -423,6 +506,12 @@ const onlineMeta = computed(() => {
     refreshed: Boolean(online.value.refreshed),
   }
 })
+
+function pluginSourceLabel(p) {
+  const name = String(p?.storeName || '').trim()
+  if (name) return name
+  return p?.storeCustom ? '第三方商店' : '官方商店'
+}
 
 function badgeKind(p) {
   if (String(p.badge || '').includes('第三方') || String(p.id || '').startsWith('community.')) return 'sources'
@@ -524,8 +613,8 @@ async function submitStoreForm() {
     closeStoreForm()
     const v = data?.validation
     const countTip = v?.validCount != null ? `（可用插件 ${v.validCount} 项）` : ''
-    notice.value = editing ? `商店已更新${countTip}` : `已添加并切换到该商店${countTip}`
-    await reloadOnline(true)
+    notice.value = editing ? `商店已更新${countTip}` : `已添加商店并自动启用${countTip}`
+    await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, storeFormMode.value === 'edit' ? '修改商店失败' : '添加商店失败')
   } finally {
@@ -533,22 +622,19 @@ async function submitStoreForm() {
   }
 }
 
-async function switchStore(s) {
-  if (!s?.id || s.id === activeStoreId.value || storeBusy.value) return
-  if (!isAdmin.value) {
-    error.value = '仅管理员可切换商店'
-    return
-  }
+async function toggleStoreEnabled(s) {
+  if (!isAdmin.value || !s?.id || s.builtin || storeBusy.value) return
+  const nextEnabled = s.enabled === false
   storeBusy.value = true
   error.value = ''
   notice.value = ''
   try {
-    const res = await api.plugins.setActiveStoreCatalog(s.id)
+    const res = await api.plugins.updateStoreCatalog(s.id, { enabled: nextEnabled })
     applyStoreInfo(res?.data || res)
-    notice.value = `已切换到「${s.name || '商店'}」`
-    await reloadOnline(true)
+    notice.value = nextEnabled ? `已启用商店「${s.name || '第三方商店'}」` : `已停用商店「${s.name || '第三方商店'}」`
+    await reloadOnline(false)
   } catch (e) {
-    error.value = formatUserError(e, '切换商店失败')
+    error.value = formatUserError(e, nextEnabled ? '启用商店失败' : '停用商店失败')
   } finally {
     storeBusy.value = false
   }
@@ -561,12 +647,11 @@ async function removeStore(s) {
   error.value = ''
   notice.value = ''
   try {
-    const wasActive = s.id === activeStoreId.value
     const res = await api.plugins.removeStoreCatalog(s.id)
     applyStoreInfo(res?.data || res)
     notice.value = `已删除「${s.name}」`
     closeStoreForm()
-    if (wasActive) await reloadOnline(true)
+    await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, '删除商店失败')
   } finally {
@@ -666,6 +751,7 @@ async function installOnline(p) {
   try {
     await applyCatalog(await api.plugins.installOnline({
       id: p.id,
+      storeId: p.storeId || undefined,
       zipUrl: p.zipUrlOrigin || p.zipUrl,
       zipUrls: p.zipUrls,
     }))
@@ -739,15 +825,27 @@ onMounted(async () => {
   font-size: 0.9rem;
 }
 .banner.error {
-  background: color-mix(in srgb, #e11 12%, transparent);
-  color: #c44;
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 32%, transparent);
+  color: var(--error);
 }
 .banner.error.soft {
   margin-top: 0;
 }
+.banner.warn {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  color: var(--text);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+.banner.warn.soft {
+  margin-top: 0;
+}
 .banner.ok {
-  background: color-mix(in srgb, #1a8 12%, transparent);
-  color: var(--text, #333);
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--success) 34%, transparent);
+  color: var(--text);
 }
 .cap-bar {
   display: flex;
@@ -759,14 +857,15 @@ onMounted(async () => {
 }
 .cap-label {
   font-size: 0.85rem;
-  color: var(--text-muted, #888);
+  color: var(--text-muted);
   margin-right: 4px;
 }
 .cap-chip {
   font-size: 0.75rem;
   padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--surface-2, rgba(127, 127, 127, 0.12));
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
 }
 .plugin-section {
   margin-bottom: 28px;
@@ -774,6 +873,7 @@ onMounted(async () => {
 .section-head {
   display: flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 12px;
   margin-bottom: 12px;
 }
@@ -783,6 +883,55 @@ onMounted(async () => {
 }
 .section-meta {
   font-size: 0.8rem;
+}
+.store-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.store-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background-color 0.16s, border-color 0.16s, color 0.16s;
+}
+.store-filter-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.store-filter-pill[data-active='true'] {
+  background: var(--accent-muted);
+  border-color: var(--brand-border);
+  color: var(--text);
+  font-weight: 600;
+}
+.store-filter-pill[data-failed='true'] {
+  border-color: color-mix(in srgb, var(--warning) 48%, transparent);
+}
+.pill-count {
+  font-size: 0.72rem;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+.store-filter-pill[data-active='true'] .pill-count {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--text);
+}
+.pill-count.pill-warn {
+  background: color-mix(in srgb, var(--warning) 24%, transparent);
+  color: var(--text);
 }
 .store-modal-mask {
   position: fixed;
@@ -799,11 +948,11 @@ onMounted(async () => {
   max-height: min(80vh, 720px);
   overflow: auto;
   padding: 16px 18px 18px;
-  border-radius: 12px;
-  background: var(--surface, #1c1c1c);
-  color: var(--text, #eee);
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.35);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
   outline: none;
 }
 .store-modal-head {
@@ -832,49 +981,30 @@ onMounted(async () => {
 }
 .store-entry {
   display: flex;
-  gap: 8px;
-  align-items: stretch;
-  flex-wrap: wrap;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
-}
-.store-entry[data-active='true'] {
-  border-color: color-mix(in srgb, var(--accent, #6a4) 45%, transparent);
-  background: color-mix(in srgb, var(--accent, #6a4) 8%, transparent);
-}
-.store-select {
-  flex: 1 1 220px;
-  display: flex;
   gap: 10px;
-  align-items: flex-start;
-  text-align: left;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  padding: 0;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+.store-entry[data-enabled='true'] {
+  border-color: var(--brand-border-soft);
+}
+.store-entry[data-enabled='false'] {
+  opacity: 0.72;
+  background: var(--bg-card);
+}
+.store-entry-info {
+  flex: 1 1 240px;
   min-width: 0;
-}
-.store-select:disabled {
-  cursor: default;
-}
-.store-radio {
-  width: 14px;
-  height: 14px;
-  margin-top: 3px;
-  border-radius: 50%;
-  border: 2px solid var(--text-muted, #888);
-  flex-shrink: 0;
-}
-.store-radio[data-on='true'] {
-  border-color: var(--accent, #6a4);
-  box-shadow: inset 0 0 0 3px var(--accent, #6a4);
 }
 .store-entry-main {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 .store-entry-name {
@@ -884,6 +1014,7 @@ onMounted(async () => {
   gap: 6px;
   font-size: 0.9rem;
   font-weight: 600;
+  color: var(--text);
 }
 .store-entry-url {
   font-size: 0.75rem;
@@ -899,7 +1030,7 @@ onMounted(async () => {
 .store-form {
   margin-top: 12px;
   padding-top: 12px;
-  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -907,22 +1038,23 @@ onMounted(async () => {
 .store-form-title {
   font-size: 0.85rem;
   font-weight: 600;
+  color: var(--text);
 }
 .store-form-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
   font-size: 0.8rem;
-  color: var(--text-muted, #888);
+  color: var(--text-muted);
 }
 .store-url-input {
   width: 100%;
   box-sizing: border-box;
   padding: 8px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
-  background: var(--surface, transparent);
-  color: var(--text, inherit);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
   font-size: 0.85rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -963,39 +1095,47 @@ onMounted(async () => {
 .badge {
   font-size: 0.72rem;
   padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--surface-2, rgba(127, 127, 127, 0.15));
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text);
 }
 .badge[data-kind='preset'] {
-  background: color-mix(in srgb, var(--accent, #6a4) 22%, transparent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 .badge[data-kind='sources'] {
-  background: color-mix(in srgb, #888 22%, transparent);
+  background: color-mix(in srgb, var(--text-muted) 22%, transparent);
+}
+.badge.source-badge {
+  border: 1px solid var(--border-light);
 }
 .badge.on {
-  background: color-mix(in srgb, #1a8 25%, transparent);
+  background: color-mix(in srgb, var(--success) 26%, transparent);
+}
+.badge.off {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
 }
 .badge.warn {
-  background: color-mix(in srgb, #c80 28%, transparent);
+  background: color-mix(in srgb, var(--warning) 28%, transparent);
 }
 .badge.admin-only {
-  background: color-mix(in srgb, #c84b31 24%, transparent);
-  color: var(--text, inherit);
+  background: color-mix(in srgb, var(--error) 24%, transparent);
+  color: var(--text);
 }
 .badge.override {
-  background: color-mix(in srgb, var(--accent, #6a4) 18%, transparent);
-  color: var(--text, inherit);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text);
 }
 .plugin-desc {
   margin: 0 0 8px;
   font-size: 0.9rem;
   line-height: 1.45;
-  color: var(--text-muted, #666);
+  color: var(--text-secondary);
 }
 .plugin-meta {
   margin: 0;
   font-size: 0.8rem;
-  color: var(--text-muted, #888);
+  color: var(--text-muted);
 }
 .plugin-actions {
   display: flex;
@@ -1011,7 +1151,7 @@ onMounted(async () => {
 }
 .access-label {
   font-size: 0.72rem;
-  color: var(--text-muted, #888);
+  color: var(--text-muted);
 }
 .access-control :deep(.app-select) {
   width: 100%;
@@ -1021,7 +1161,7 @@ onMounted(async () => {
   text-decoration: none;
 }
 .danger {
-  color: #c44;
+  color: var(--error);
 }
 .tip {
   font-size: 0.8rem;
@@ -1029,10 +1169,10 @@ onMounted(async () => {
 }
 .empty {
   padding: 24px;
-  color: var(--text-muted, #888);
+  color: var(--text-muted);
 }
 .text-muted {
-  color: var(--text-muted, #888);
+  color: var(--text-muted);
 }
 @media (max-width: 720px) {
   .page-head {

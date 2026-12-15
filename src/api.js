@@ -933,9 +933,15 @@ export const api = {
   plugins: {
     list: () => request('/plugins'),
     bootstrap: () => request('/plugins/bootstrap'),
-    online: (opts = {}) => request(`/plugins/online${opts.refresh ? '?refresh=1' : ''}`, {
-      timeout: 45000,
-    }),
+    online: (opts = {}) => {
+      const qs = new URLSearchParams()
+      if (opts.refresh) qs.set('refresh', '1')
+      if (opts.storeId) qs.set('storeId', String(opts.storeId))
+      const q = qs.toString()
+      return request(`/plugins/online${q ? `?${q}` : ''}`, {
+        timeout: 45000,
+      })
+    },
     storeCatalog: () => request('/plugins/store-catalog'),
     addStoreCatalog: (payload) => request('/plugins/store-catalog', {
       method: 'POST',

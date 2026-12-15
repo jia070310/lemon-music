@@ -31,8 +31,12 @@ const STORE_URL_LEGACY_KEY = 'plugins.storeCatalogUrl'
 
 /** 进页默认不拉远端：内存/磁盘缓存有效期 1 天；点「刷新」仍 force 立即更新 */
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000
-/** @type {{ at: number, data: object, source: string, storeUrl: string } | null} */
-let cache = null
+/** 多源并发拉取上限，防止添加满 20 个源时同时打爆网络/连接 */
+const MAX_STORE_FETCH_CONCURRENCY = 4
+const DISK_CACHE_VERSION = 2
+
+/** @type {Map<string, { at: number, storeId: string, storeUrl: string, source: string, data: object }>} */
+const storeCacheMap = new Map()
 
 function catalogDiskCachePath() {
   try {
@@ -42,50 +46,141 @@ function catalogDiskCachePath() {
   }
 }
 
-function readDiskCatalogCache(storeUrl) {
+function readDiskCacheFileRaw() {
   try {
     const raw = JSON.parse(fs.readFileSync(catalogDiskCachePath(), 'utf8'))
-    if (!raw || typeof raw !== 'object') return null
-    if (String(raw.storeUrl || '') !== String(storeUrl || '')) return null
-    const at = Number(raw.at) || 0
-    if (!at || Date.now() - at >= CACHE_TTL_MS) return null
-    if (!Array.isArray(raw?.data?.plugins)) return null
-    return {
-      at,
-      data: raw.data,
-      source: String(raw.source || ''),
-      storeUrl: String(raw.storeUrl || ''),
-    }
+    return raw && typeof raw === 'object' ? raw : null
   } catch {
     return null
   }
 }
 
-function writeDiskCatalogCache(entry) {
-  if (!entry?.data || !entry.storeUrl) return
+function readAllDiskCatalogBuckets() {
+  const raw = readDiskCacheFileRaw()
+  if (!raw) return {}
+  if (Number(raw.version) === DISK_CACHE_VERSION && raw.buckets && typeof raw.buckets === 'object') {
+    return raw.buckets
+  }
+  return {}
+}
+
+function writeAllDiskCatalogBuckets(buckets) {
   try {
     const file = catalogDiskCachePath()
+    const keys = Object.keys(buckets || {})
+    if (!keys.length) {
+      try { fs.unlinkSync(file) } catch { /* ignore */ }
+      return
+    }
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, JSON.stringify({
-      at: Number(entry.at) || Date.now(),
-      storeUrl: entry.storeUrl,
-      source: entry.source || '',
-      data: entry.data,
+      version: DISK_CACHE_VERSION,
+      buckets,
     }), 'utf8')
   } catch {
     /* ignore */
   }
 }
 
-function rememberCatalogCache(entry) {
-  cache = entry
-  writeDiskCatalogCache(entry)
+function readDiskCatalogCache(storeId, storeUrl, { allowExpired = false } = {}) {
+  const raw = readDiskCacheFileRaw()
+  if (!raw) return null
+  const wantId = String(storeId || '').trim()
+  const wantUrl = String(storeUrl || '').trim()
+  let entry = null
+  if (Number(raw.version) === DISK_CACHE_VERSION && raw.buckets && typeof raw.buckets === 'object') {
+    const bucket = wantId ? raw.buckets[wantId] : null
+    if (bucket && typeof bucket === 'object' && String(bucket.storeUrl || '') === wantUrl) {
+      entry = bucket
+    }
+  } else if (String(raw.storeUrl || '') === wantUrl) {
+    // 兼容旧版单桶磁盘缓存格式
+    entry = {
+      at: raw.at,
+      storeId: wantId,
+      storeUrl: raw.storeUrl,
+      source: raw.source,
+      data: raw.data,
+    }
+  }
+  if (!entry || !Array.isArray(entry?.data?.plugins)) return null
+  const at = Number(entry.at) || 0
+  if (!at) return null
+  if (!allowExpired && Date.now() - at >= CACHE_TTL_MS) return null
+  return {
+    at,
+    storeId: wantId || String(entry.storeId || ''),
+    storeUrl: String(entry.storeUrl || ''),
+    source: String(entry.source || ''),
+    data: entry.data,
+  }
 }
 
-/** 手动刷新时清掉内存缓存，避免一直返回旧目录 */
-export function clearOnlineCatalogCache() {
-  cache = null
-  try { fs.unlinkSync(catalogDiskCachePath()) } catch { /* ignore */ }
+function writeDiskCatalogCache(entry) {
+  if (!entry?.data || !entry.storeUrl || !entry.storeId) return
+  const buckets = { ...readAllDiskCatalogBuckets() }
+  buckets[entry.storeId] = {
+    at: Number(entry.at) || Date.now(),
+    storeId: entry.storeId,
+    storeUrl: entry.storeUrl,
+    source: entry.source || '',
+    data: entry.data,
+  }
+  writeAllDiskCatalogBuckets(buckets)
+}
+
+function rememberCatalogCache(entry) {
+  if (!entry?.storeId || !entry?.storeUrl || !entry?.data) return
+  const normalized = {
+    at: Number(entry.at) || Date.now(),
+    storeId: String(entry.storeId),
+    storeUrl: String(entry.storeUrl),
+    source: String(entry.source || ''),
+    data: entry.data,
+  }
+  storeCacheMap.set(normalized.storeId, normalized)
+  writeDiskCatalogCache(normalized)
+}
+
+/**
+ * 清理在线目录缓存：
+ * - 不传参数：清空全部源的内存与磁盘缓存（兼容既有调用）
+ * - 传 storeId 或 { storeId, storeUrl }：精准清理对应源的缓存桶
+ * @param {string | { storeId?: string, storeUrl?: string }} [target]
+ */
+export function clearOnlineCatalogCache(target) {
+  if (target == null || target === '') {
+    storeCacheMap.clear()
+    try { fs.unlinkSync(catalogDiskCachePath()) } catch { /* ignore */ }
+    return
+  }
+  const wantId = typeof target === 'string' ? target.trim() : String(target.storeId || '').trim()
+  const wantUrl = typeof target === 'object' ? normalizeStoreCatalogUrl(target.storeUrl || '') : ''
+
+  if (wantId) {
+    storeCacheMap.delete(wantId)
+  }
+  if (wantUrl) {
+    for (const [k, v] of storeCacheMap.entries()) {
+      if (v?.storeUrl === wantUrl) storeCacheMap.delete(k)
+    }
+  }
+
+  const buckets = { ...readAllDiskCatalogBuckets() }
+  let changed = false
+  if (wantId && Object.prototype.hasOwnProperty.call(buckets, wantId)) {
+    delete buckets[wantId]
+    changed = true
+  }
+  if (wantUrl) {
+    for (const k of Object.keys(buckets)) {
+      if (buckets[k]?.storeUrl === wantUrl) {
+        delete buckets[k]
+        changed = true
+      }
+    }
+  }
+  if (changed) writeAllDiskCatalogBuckets(buckets)
 }
 
 /**
@@ -145,6 +240,7 @@ function officialStoreEntry() {
     name: '官方商店',
     url: DEFAULT_STORE_CATALOG_URL,
     builtin: true,
+    enabled: true,
     github: true,
   }
 }
@@ -152,9 +248,12 @@ function officialStoreEntry() {
 function withStoreFlags(entry) {
   if (!entry) return entry
   const url = normalizeStoreCatalogUrl(entry.url)
+  const builtin = Boolean(entry.builtin) || entry.id === OFFICIAL_STORE_ID
   return {
     ...entry,
     url,
+    builtin,
+    enabled: builtin ? true : entry.enabled !== false,
     github: isGithubOriginUrl(url),
   }
 }
@@ -185,7 +284,8 @@ function sanitizeCustomStore(raw) {
   const url = normalizeStoreCatalogUrl(raw.url)
   if (!url || !/^https?:\/\//i.test(url)) return null
   const name = String(raw.name || '').trim().slice(0, 64) || '第三方商店'
-  return withStoreFlags({ id, name, url, builtin: false })
+  const enabled = raw.enabled === false ? false : true
+  return withStoreFlags({ id, name, url, builtin: false, enabled })
 }
 
 function readStoreState() {
@@ -205,19 +305,20 @@ function readStoreState() {
       /* ignore */
     }
   } else {
-    // 兼容旧版单地址配置
+    // 兼容旧版单地址配置（迁移默认 enabled: true）
     const legacy = normalizeStoreCatalogUrl(readSetting(STORE_URL_LEGACY_KEY))
     if (legacy && legacy !== DEFAULT_STORE_CATALOG_URL) {
-      const migrated = {
+      const migrated = withStoreFlags({
         id: newStoreId(),
         name: '第三方商店',
         url: legacy,
         builtin: false,
-      }
+        enabled: true,
+      })
       customs = [migrated]
       activeId = migrated.id
       try {
-        writeStoreState({ activeId, customs })
+        writeStoreState({ activeId, customs, clearCache: false })
         deleteSetting(STORE_URL_LEGACY_KEY)
       } catch {
         /* db 未就绪时仅内存迁移 */
@@ -230,30 +331,39 @@ function readStoreState() {
   return { activeId: active.id, stores, customs }
 }
 
-function writeStoreState({ activeId, customs }) {
+function writeStoreState({ activeId, customs, invalidateTargets = [], clearCache = false }) {
   const payload = {
     activeId: activeId || OFFICIAL_STORE_ID,
     stores: (customs || []).map((s) => ({
       id: s.id,
       name: s.name,
       url: s.url,
+      enabled: s.enabled !== false,
     })),
   }
   writeSetting(STORE_LIST_SETTING_KEY, JSON.stringify(payload))
-  clearOnlineCatalogCache()
+  if (clearCache) {
+    clearOnlineCatalogCache()
+  } else if (Array.isArray(invalidateTargets) && invalidateTargets.length) {
+    for (const t of invalidateTargets) {
+      if (t) clearOnlineCatalogCache(t)
+    }
+  }
 }
 
-/** 商店列表 + 当前激活项（官方始终存在且不可改删） */
+/** 商店列表 + 向后兼容字段（官方始终存在、始终启用且不可改删） */
 export function getPluginStoreCatalogInfo() {
   const { activeId, stores } = readStoreState()
   const active = stores.find((s) => s.id === activeId) || stores[0]
   const custom = active.id !== OFFICIAL_STORE_ID
+  const enabledCount = stores.filter((s) => s.enabled !== false).length
   return {
     activeId: active.id,
     url: active.url,
     name: active.name,
     custom,
     defaultUrl: DEFAULT_STORE_CATALOG_URL,
+    enabledCount,
     stores,
   }
 }
@@ -287,17 +397,19 @@ export function validateStoreCatalogSchema(raw, source = '') {
 }
 
 /** 拉取并校验商店目录（GitHub 走加速，其它直连） */
-export async function fetchAndValidateStoreCatalog(storeUrl) {
-  const primary = await assertPublicStoreUrl(storeUrl, '商店地址')
+export async function fetchAndValidateStoreCatalog(storeUrl, opts = {}) {
+  const assertUrlFn = typeof opts.assertUrlFn === 'function' ? opts.assertUrlFn : assertPublicStoreUrl
+  const fetchJsonFn = typeof opts.fetchJsonFn === 'function' ? opts.fetchJsonFn : fetchJson
+  const primary = await assertUrlFn(storeUrl, '商店地址')
   const urls = catalogCandidateUrls(primary).slice(0, 5)
   const errors = []
   for (const url of urls) {
     try {
-      const raw = await fetchJson(url, 12000)
+      const raw = await fetchJsonFn(url, 12000)
       return validateStoreCatalogSchema(raw, url)
     } catch (e) {
       if (e?.code === 'STORE_CATALOG_INVALID') throw e
-      errors.push(`${url}: ${e?.message || e}`)
+      errors.push(`${sanitizeUrlForError(url)}: ${sanitizeStoreErrorMessage(e)}`)
     }
   }
   throw Object.assign(
@@ -307,12 +419,13 @@ export async function fetchAndValidateStoreCatalog(storeUrl) {
 }
 
 /** @param {{ name?: string, url: string }} payload */
-export async function addPluginStoreCatalog(payload = {}) {
-  const url = await assertPublicStoreUrl(payload.url, '商店地址')
+export async function addPluginStoreCatalog(payload = {}, opts = {}) {
+  const assertUrlFn = typeof opts.assertUrlFn === 'function' ? opts.assertUrlFn : assertPublicStoreUrl
+  const url = await assertUrlFn(payload.url, '商店地址')
   if (url === DEFAULT_STORE_CATALOG_URL) {
     throw Object.assign(new Error('该地址已是官方商店'), { code: 'STORE_DUPLICATE' })
   }
-  const { customs } = readStoreState()
+  const { activeId, customs } = readStoreState()
   if (customs.some((s) => s.url === url)) {
     throw Object.assign(new Error('该商店地址已存在'), { code: 'STORE_DUPLICATE' })
   }
@@ -320,18 +433,28 @@ export async function addPluginStoreCatalog(payload = {}) {
     throw Object.assign(new Error('最多添加 20 个第三方商店'), { code: 'STORE_LIMIT' })
   }
 
-  const checked = await fetchAndValidateStoreCatalog(url)
-  const entry = {
+  const checked = await fetchAndValidateStoreCatalog(url, opts)
+  const entry = withStoreFlags({
     id: newStoreId(),
     name: String(payload.name || '').trim().slice(0, 64) || '第三方商店',
     url,
     builtin: false,
-  }
+    enabled: true,
+  })
   const nextCustoms = [...customs, entry]
-  writeStoreState({ activeId: entry.id, customs: nextCustoms })
+  writeStoreState({ activeId, customs: nextCustoms, invalidateTargets: [entry.id] })
+  // 预热刚校验成功的分桶缓存，添加后立即可见且不干扰其它源缓存
+  rememberCatalogCache({
+    at: Date.now(),
+    storeId: entry.id,
+    storeUrl: entry.url,
+    source: checked.data.source || entry.url,
+    data: checked.data,
+  })
   const info = getPluginStoreCatalogInfo()
   return {
     ...info,
+    addedStoreId: entry.id,
     validation: {
       ok: true,
       validCount: checked.validCount,
@@ -342,12 +465,13 @@ export async function addPluginStoreCatalog(payload = {}) {
   }
 }
 
-/** @param {string} id @param {{ name?: string, url?: string }} patch */
-export async function updatePluginStoreCatalog(id, patch = {}) {
+/** @param {string} id @param {{ name?: string, url?: string, enabled?: boolean }} patch */
+export async function updatePluginStoreCatalog(id, patch = {}, opts = {}) {
   const storeId = String(id || '').trim()
   if (!storeId || storeId === OFFICIAL_STORE_ID) {
     throw Object.assign(new Error('官方商店不可修改'), { code: 'STORE_READONLY' })
   }
+  const assertUrlFn = typeof opts.assertUrlFn === 'function' ? opts.assertUrlFn : assertPublicStoreUrl
   const { activeId, customs } = readStoreState()
   const idx = customs.findIndex((s) => s.id === storeId)
   if (idx < 0) {
@@ -356,12 +480,25 @@ export async function updatePluginStoreCatalog(id, patch = {}) {
   const cur = customs[idx]
   let name = cur.name
   let url = cur.url
+  let enabled = cur.enabled !== false
   let validation = null
+  let checkedData = null
+  const invalidateTargets = []
+
   if (patch.name != null) {
     name = String(patch.name || '').trim().slice(0, 64) || cur.name
   }
+  if (patch.enabled !== undefined && patch.enabled !== null) {
+    if (typeof patch.enabled !== 'boolean') {
+      throw Object.assign(new Error('enabled 必须为布尔值'), { code: 'INVALID_STORE_ENABLED' })
+    }
+    if (patch.enabled !== enabled) {
+      enabled = patch.enabled
+      invalidateTargets.push({ storeId, storeUrl: cur.url })
+    }
+  }
   if (patch.url != null) {
-    url = await assertPublicStoreUrl(patch.url, '商店地址')
+    url = await assertUrlFn(patch.url, '商店地址')
     if (url === DEFAULT_STORE_CATALOG_URL) {
       throw Object.assign(new Error('不能改成官方商店地址'), { code: 'STORE_DUPLICATE' })
     }
@@ -369,7 +506,8 @@ export async function updatePluginStoreCatalog(id, patch = {}) {
       throw Object.assign(new Error('该商店地址已存在'), { code: 'STORE_DUPLICATE' })
     }
     if (url !== cur.url) {
-      const checked = await fetchAndValidateStoreCatalog(url)
+      const checked = await fetchAndValidateStoreCatalog(url, opts)
+      checkedData = checked.data
       validation = {
         ok: true,
         validCount: checked.validCount,
@@ -377,11 +515,21 @@ export async function updatePluginStoreCatalog(id, patch = {}) {
         issues: checked.issues,
         updatedAt: checked.updatedAt,
       }
+      invalidateTargets.push({ storeId, storeUrl: cur.url })
     }
   }
   const next = customs.slice()
-  next[idx] = { ...cur, name, url }
-  writeStoreState({ activeId, customs: next })
+  next[idx] = withStoreFlags({ ...cur, name, url, enabled })
+  writeStoreState({ activeId, customs: next, invalidateTargets })
+  if (checkedData && enabled) {
+    rememberCatalogCache({
+      at: Date.now(),
+      storeId,
+      storeUrl: url,
+      source: checkedData.source || url,
+      data: checkedData,
+    })
+  }
   const info = getPluginStoreCatalogInfo()
   return validation ? { ...info, validation } : info
 }
@@ -393,12 +541,17 @@ export function removePluginStoreCatalog(id) {
     throw Object.assign(new Error('官方商店不可删除'), { code: 'STORE_READONLY' })
   }
   const { activeId, customs } = readStoreState()
-  const next = customs.filter((s) => s.id !== storeId)
-  if (next.length === customs.length) {
+  const target = customs.find((s) => s.id === storeId)
+  if (!target) {
     throw Object.assign(new Error('商店不存在'), { code: 'STORE_NOT_FOUND' })
   }
+  const next = customs.filter((s) => s.id !== storeId)
   const nextActive = activeId === storeId ? OFFICIAL_STORE_ID : activeId
-  writeStoreState({ activeId: nextActive, customs: next })
+  writeStoreState({
+    activeId: nextActive,
+    customs: next,
+    invalidateTargets: [{ storeId, storeUrl: target.url }],
+  })
   return getPluginStoreCatalogInfo()
 }
 
@@ -452,16 +605,164 @@ export function catalogCandidateUrls(storeUrl = DEFAULT_STORE_CATALOG_URL) {
   ].filter(Boolean))].map(withCacheBust)
 }
 
-function withStoreMeta(data, store) {
-  return {
-    ...data,
-    storeId: store.activeId,
-    storeName: store.name,
-    storeUrl: store.url,
-    storeCustom: Boolean(store.custom),
-    storeDefaultUrl: store.defaultUrl,
-    stores: store.stores,
+function sanitizeUrlForError(rawUrl) {
+  const s = String(rawUrl || '').trim()
+  if (!s) return ''
+  try {
+    const u = new URL(s)
+    u.username = ''
+    u.password = ''
+    u.search = ''
+    u.hash = ''
+    return u.href.slice(0, 140)
+  } catch {
+    return s.replace(/\/\/[^/@]+@/g, '//***@').replace(/[?#].*$/, '').slice(0, 140)
   }
+}
+
+function sanitizeStoreErrorMessage(err) {
+  const raw = String(err?.message || err || '').trim()
+  if (!raw) return '拉取失败'
+  // 去掉可能包含鉴权参数的 URL 片段，防止凭据泄露到前端提示
+  const cleaned = raw
+    .replace(/https?:\/\/\S+/gi, (m) => sanitizeUrlForError(m))
+    .replace(/(token|key|secret|password|auth|sig)=[^&\s,;)]+/gi, '$1=***')
+    .trim()
+  if (/ETIMEDOUT|ESOCKETTIMEDOUT|timeout|timed out/i.test(cleaned)) return '连接超时'
+  if (/ECONNREFUSED/i.test(cleaned)) return '连接被拒绝'
+  if (/ENOTFOUND|EAI_AGAIN/i.test(cleaned)) return '域名解析失败'
+  if (/ECONNRESET|socket hang up/i.test(cleaned)) return '连接中断'
+  const httpMatch = cleaned.match(/HTTP\s+(\d{3})/i)
+  if (httpMatch) return `HTTP ${httpMatch[1]}`
+  return cleaned.slice(0, 100) || '拉取失败'
+}
+
+function parseSemver(raw) {
+  const s = String(raw || '').trim().replace(/^[vV]/, '').split('+')[0]
+  if (!s) return null
+  const m = s.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/)
+  if (!m) return null
+  return {
+    major: Number(m[1]) || 0,
+    minor: Number(m[2]) || 0,
+    patch: Number(m[3]) || 0,
+    pre: m[4] ? m[4].split('.') : [],
+  }
+}
+
+/**
+ * 比较两个版本号（优先按 semver 语义比较；无法解析时退化为字符串对比）。
+ * @returns {number} >0 表示 a > b，0 表示相等，<0 表示 a < b
+ */
+export function compareSemver(a, b) {
+  const sa = String(a || '').trim()
+  const sb = String(b || '').trim()
+  if (sa === sb) return 0
+  if (!sa) return -1
+  if (!sb) return 1
+  const pa = parseSemver(sa)
+  const pb = parseSemver(sb)
+  if (pa && pb) {
+    if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1
+    if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1
+    if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1
+    if (!pa.pre.length && !pb.pre.length) return 0
+    if (!pa.pre.length) return 1
+    if (!pb.pre.length) return -1
+    const len = Math.max(pa.pre.length, pb.pre.length)
+    for (let i = 0; i < len; i += 1) {
+      const ia = pa.pre[i]
+      const ib = pb.pre[i]
+      if (ia === undefined) return -1
+      if (ib === undefined) return 1
+      if (ia === ib) continue
+      const na = /^\d+$/.test(ia)
+      const nb = /^\d+$/.test(ib)
+      if (na && nb) return Number(ia) > Number(ib) ? 1 : -1
+      if (na !== nb) return na ? -1 : 1
+      return ia > ib ? 1 : -1
+    }
+    return 0
+  }
+  if (pa && !pb) return 1
+  if (!pa && pb) return -1
+  return sa.localeCompare(sb, undefined, { numeric: true, sensitivity: 'base' })
+}
+
+function isRemoteVersionNewer(remoteVer, localVer) {
+  const r = String(remoteVer || '').trim()
+  const l = String(localVer || '').trim()
+  if (!r || !l || r === l) return false
+  if (parseSemver(r) && parseSemver(l)) {
+    return compareSemver(r, l) > 0
+  }
+  return r !== l
+}
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  const list = Array.isArray(items) ? items : []
+  if (!list.length) return []
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, list.length))
+  const results = new Array(list.length)
+  let nextIdx = 0
+  async function runWorker() {
+    while (true) {
+      const idx = nextIdx
+      nextIdx += 1
+      if (idx >= list.length) break
+      results[idx] = await worker(list[idx], idx)
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => runWorker()))
+  return results
+}
+
+function mergeMultiSourcePlugins(storeBuckets) {
+  /** @type {Map<string, object>} */
+  const merged = new Map()
+  for (const bucket of storeBuckets) {
+    if (!bucket?.ok || !bucket.data || !Array.isArray(bucket.data.plugins)) continue
+    const store = bucket.store
+    for (const p of bucket.data.plugins) {
+      if (!p?.id) continue
+      const sourceEntry = {
+        storeId: store.id,
+        storeName: store.name,
+        storeCustom: !store.builtin,
+        version: String(p.version || '').trim(),
+      }
+      const candidate = {
+        ...p,
+        storeId: store.id,
+        storeName: store.name,
+        storeCustom: !store.builtin,
+      }
+      const existing = merged.get(p.id)
+      if (!existing) {
+        merged.set(p.id, {
+          ...candidate,
+          sources: [sourceEntry],
+        })
+        continue
+      }
+      const prevSources = Array.isArray(existing.sources) ? existing.sources : []
+      const nextSources = prevSources.some((s) => s.storeId === sourceEntry.storeId)
+        ? prevSources
+        : [...prevSources, sourceEntry]
+      const cmp = compareSemver(candidate.version, existing.version)
+      const preferCandidate = cmp > 0
+        || (cmp === 0 && candidate.storeId === OFFICIAL_STORE_ID && existing.storeId !== OFFICIAL_STORE_ID)
+      if (preferCandidate) {
+        merged.set(p.id, {
+          ...candidate,
+          sources: nextSources,
+        })
+      } else {
+        existing.sources = nextSources
+      }
+    }
+  }
+  return Array.from(merged.values())
 }
 
 function catalogScore(data) {
@@ -631,168 +932,471 @@ function normalizeCatalog(raw) {
 
 /**
  * 并行短超时拉远端目录，避免串行镜像把接口拖死。
- * @param {{ timeout?: number, limit?: number, storeUrl?: string }} [opts]
+ * 返回首个非空成功目录；若全部失败或为空，返回收集到的合法空目录与脱敏错误列表。
+ * @param {{ timeout?: number, limit?: number, storeUrl?: string, fetchJsonFn?: Function, urls?: string[] }} [opts]
  */
 async function fetchRemoteCatalogQuick(opts = {}) {
   const timeout = Math.max(800, Number(opts.timeout) || 2500)
   const limit = Math.max(1, Number(opts.limit) || 3)
-  const urls = catalogCandidateUrls(opts.storeUrl).slice(0, limit)
-  if (!urls.length) return null
+  const fetchJsonFn = typeof opts.fetchJsonFn === 'function' ? opts.fetchJsonFn : fetchJson
+  const urls = Array.isArray(opts.urls)
+    ? opts.urls.slice(0, limit)
+    : catalogCandidateUrls(opts.storeUrl).slice(0, limit)
+  if (!urls.length) return { data: null, emptyData: null, errors: [], tried: 0 }
 
+  let emptyData = null
+  const errors = []
   const tasks = urls.map(async (url) => {
-    const raw = await fetchJson(url, timeout)
-    if (!Array.isArray(raw?.plugins)) throw new Error('无效目录')
-    const data = normalizeCatalog(raw)
-    data.source = url
-    if (catalogScore(data) <= 0) throw new Error('空目录')
-    return data
+    try {
+      const raw = await fetchJsonFn(url, timeout)
+      if (!Array.isArray(raw?.plugins)) throw new Error('无效目录')
+      const data = normalizeCatalog(raw)
+      data.source = url
+      if (catalogScore(data) <= 0) {
+        if (!emptyData) emptyData = data
+        throw new Error('空目录')
+      }
+      return data
+    } catch (e) {
+      errors.push(`${sanitizeUrlForError(url)}: ${sanitizeStoreErrorMessage(e)}`)
+      throw e
+    }
   })
 
   try {
-    return await Promise.any(tasks)
+    const data = await Promise.any(tasks)
+    return { data, emptyData, errors, tried: urls.length }
   } catch {
-    return null
+    return { data: null, emptyData, errors, tried: urls.length }
   }
 }
 
-/**
- * 拉取在线插件目录（默认官方仓库；可换成第三方 catalog.json）。
- * force=true：清缓存后立刻拉远端；官方店与本机 catalog 比新。
- * force=false：官方店始终读本机 plugin-packs/catalog.json（不拦本地改动）；
- *              第三方店用内存/磁盘缓存（TTL 1 天），进页不自动刷远端。
- * @param {{ force?: boolean }} [opts]
- */
-export async function fetchOnlinePluginCatalog(opts = {}) {
+async function fetchSingleStoreCatalog(store, opts = {}) {
   const force = Boolean(opts.force)
-  const store = getPluginStoreCatalogInfo()
-  if (force) clearOnlineCatalogCache()
+  const isOfficial = store.id === OFFICIAL_STORE_ID || Boolean(store.builtin)
+  const fetchJsonFn = typeof opts.fetchJsonFn === 'function' ? opts.fetchJsonFn : fetchJson
+  const assertUrlFn = typeof opts.assertUrlFn === 'function' ? opts.assertUrlFn : assertPublicStoreUrl
+  const readLocalCatalogFn = typeof opts.readLocalCatalogFn === 'function'
+    ? opts.readLocalCatalogFn
+    : readLocalCatalogFile
 
   const errors = []
   // 仅官方默认店才用本机 plugin-packs/catalog.json，避免盖住第三方商店
   let local = null
-  if (!store.custom) {
-  try {
-    local = readLocalCatalogFile()
-  } catch (e) {
-    errors.push(`local: ${e?.message || e}`)
+  if (isOfficial) {
+    try {
+      local = readLocalCatalogFn()
+    } catch (e) {
+      errors.push(`local: ${sanitizeStoreErrorMessage(e)}`)
     }
   }
 
   // 官方店、非强制：始终用本机目录秒开（避免 24h 磁盘缓存挡住刚改的 catalog.json）
-  if (!store.custom && !force && local && catalogScore(local) > 0) {
-    cache = { at: Date.now(), data: local, source: local.source, storeUrl: store.url }
-    return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
+  if (isOfficial && !force && local && catalogScore(local) > 0) {
+    storeCacheMap.set(store.id, {
+      at: Date.now(),
+      storeId: store.id,
+      storeUrl: store.url,
+      source: local.source,
+      data: local,
+    })
+    return {
+      ok: true,
+      store,
+      data: local,
+      source: local.source,
+      cached: false,
+      stale: false,
+      localFallback: true,
+      refreshed: false,
+      error: '',
+      details: [],
+    }
   }
 
+  const memEntry = storeCacheMap.get(store.id)
   if (
     !force
-    && cache
-    && cache.storeUrl === store.url
-    && Date.now() - cache.at < CACHE_TTL_MS
-    && catalogScore(cache.data) > 0
+    && memEntry
+    && memEntry.storeUrl === store.url
+    && Date.now() - memEntry.at < CACHE_TTL_MS
+    && Array.isArray(memEntry.data?.plugins)
+    && (!isOfficial || catalogScore(memEntry.data) > 0)
   ) {
-    return withStoreMeta({ ...cache.data, source: cache.source, cached: true }, store)
+    return {
+      ok: true,
+      store,
+      data: memEntry.data,
+      source: memEntry.source,
+      cached: true,
+      stale: false,
+      localFallback: false,
+      refreshed: false,
+      error: '',
+      details: [],
+    }
   }
 
   if (!force) {
-    const disk = readDiskCatalogCache(store.url)
-    if (disk && catalogScore(disk.data) > 0) {
-      cache = disk
-      return withStoreMeta({ ...disk.data, source: disk.source, cached: true }, store)
+    const disk = readDiskCatalogCache(store.id, store.url)
+    if (disk && Array.isArray(disk.data?.plugins) && (!isOfficial || catalogScore(disk.data) > 0)) {
+      storeCacheMap.set(store.id, disk)
+      return {
+        ok: true,
+        store,
+        data: disk.data,
+        source: disk.source,
+        cached: true,
+        stale: false,
+        localFallback: false,
+        refreshed: false,
+        error: '',
+        details: [],
+      }
     }
   }
 
-  // 手动刷新，或第三方店在无有效缓存时拉一次（最多约一天一次）
-  if (force || store.custom) {
-    const bestRemote = await fetchRemoteCatalogQuick({
-      timeout: store.custom ? 8000 : 2500,
-      limit: store.custom ? 4 : 3,
-      storeUrl: store.url,
-    })
-    if (store.custom) {
-      if (bestRemote) {
-        rememberCatalogCache({
-          at: Date.now(),
-          data: bestRemote,
-          source: bestRemote.source,
-          storeUrl: store.url,
-        })
-        return withStoreMeta({ ...bestRemote, cached: false, refreshed: Boolean(force) }, store)
+  // 第三方商店拉取远端前再次执行公网 SSRF 校验（防止配置被直接篡改）
+  if (!isOfficial) {
+    try {
+      await assertUrlFn(store.url, '商店地址')
+    } catch (e) {
+      const msg = sanitizeStoreErrorMessage(e)
+      return {
+        ok: false,
+        store,
+        data: null,
+        source: '',
+        cached: false,
+        stale: false,
+        localFallback: false,
+        refreshed: Boolean(force),
+        error: msg,
+        details: [`${sanitizeUrlForError(store.url)}: ${msg}`],
       }
-    } else {
-      const picked = pickFresherCatalog(local, bestRemote)
-      if (picked?.data) {
+    }
+  }
+
+  const allUrls = catalogCandidateUrls(store.url)
+  const quickLimit = isOfficial ? 3 : 4
+  let emptyCandidate = null
+
+  if (force || !isOfficial || !local) {
+    const quick = await fetchRemoteCatalogQuick({
+      timeout: isOfficial ? 2500 : 8000,
+      limit: quickLimit,
+      storeUrl: store.url,
+      urls: allUrls,
+      fetchJsonFn,
+    })
+    if (quick.emptyData) emptyCandidate = quick.emptyData
+    if (quick.errors.length) errors.push(...quick.errors)
+
+    if (!isOfficial) {
+      if (quick.data) {
         rememberCatalogCache({
           at: Date.now(),
+          storeId: store.id,
+          storeUrl: store.url,
+          source: quick.data.source,
+          data: quick.data,
+        })
+        return {
+          ok: true,
+          store,
+          data: quick.data,
+          source: quick.data.source,
+          cached: false,
+          stale: false,
+          localFallback: false,
+          refreshed: Boolean(force),
+          error: '',
+          details: [],
+        }
+      }
+    } else if (quick.data || local) {
+      const picked = pickFresherCatalog(local, quick.data)
+      if (picked?.data && catalogScore(picked.data) > 0) {
+        rememberCatalogCache({
+          at: Date.now(),
+          storeId: store.id,
+          storeUrl: store.url,
+          source: picked.data.source,
+          data: picked.data,
+        })
+        return {
+          ok: true,
+          store,
           data: picked.data,
           source: picked.data.source,
-          storeUrl: store.url,
-        })
-        return withStoreMeta({
-          ...picked.data,
           cached: false,
+          stale: false,
           localFallback: Boolean(picked.localFallback),
-          refreshed: true,
-        }, store)
+          refreshed: Boolean(force),
+          error: '',
+          details: [],
+        }
       }
     }
   }
 
-  let bestRemote = null
-  for (const url of catalogCandidateUrls(store.url)) {
+  const remainingUrls = allUrls.slice(quickLimit)
+  for (const url of remainingUrls) {
     try {
-      const raw = await fetchJson(url)
+      const raw = await fetchJsonFn(url)
       if (!Array.isArray(raw?.plugins)) {
-        errors.push(`${url}: 无效目录`)
+        errors.push(`${sanitizeUrlForError(url)}: 无效目录`)
         continue
       }
       const data = normalizeCatalog(raw)
       data.source = url
       if (catalogScore(data) <= 0) {
-        errors.push(`${url}: 空目录(跳过)`)
+        if (!emptyCandidate) emptyCandidate = data
+        errors.push(`${sanitizeUrlForError(url)}: 空目录`)
         continue
       }
-      bestRemote = data
       rememberCatalogCache({
         at: Date.now(),
-        data: bestRemote,
-        source: bestRemote.source,
+        storeId: store.id,
         storeUrl: store.url,
+        source: data.source,
+        data,
       })
-      return withStoreMeta({ ...bestRemote, cached: false }, store)
+      return {
+        ok: true,
+        store,
+        data,
+        source: data.source,
+        cached: false,
+        stale: false,
+        localFallback: false,
+        refreshed: Boolean(force),
+        error: '',
+        details: [],
+      }
     } catch (e) {
-      errors.push(`${url}: ${e?.message || e}`)
+      errors.push(`${sanitizeUrlForError(url)}: ${sanitizeStoreErrorMessage(e)}`)
     }
   }
 
-  if (bestRemote && catalogScore(bestRemote) > 0) {
+  // 第三方商店若远端明确返回规范空目录（plugins: []），按成功空列表处理
+  if (!isOfficial && emptyCandidate) {
     rememberCatalogCache({
       at: Date.now(),
-      data: bestRemote,
-      source: bestRemote.source,
+      storeId: store.id,
       storeUrl: store.url,
+      source: emptyCandidate.source,
+      data: emptyCandidate,
     })
-    return withStoreMeta({ ...bestRemote, cached: false }, store)
+    return {
+      ok: true,
+      store,
+      data: emptyCandidate,
+      source: emptyCandidate.source,
+      cached: false,
+      stale: false,
+      localFallback: false,
+      refreshed: Boolean(force),
+      error: '',
+      details: [],
+    }
   }
 
-  if (!store.custom && local && catalogScore(local) > 0) {
-    rememberCatalogCache({ at: Date.now(), data: local, source: local.source, storeUrl: store.url })
-    return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
+  if (isOfficial && local && catalogScore(local) > 0) {
+    rememberCatalogCache({
+      at: Date.now(),
+      storeId: store.id,
+      storeUrl: store.url,
+      source: local.source,
+      data: local,
+    })
+    return {
+      ok: true,
+      store,
+      data: local,
+      source: local.source,
+      cached: false,
+      stale: false,
+      localFallback: true,
+      refreshed: Boolean(force),
+      error: '',
+      details: [],
+    }
   }
 
-  if (cache?.data && cache.storeUrl === store.url && catalogScore(cache.data) > 0) {
-    return withStoreMeta({ ...cache.data, source: cache.source, cached: true, stale: true }, store)
+  // 非强制刷新下允许使用过期内存/磁盘缓存兜底
+  if (!force) {
+    const staleEntry = (memEntry && memEntry.storeUrl === store.url && Array.isArray(memEntry.data?.plugins))
+      ? memEntry
+      : readDiskCatalogCache(store.id, store.url, { allowExpired: true })
+    if (staleEntry && (!isOfficial || catalogScore(staleEntry.data) > 0)) {
+      return {
+        ok: true,
+        store,
+        data: staleEntry.data,
+        source: staleEntry.source,
+        cached: true,
+        stale: true,
+        localFallback: false,
+        refreshed: false,
+        error: '',
+        details: [],
+      }
+    }
   }
 
-  if (!store.custom && local) {
-    rememberCatalogCache({ at: Date.now(), data: local, source: local.source, storeUrl: store.url })
-    return withStoreMeta({ ...local, cached: false, localFallback: true }, store)
+  if (isOfficial && local) {
+    rememberCatalogCache({
+      at: Date.now(),
+      storeId: store.id,
+      storeUrl: store.url,
+      source: local.source,
+      data: local,
+    })
+    return {
+      ok: true,
+      store,
+      data: local,
+      source: local.source,
+      cached: false,
+      stale: false,
+      localFallback: true,
+      refreshed: Boolean(force),
+      error: '',
+      details: [],
+    }
   }
 
-  throw Object.assign(
-    new Error(`无法获取在线插件目录（已尝试 ${errors.length} 个地址）`),
-    { code: 'CATALOG_FETCH_FAILED', details: errors.slice(0, 6) },
+  const firstReason = errors.length
+    ? String(errors[0]).replace(/^https?:\/\/[^:]+:\s*/i, '').trim()
+    : '拉取失败'
+  return {
+    ok: false,
+    store,
+    data: null,
+    source: '',
+    cached: false,
+    stale: false,
+    localFallback: false,
+    refreshed: Boolean(force),
+    error: sanitizeStoreErrorMessage(firstReason),
+    details: errors.slice(0, 4),
+  }
+}
+
+/**
+ * 拉取在线插件目录（默认并行聚合官方商店 + 所有已启用第三方商店；也支持按 storeId 单源查询）。
+ * force=true：清对应源缓存后立刻拉远端；官方源与本机 catalog 比新。
+ * force=false：官方源读本机 plugin-packs/catalog.json 秒开；第三方源按源分桶缓存（TTL 1 天）。
+ * 单源失败不阻断其它源展示；仅当所有目标源全部失败且无可用缓存/本机目录时抛出 CATALOG_FETCH_FAILED。
+ * @param {{ force?: boolean, storeId?: string }} [opts]
+ */
+export async function fetchOnlinePluginCatalog(opts = {}) {
+  const force = Boolean(opts.force)
+  const wantStoreId = String(opts.storeId || '').trim()
+  const info = getPluginStoreCatalogInfo()
+
+  let targetStores = []
+  let singleStore = null
+  if (wantStoreId) {
+    singleStore = info.stores.find((s) => s.id === wantStoreId) || null
+    if (!singleStore) {
+      throw Object.assign(new Error('商店不存在'), { code: 'STORE_NOT_FOUND' })
+    }
+    targetStores = [singleStore]
+  } else {
+    targetStores = info.stores.filter((s) => s.enabled !== false)
+  }
+
+  if (force) {
+    if (wantStoreId) {
+      clearOnlineCatalogCache(wantStoreId)
+    } else {
+      for (const s of targetStores) {
+        clearOnlineCatalogCache(s.id)
+      }
+    }
+  }
+
+  const buckets = await mapWithConcurrency(
+    targetStores,
+    MAX_STORE_FETCH_CONCURRENCY,
+    (s) => fetchSingleStoreCatalog(s, opts),
   )
+
+  const okBuckets = buckets.filter((b) => b?.ok && b.data)
+  const storeResults = buckets.map((b) => ({
+    storeId: b.store.id,
+    storeName: b.store.name,
+    storeCustom: !b.store.builtin,
+    ok: Boolean(b.ok),
+    count: Array.isArray(b.data?.plugins) ? b.data.plugins.length : 0,
+    cached: Boolean(b.cached),
+    stale: Boolean(b.stale),
+    localFallback: Boolean(b.localFallback),
+    updatedAt: String(b.data?.updatedAt || '').trim(),
+    error: b.ok ? '' : String(b.error || '拉取失败'),
+  }))
+  const storeErrors = storeResults
+    .filter((r) => !r.ok)
+    .map((r) => ({
+      storeId: r.storeId,
+      storeName: r.storeName,
+      error: r.error,
+    }))
+
+  if (!okBuckets.length) {
+    const allDetails = buckets.flatMap((b) => (Array.isArray(b.details) ? b.details : [])).slice(0, 6)
+    throw Object.assign(
+      new Error(`无法获取在线插件目录（${storeErrors.length} 个商店源均拉取失败）`),
+      {
+        code: 'CATALOG_FETCH_FAILED',
+        details: allDetails,
+        storeResults,
+        storeErrors,
+      },
+    )
+  }
+
+  const plugins = mergeMultiSourcePlugins(okBuckets)
+  let latestUpdatedAt = ''
+  let latestMs = -1
+  for (const b of okBuckets) {
+    const rawUpd = String(b.data?.updatedAt || '').trim()
+    if (!rawUpd) continue
+    const ms = catalogUpdatedAtMs(b.data)
+    if (ms > latestMs || (!latestUpdatedAt && ms === latestMs)) {
+      latestMs = ms
+      latestUpdatedAt = rawUpd
+    }
+  }
+
+  const allCached = okBuckets.every((b) => b.cached)
+  const anyStale = okBuckets.some((b) => b.stale)
+  const allLocalFallback = okBuckets.every((b) => b.localFallback)
+  const refStore = singleStore || info.stores.find((s) => s.id === info.activeId) || info.stores[0]
+
+  return {
+    version: 1,
+    updatedAt: latestUpdatedAt,
+    source: singleStore ? (okBuckets[0]?.source || '') : (okBuckets.length === 1 ? okBuckets[0].source : 'multi-source'),
+    plugins,
+    cached: allCached,
+    stale: anyStale,
+    localFallback: allLocalFallback,
+    refreshed: Boolean(force),
+    multiSource: !wantStoreId,
+    enabledStoreCount: info.enabledCount,
+    storeResults,
+    storeErrors,
+    // 向后兼容字段
+    storeId: singleStore ? singleStore.id : info.activeId,
+    storeName: refStore.name,
+    storeUrl: refStore.url,
+    storeCustom: Boolean(refStore.id !== OFFICIAL_STORE_ID),
+    storeDefaultUrl: info.defaultUrl,
+    stores: info.stores,
+  }
 }
 
 function zipDownloadCandidates(zipUrl, extraUrls = []) {
@@ -1078,15 +1682,24 @@ export async function downloadZipToTemp(zipUrl, extraUrls = [], opts = {}) {
 
 /**
  * 按在线目录项或直接 zipUrl 安装并启用。
- * @param {{ id?: string, zipUrl?: string }} opts
+ * 支持传 id + 可选 storeId 精准定位目标源安装包，或传 zipUrl 直装。
+ * @param {{ id?: string, storeId?: string, zipUrl?: string, zipUrls?: string[] }} opts
  */
 export async function installPluginFromOnline(opts = {}) {
   let zipUrl = String(opts.zipUrl || '').trim()
   let zipUrls = Array.isArray(opts.zipUrls) ? opts.zipUrls : []
   const wantId = String(opts.id || '').trim()
+  const wantStoreId = String(opts.storeId || '').trim()
+  const importFn = typeof opts.importPluginZipFn === 'function' ? opts.importPluginZipFn : importPluginZip
 
   if (wantId) {
-    const catalog = await fetchOnlinePluginCatalog()
+    const fetchOpts = {
+      ...(wantStoreId ? { storeId: wantStoreId } : {}),
+      ...(typeof opts.fetchJsonFn === 'function' ? { fetchJsonFn: opts.fetchJsonFn } : {}),
+      ...(typeof opts.assertUrlFn === 'function' ? { assertUrlFn: opts.assertUrlFn } : {}),
+      ...(typeof opts.readLocalCatalogFn === 'function' ? { readLocalCatalogFn: opts.readLocalCatalogFn } : {}),
+    }
+    const catalog = await fetchOnlinePluginCatalog(fetchOpts)
     const hit = catalog.plugins.find((p) => p.id === wantId)
     if (hit) {
       if (!zipUrl) zipUrl = hit.zipUrlOrigin || hit.zipUrl
@@ -1102,9 +1715,10 @@ export async function installPluginFromOnline(opts = {}) {
     throw Object.assign(new Error('仅支持 http(s) 插件包链接'), { code: 'INVALID_ZIP_URL' })
   }
 
-  const tmp = await downloadZipToTemp(zipUrl, zipUrls)
+  const downloadOpts = opts.downloadOpts && typeof opts.downloadOpts === 'object' ? opts.downloadOpts : {}
+  const tmp = await downloadZipToTemp(zipUrl, zipUrls, downloadOpts)
   try {
-    const data = await importPluginZip(tmp)
+    const data = await importFn(tmp)
     return data
   } finally {
     try { fs.unlinkSync(tmp) } catch {}
@@ -1128,7 +1742,7 @@ export async function getOnlineCatalogWithLocal(opts = {}) {
         enabled: Boolean(loc?.enabled),
         bundled: Boolean(loc?.bundled),
         localVersion: localVer,
-        updateAvailable: Boolean(loc && remoteVer && localVer && remoteVer !== localVer),
+        updateAvailable: Boolean(loc && isRemoteVersionNewer(remoteVer, localVer)),
       }
     }),
   }

@@ -163,23 +163,36 @@ pluginsRouter.put('/access', requireAdmin, (req, res) => {
   }
 })
 
-/** 在线插件目录（默认官方仓库 catalog.json，可换成第三方商店地址） */
+/** 在线插件目录（默认聚合官方商店 + 所有已启用第三方商店；可传 ?storeId=xxx 查单源） */
 pluginsRouter.get('/online', async (req, res) => {
   try {
     const force = String(req.query?.refresh || req.query?.force || '') === '1'
-    const data = await getOnlineCatalogWithLocal({ force, includeAdminOnly: req.user?.role === 'admin' })
+    const storeId = String(req.query?.storeId || '').trim()
+    const data = await getOnlineCatalogWithLocal({
+      force,
+      storeId,
+      includeAdminOnly: req.user?.role === 'admin',
+    })
     res.json({ ok: true, data })
   } catch (e) {
+    const code = e?.code || 'CATALOG_FETCH_FAILED'
+    if (code === 'STORE_NOT_FOUND') {
+      return res.status(404).json({
+        error: formatUserError(e, '商店不存在'),
+        code,
+      })
+    }
     console.error('[plugins] online catalog failed:', e?.message || e)
     res.status(502).json({
       error: formatUserError(e, '获取在线插件列表失败'),
-      code: e?.code || 'CATALOG_FETCH_FAILED',
+      code,
       details: e?.details,
+      storeErrors: e?.storeErrors,
     })
   }
 })
 
-/** 商店列表（官方固定 + 可添加的第三方） */
+/** 商店列表（官方固定启用 + 可添加的第三方源） */
 pluginsRouter.get('/store-catalog', (_req, res) => {
   try {
     res.json({ ok: true, data: getPluginStoreCatalogInfo() })
@@ -188,7 +201,7 @@ pluginsRouter.get('/store-catalog', (_req, res) => {
   }
 })
 
-/** 添加第三方商店并切换过去（先拉取校验 catalog.json 规范） */
+/** 添加第三方商店（先拉取校验 catalog.json 规范，校验通过默认启用并立即参与聚合） */
 pluginsRouter.post('/store-catalog', requireAdmin, async (req, res) => {
   try {
     const data = await addPluginStoreCatalog({
@@ -207,7 +220,7 @@ pluginsRouter.post('/store-catalog', requireAdmin, async (req, res) => {
   }
 })
 
-/** 切换当前商店 */
+/** 兼容旧客户端：切换当前激活商店标识（多源聚合模式下所有已启用源同时生效） */
 pluginsRouter.put('/store-catalog/active', requireAdmin, (req, res) => {
   try {
     const data = setActivePluginStoreCatalog(req.body?.id ?? req.body?.activeId)
@@ -220,12 +233,13 @@ pluginsRouter.put('/store-catalog/active', requireAdmin, (req, res) => {
   }
 })
 
-/** 修改第三方商店（官方不可改；改地址时重新校验目录） */
+/** 修改第三方商店（支持改名称/地址/启停状态；官方不可改；改地址时重新校验目录） */
 pluginsRouter.put('/store-catalog/:id', requireAdmin, async (req, res) => {
   try {
     const data = await updatePluginStoreCatalog(req.params.id, {
       name: req.body?.name,
       url: req.body?.url ?? req.body?.storeUrl,
+      enabled: req.body?.enabled,
     })
     res.json({ ok: true, data })
   } catch (e) {
@@ -253,21 +267,27 @@ pluginsRouter.delete('/store-catalog/:id', requireAdmin, (req, res) => {
   }
 })
 
-/** 从在线目录 / zip 链接安装并启用 */
+/** 从在线目录 / zip 链接安装并启用（支持传 id + 可选 storeId 精准定位目标源） */
 pluginsRouter.post('/install-online', requireAdmin, async (req, res) => {
   try {
     const id = String(req.body?.id || req.body?.pluginId || '').trim()
+    const storeId = String(req.body?.storeId || '').trim()
     const zipUrl = String(req.body?.zipUrl || req.body?.url || '').trim()
+    const zipUrls = Array.isArray(req.body?.zipUrls)
+      ? req.body.zipUrls.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 12)
+      : []
     if (!id && !zipUrl) return res.status(400).json({ error: '请提供插件 id 或 zipUrl' })
-    const data = await installPluginFromOnline({ id, zipUrl })
+    const data = await installPluginFromOnline({ id, storeId, zipUrl, zipUrls })
     res.json({ ok: true, data })
   } catch (e) {
     console.error('[plugins] install-online failed:', e?.code || '', e?.message || e)
+    const code = e?.code || 'INSTALL_ONLINE_FAILED'
+    const status = code === 'STORE_NOT_FOUND' ? 404 : 400
     const detail = String(e?.message || '').trim()
     const msg = detail && /[\u4e00-\u9fff]/.test(detail)
       ? detail.slice(0, 200)
       : formatUserError(e, detail ? `在线安装失败：${detail.slice(0, 120)}` : '在线安装失败')
-    res.status(400).json({ error: msg, code: e?.code || 'INSTALL_ONLINE_FAILED', details: e?.details })
+    res.status(status).json({ error: msg, code, details: e?.details })
   }
 })
 
