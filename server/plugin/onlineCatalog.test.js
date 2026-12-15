@@ -14,18 +14,22 @@ const { initDB, getDB } = await import('../db.js')
 initDB(tmpConfigDir)
 
 const {
+  ALLOWED_PLUGIN_STORE_ERROR_CODES,
+  DEFAULT_PLUGIN_STORE_ERROR_CODE,
   DEFAULT_STORE_CATALOG_URL,
   OFFICIAL_STORE_ID,
   addPluginStoreCatalog,
   clearOnlineCatalogCache,
   compareSemver,
   downloadZipToTemp,
+  fetchAndValidateStoreCatalog,
   fetchOnlinePluginCatalog,
   formatPluginStoreError,
   formatPluginStoreLogSummary,
   getOnlineCatalogWithLocal,
   getPluginStoreCatalogInfo,
   installPluginFromOnline,
+  normalizeControlledErrorCode,
   removePluginStoreCatalog,
   sanitizeErrorDetails,
   sanitizeStoreErrorMessage,
@@ -35,7 +39,7 @@ const {
 } = await import('./onlineCatalog.js')
 
 const { getPluginInstallDir } = await import('./pluginPaths.js')
-const { pluginsRouter } = await import('../routes/plugins.js')
+const { createPluginsRouter, pluginsRouter } = await import('../routes/plugins.js')
 const { getAppCacheSubdir } = await import('../utils/appPaths.js')
 
 const allowAnyHttpUrl = async (raw) => {
@@ -1227,10 +1231,10 @@ test('LH-56-R2-P2-3: 通用本机路径脱敏、受控错误文案与 install-on
   assert.equal(fileUrl.includes('FILE_SECRET_123'), false, '应脱敏 file:// 中的 query token')
   assert.equal(fileUrl.includes('/custom_vol/'), false, '应脱敏 file:// 中的本机路径')
 
-  // 正常中文斜杠短语与脱敏后 http(s) URL 不应被误伤
+  // 正常中文斜杠短语不应被误伤，同时 http(s) URL 整体脱敏为 <url>（不回显路径或 query token）
   const safeNormal = sanitizeStoreErrorMessage('网络/代理异常 https://cdn.example.com/a/b/pkg.zip?token=URL_SECRET_777')
   assert.equal(safeNormal.includes('网络/代理异常'), true, '不应误伤正常中文斜杠短语')
-  assert.equal(safeNormal.includes('https://cdn.example.com/a/b/pkg.zip'), true, '应保留已去参的 http(s) 定位 URL')
+  assert.equal(safeNormal.includes('cdn.example.com/a/b/pkg.zip'), false, '不应回显 URL 路径')
   assert.equal(safeNormal.includes('URL_SECRET_777'), false, '应剥离 http(s) URL 的 query token')
 
   // 2. 受控错误格式化函数：未知异常不得透传原始路径/英文/堆栈
@@ -1322,20 +1326,20 @@ test('LH-56-R3-P2-1: 允许列表受控详情/日志（零原始文本泄露）+
   assert.equal(logSummary.includes('SECRET_999'), false)
   assert.equal(logSummary.includes('/etc'), false)
 
-  // 已知分类（HTTP 状态码 / 超时 / 体积超限 / 错误码）稳定输出受控允许列表枚举
-  assert.equal(formatPluginStoreLogSummary(new Error('HTTP 404 Not Found /etc/secret'), 'FETCH_ERR'), '[code=FETCH_ERR] HTTP 404')
-  assert.equal(formatPluginStoreLogSummary(new Error('ETIMEDOUT connecting to internal-host'), 'FETCH_ERR'), '[code=FETCH_ERR] 连接超时')
+  // 已知分类（HTTP 状态码 / 超时 / 体积超限 / 错误码）稳定输出受控允许列表枚举，且非白名单 defaultCode 强制落到 PLUGIN_STORE_ERROR
+  assert.equal(formatPluginStoreLogSummary(new Error('HTTP 404 Not Found /etc/secret'), 'CATALOG_FETCH_FAILED'), '[code=CATALOG_FETCH_FAILED] HTTP 404')
+  assert.equal(formatPluginStoreLogSummary(new Error('ETIMEDOUT connecting to internal-host'), 'UNKNOWN_CUSTOM_CODE'), `[code=${DEFAULT_PLUGIN_STORE_ERROR_CODE}] 连接超时`)
   assert.equal(formatPluginStoreLogSummary(Object.assign(new Error('too big /tmp/a.zip'), { code: 'ZIP_TOO_LARGE' })), '[code=ZIP_TOO_LARGE] 安装包体积超限')
 
-  // sanitizeErrorDetails 对未知原始文本统一归约为允许列表文案，同时保留去参 URL 定位
+  // sanitizeErrorDetails 对未知原始文本统一归约为允许列表文案，且彻底不回显 URL（仅固定候选编号）
   const details = sanitizeErrorDetails([
     'https://u:p@cdn.example.com/pkg.zip?token=LEAK_1: WEIRD_RAW_MSG_ABC "api_key": "LEAK_2" /etc',
     'https://cdn.example.com/pkg2.zip?sig=LEAK_3: HTTP 404 Not Found',
     'UNCLASSIFIED_RAW_DETAIL_987 password=\'LEAK_4\' /root',
   ])
   assert.deepEqual(details, [
-    'https://cdn.example.com/pkg.zip: 网络请求失败',
-    'https://cdn.example.com/pkg2.zip: HTTP 404',
+    '候选 #1: 网络请求失败',
+    '候选 #2: HTTP 404',
     '网络请求失败',
   ])
 
@@ -1360,4 +1364,173 @@ test('LH-56-R3-P2-1: 允许列表受控详情/日志（零原始文本泄露）+
   assert.equal(agg.storeErrors.length, 1)
   assert.equal(agg.storeErrors[0].storeId, added.addedStoreId)
   assert.equal(agg.storeErrors[0].error, '网络请求失败', '单源失败 error 必须为受控允许列表文案，严禁透出原始异常原文')
+})
+
+test('LH-56-R4-P2-1: details 零 URL 路径/原串回显 + 日志与全路由错误码严格白名单枚举映射', async () => {
+  // 1. 带路径式签名/凭据的 URL 下载失败与目录校验失败：details 仅含固定标签与受控原因，零 URL 路径/域名/签名泄露
+  const errSrv = http.createServer((_req, res) => {
+    res.writeHead(404, { 'Content-Type': 'text/plain' })
+    res.end('Not Found')
+  })
+  const errBase = await listenServer(errSrv)
+
+  try {
+    const signedPathUrl = `${errBase}/sign/secret-token-xyz-999/plugin.zip`
+    let dlErr = null
+    try {
+      await downloadZipToTemp(signedPathUrl, [], {
+        assertUrlFn: async (raw) => new URL(raw),
+      })
+    } catch (e) {
+      dlErr = e
+    }
+    assert.ok(dlErr && dlErr.code === 'ZIP_DOWNLOAD_FAILED')
+    assert.deepEqual(dlErr.details, ['候选包 #1: HTTP 404'])
+    assert.equal(dlErr.details.join('\n').includes('secret-token-xyz-999'), false, 'details 严禁泄露路径式签名')
+    assert.equal(dlErr.details.join('\n').includes('127.0.0.1'), false, 'details 严禁回显主机地址')
+    assert.equal(dlErr.details.join('\n').includes('/sign/'), false, 'details 严禁回显 URL 路径')
+
+    let validateErr = null
+    try {
+      await fetchAndValidateStoreCatalog('https://cdn.example.com/s/secret-path-token-abc/catalog.json', {
+        assertUrlFn: allowAnyHttpUrl,
+        fetchJsonFn: async () => { throw new Error('ETIMEDOUT') },
+      })
+    } catch (e) {
+      validateErr = e
+    }
+    assert.ok(validateErr && validateErr.code === 'STORE_FETCH_FAILED')
+    assert.deepEqual(validateErr.details, ['候选地址 #1: 连接超时'])
+    assert.equal(validateErr.details.join('\n').includes('secret-path-token-abc'), false)
+    assert.equal(validateErr.details.join('\n').includes('cdn.example.com'), false)
+  } finally {
+    await closeServer(errSrv)
+  }
+
+  // 2. 非法不可解析 URL 与带路径式签名的 URL 直接进入 sanitizeErrorDetails / sanitizeStoreErrorMessage：绝不回退原串截断
+  const scrubbedDetails = sanitizeErrorDetails([
+    'https://cdn.example.com/sign/secret-token-xyz/plugin.zip: HTTP 404 Not Found',
+    'http://[bad-host/secret-unparseable-token-123/pkg.zip: ETIMEDOUT',
+    'https://[::invalid-url/secret-bare-token-456',
+    '源 s_demo 候选地址 #2: HTTP 503 Service Unavailable',
+    '候选包 #1: ECONNREFUSED',
+  ])
+  assert.deepEqual(scrubbedDetails, [
+    '候选 #1: HTTP 404',
+    '候选 #2: 连接超时',
+    '网络请求失败',
+    '源 s_demo 候选地址 #2: HTTP 503',
+    '候选包 #1: 连接被拒绝',
+  ])
+  const scrubbedText = scrubbedDetails.join('\n')
+  assert.equal(scrubbedText.includes('secret-token-xyz'), false)
+  assert.equal(scrubbedText.includes('secret-unparseable-token-123'), false)
+  assert.equal(scrubbedText.includes('secret-bare-token-456'), false)
+  assert.equal(scrubbedText.includes('cdn.example.com'), false)
+
+  const scrubbedMsg = sanitizeStoreErrorMessage('fetch failed http://[::bad/secret-msg-path-789/pkg.zip')
+  assert.equal(scrubbedMsg.includes('secret-msg-path-789'), false, '不可解析 URL 不得在 sanitizeStoreErrorMessage 中回显原串')
+
+  // 3. normalizeControlledErrorCode 与 formatPluginStoreLogSummary 双参数白名单校验
+  assert.equal(ALLOWED_PLUGIN_STORE_ERROR_CODES.has('PLUGIN_STORE_ERROR'), true)
+  assert.equal(ALLOWED_PLUGIN_STORE_ERROR_CODES.has('E_SECRET_TOKEN_XYZ'), false)
+  assert.equal(normalizeControlledErrorCode('PLUGIN_NOT_IN_CATALOG', 'INSTALL_ONLINE_FAILED'), 'PLUGIN_NOT_IN_CATALOG')
+  assert.equal(normalizeControlledErrorCode('E_SECRET_TOKEN_XYZ', 'INSTALL_ONLINE_FAILED'), 'INSTALL_ONLINE_FAILED')
+  assert.equal(normalizeControlledErrorCode('E_SECRET_TOKEN_XYZ', 'E_SECRET_TOKEN_XYZ'), DEFAULT_PLUGIN_STORE_ERROR_CODE)
+  assert.equal(normalizeControlledErrorCode('BAD CODE\nINJECT', 'ALSO_INVALID_CODE'), DEFAULT_PLUGIN_STORE_ERROR_CODE)
+  assert.equal(
+    formatPluginStoreLogSummary(
+      Object.assign(new Error('raw /etc leak'), { code: 'E_SECRET_TOKEN_XYZ' }),
+      'E_SECRET_TOKEN_XYZ',
+    ),
+    `[code=${DEFAULT_PLUGIN_STORE_ERROR_CODE}] 网络请求失败`,
+  )
+  assert.equal(
+    formatPluginStoreLogSummary(
+      Object.assign(new Error('HTTP 502 Bad Gateway'), { code: 'E_SECRET_TOKEN_XYZ' }),
+      'CATALOG_FETCH_FAILED',
+    ),
+    '[code=CATALOG_FETCH_FAILED] HTTP 502',
+  )
+
+  // 4. 全商店/安装 Express 路由真实端到端测试：抛出任意敏感/非法 err.code 与带路径签名 details 时，响应体与日志严格收敛白名单码
+  const makeLeakError = () => Object.assign(
+    new Error('SECRET_RAW_ERR /vol1/secret/db.sqlite token="LEAK_TOK"'),
+    {
+      code: 'E_SECRET_TOKEN_XYZ',
+      details: [
+        'https://cdn.example.com/sign/secret-token-xyz/plugin.zip: HTTP 404',
+        'http://[bad/unparseable-secret-888: ETIMEDOUT',
+      ],
+      storeErrors: [
+        { storeId: 's_bad', storeName: '异常源', error: 'RAW_STORE_LEAK_TOKEN_555 /etc' },
+      ],
+    },
+  )
+
+  const injectedRouter = createPluginsRouter({
+    getOnlineCatalogWithLocal: async () => { throw makeLeakError() },
+    getPluginStoreCatalogInfo: () => { throw makeLeakError() },
+    addPluginStoreCatalog: async () => { throw makeLeakError() },
+    setActivePluginStoreCatalog: () => { throw makeLeakError() },
+    updatePluginStoreCatalog: async () => { throw makeLeakError() },
+    removePluginStoreCatalog: () => { throw makeLeakError() },
+    installPluginFromOnline: async () => { throw makeLeakError() },
+  })
+  const app = express()
+  app.use(express.json())
+  app.use((req, _res, next) => {
+    req.user = { id: 1, role: 'admin', username: 'admin' }
+    next()
+  })
+  app.use('/api/plugins', injectedRouter)
+  const apiSrv = http.createServer(app)
+  const apiBase = await listenServer(apiSrv)
+
+  const capturedLogs = []
+  const origConsoleError = console.error
+  console.error = (...args) => {
+    capturedLogs.push(args.map((a) => String(a)).join(' '))
+  }
+
+  try {
+    const cases = [
+      { method: 'GET', url: '/api/plugins/online', expectStatus: 502, expectCode: 'CATALOG_FETCH_FAILED' },
+      { method: 'GET', url: '/api/plugins/store-catalog', expectStatus: 500, expectCode: 'STORE_LIST_FAILED' },
+      { method: 'POST', url: '/api/plugins/store-catalog', body: { url: 'https://a.example.com/c.json' }, expectStatus: 400, expectCode: 'PLUGIN_STORE_ERROR' },
+      { method: 'PUT', url: '/api/plugins/store-catalog/active', body: { id: 's_1' }, expectStatus: 400, expectCode: 'PLUGIN_STORE_ERROR' },
+      { method: 'PUT', url: '/api/plugins/store-catalog/s_1', body: { name: 'x' }, expectStatus: 400, expectCode: 'PLUGIN_STORE_ERROR' },
+      { method: 'DELETE', url: '/api/plugins/store-catalog/s_1', expectStatus: 400, expectCode: 'PLUGIN_STORE_ERROR' },
+      { method: 'POST', url: '/api/plugins/install-online', body: { id: 'demo.p' }, expectStatus: 400, expectCode: 'INSTALL_ONLINE_FAILED' },
+    ]
+
+    for (const tc of cases) {
+      const r = await fetch(`${apiBase}${tc.url}`, {
+        method: tc.method,
+        headers: tc.body ? { 'Content-Type': 'application/json' } : undefined,
+        body: tc.body ? JSON.stringify(tc.body) : undefined,
+      })
+      assert.equal(r.status, tc.expectStatus, `${tc.method} ${tc.url} status`)
+      const body = await r.json()
+      assert.equal(body.code, tc.expectCode, `${tc.method} ${tc.url} code 必须收敛到白名单固定默认码`)
+      assert.equal(ALLOWED_PLUGIN_STORE_ERROR_CODES.has(body.code), true)
+      const serialized = JSON.stringify(body)
+      assert.equal(serialized.includes('E_SECRET_TOKEN_XYZ'), false, `${tc.method} ${tc.url} 响应严禁透出原始 err.code`)
+      assert.equal(serialized.includes('secret-token-xyz'), false, `${tc.method} ${tc.url} 响应严禁透出路径式签名`)
+      assert.equal(serialized.includes('unparseable-secret-888'), false, `${tc.method} ${tc.url} 响应严禁透出不可解析 URL 原串`)
+      assert.equal(serialized.includes('RAW_STORE_LEAK_TOKEN_555'), false, `${tc.method} ${tc.url} 响应严禁透出 storeErrors 原始错误`)
+      assert.equal(serialized.includes('cdn.example.com'), false, `${tc.method} ${tc.url} 响应 details 严禁回显 URL`)
+    }
+
+    const logText = capturedLogs.join('\n')
+    assert.ok(capturedLogs.length >= 3, '应记录 online / store-catalog / install-online 受控日志')
+    assert.equal(logText.includes('E_SECRET_TOKEN_XYZ'), false, '服务端日志严禁透出原始 err.code')
+    assert.equal(logText.includes('SECRET_RAW_ERR'), false, '服务端日志严禁透出原始 err.message')
+    assert.equal(logText.includes('[code=CATALOG_FETCH_FAILED]'), true)
+    assert.equal(logText.includes('[code=STORE_LIST_FAILED]'), true)
+    assert.equal(logText.includes('[code=INSTALL_ONLINE_FAILED]'), true)
+  } finally {
+    console.error = origConsoleError
+    await closeServer(apiSrv)
+  }
 })
