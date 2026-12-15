@@ -582,7 +582,7 @@ export function getPluginBootstrap(userOrOpts = null, deps = {}) {
     }
   }
   const sourceDisabled = sourcePolicy === 'disabled'
-  const isAdmin = !user || user.role === 'admin'
+  const isAdmin = user?.role === 'admin'
   const canAccess = (pluginId) => isAdmin || getEffectivePluginAccess(pluginId) !== PLUGIN_ACCESS_ADMIN
 
   const catalog = listPluginCatalog({ includeAdminOnly: isAdmin })
