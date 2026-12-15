@@ -1286,3 +1286,78 @@ test('LH-56-R2-P2-3: 通用本机路径脱敏、受控错误文案与 install-on
     await closeServer(apiSrv)
   }
 })
+
+test('LH-56-R3-P2-1: 允许列表受控详情/日志（零原始文本泄露）+ 引号敏感值与无扩展名单级路径脱敏补盲', async () => {
+  // 1. 纵深防御补盲：单/双引号敏感值与 JSON 键值写法
+  const quotedSecrets = sanitizeStoreErrorMessage(
+    new Error('upstream failed token="QUOTED_TOK_1" password=\'SINGLE_PWD_2\' {"api_key": "JSON_KEY_3", \'secret\': \'JSON_SEC_4\'}'),
+  )
+  assert.equal(quotedSecrets.includes('QUOTED_TOK_1'), false, '应脱敏双引号包裹的 token 值')
+  assert.equal(quotedSecrets.includes('SINGLE_PWD_2'), false, '应脱敏单引号包裹的 password 值')
+  assert.equal(quotedSecrets.includes('JSON_KEY_3'), false, '应脱敏 JSON 键值对 "api_key": "..."')
+  assert.equal(quotedSecrets.includes('JSON_SEC_4'), false, '应脱敏单引号 JSON 键值对')
+
+  // 2. 纵深防御补盲：无扩展名单级 Unix 绝对路径（/etc、/root、/tmp、/var、/vol1）
+  const singleSegPaths = sanitizeStoreErrorMessage(
+    new Error('access denied on /etc and dir=\'/root\' cwd=/tmp, out=/var mount=/vol1'),
+  )
+  assert.equal(singleSegPaths.includes('/etc'), false, '应脱敏无扩展名单级路径 /etc')
+  assert.equal(singleSegPaths.includes('/root'), false, '应脱敏无扩展名单级路径 /root')
+  assert.equal(singleSegPaths.includes('/tmp'), false, '应脱敏无扩展名单级路径 /tmp')
+  assert.equal(singleSegPaths.includes('/var'), false, '应脱敏无扩展名单级路径 /var')
+  assert.equal(singleSegPaths.includes('/vol1'), false, '应脱敏无扩展名单级路径 /vol1')
+
+  // 3. 核心治本：含任意未知原始消息/路径/引号密钥的异常，经 formatPluginStoreError / formatPluginStoreLogSummary / sanitizeErrorDetails 后仅输出允许列表文案
+  const arbitraryErr = new Error(
+    'WEIRD_CUSTOM_INTERNAL_MESSAGE_XYZ token="SECRET_999" at /etc and /custom/internal/db\n    at secretFn (/root/app.js:9:9)',
+  )
+  const userErr = formatPluginStoreError(arbitraryErr, '在线安装失败')
+  assert.equal(userErr, '在线安装失败', '未知异常经 formatPluginStoreError 后仅返回受控兜底文案')
+  assert.equal(userErr.includes('WEIRD_CUSTOM_INTERNAL_MESSAGE_XYZ'), false)
+  assert.equal(userErr.includes('SECRET_999'), false)
+
+  const logSummary = formatPluginStoreLogSummary(arbitraryErr, 'INSTALL_ONLINE_FAILED')
+  assert.equal(logSummary, '[code=INSTALL_ONLINE_FAILED] 网络请求失败', '未知异常日志摘要仅输出受控允许列表文案，零原始文本泄露')
+  assert.equal(logSummary.includes('WEIRD_CUSTOM_INTERNAL_MESSAGE_XYZ'), false)
+  assert.equal(logSummary.includes('SECRET_999'), false)
+  assert.equal(logSummary.includes('/etc'), false)
+
+  // 已知分类（HTTP 状态码 / 超时 / 体积超限 / 错误码）稳定输出受控允许列表枚举
+  assert.equal(formatPluginStoreLogSummary(new Error('HTTP 404 Not Found /etc/secret'), 'FETCH_ERR'), '[code=FETCH_ERR] HTTP 404')
+  assert.equal(formatPluginStoreLogSummary(new Error('ETIMEDOUT connecting to internal-host'), 'FETCH_ERR'), '[code=FETCH_ERR] 连接超时')
+  assert.equal(formatPluginStoreLogSummary(Object.assign(new Error('too big /tmp/a.zip'), { code: 'ZIP_TOO_LARGE' })), '[code=ZIP_TOO_LARGE] 安装包体积超限')
+
+  // sanitizeErrorDetails 对未知原始文本统一归约为允许列表文案，同时保留去参 URL 定位
+  const details = sanitizeErrorDetails([
+    'https://u:p@cdn.example.com/pkg.zip?token=LEAK_1: WEIRD_RAW_MSG_ABC "api_key": "LEAK_2" /etc',
+    'https://cdn.example.com/pkg2.zip?sig=LEAK_3: HTTP 404 Not Found',
+    'UNCLASSIFIED_RAW_DETAIL_987 password=\'LEAK_4\' /root',
+  ])
+  assert.deepEqual(details, [
+    'https://cdn.example.com/pkg.zip: 网络请求失败',
+    'https://cdn.example.com/pkg2.zip: HTTP 404',
+    '网络请求失败',
+  ])
+
+  // 4. 端到端单源失败：storeErrors[0].error 亦仅输出允许列表文案，不泄露任意未知原始错误原文
+  resetStoreSettings()
+  const badUrl = 'https://raw-leak-source.example.com/catalog.json'
+  const added = await addPluginStoreCatalog({ name: '异常源', url: badUrl }, {
+    assertUrlFn: allowAnyHttpUrl,
+    fetchJsonFn: async () => ({ version: 1, plugins: [] }),
+  })
+  clearOnlineCatalogCache()
+  const agg = await fetchOnlinePluginCatalog({
+    force: false,
+    assertUrlFn: allowAnyHttpUrl,
+    readLocalCatalogFn: () => makeFakeLocalCatalog([
+      { id: 'official.ok', name: 'OK', version: '1.0.0', zipUrl: 'https://official.example.com/ok.zip' },
+    ]),
+    fetchJsonFn: async () => {
+      throw new Error('RAW_UPSTREAM_LEAK_TOKEN_XYZ token="SUPER_SECRET_777" /etc')
+    },
+  })
+  assert.equal(agg.storeErrors.length, 1)
+  assert.equal(agg.storeErrors[0].storeId, added.addedStoreId)
+  assert.equal(agg.storeErrors[0].error, '网络请求失败', '单源失败 error 必须为受控允许列表文案，严禁透出原始异常原文')
+})

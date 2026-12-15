@@ -504,12 +504,12 @@ export async function fetchAndValidateStoreCatalog(storeUrl, opts = {}) {
       return validateStoreCatalogSchema(raw, url)
     } catch (e) {
       if (e?.code === 'STORE_CATALOG_INVALID') throw e
-      errors.push(`${sanitizeUrlForError(url)}: ${sanitizeStoreErrorMessage(e)}`)
+      errors.push(`${sanitizeUrlForError(url)}: ${classifyControlledErrorReason(e, '网络请求失败')}`)
     }
   }
   throw Object.assign(
     new Error('无法拉取商店目录（网络失败、地址无效或非 JSON）'),
-    { code: 'STORE_FETCH_FAILED', details: errors.slice(0, 4) },
+    { code: 'STORE_FETCH_FAILED', details: sanitizeErrorDetails(errors, 4) || [] },
   )
 }
 
@@ -792,6 +792,8 @@ function stripLocalFilePaths(text) {
     .replace(/(^|[\s'"`(=,;[{\uff08\uff1a:])\/(?!\/)[^\s/'"`),;\]}\uff09]+(?:\/[^\s'"`),;\]}\uff09]+)+/g, '$1<path>')
     // 清洗单级根文件绝对路径（如 /secret.env）
     .replace(/(^|[\s'"`(=,;[{\uff08\uff1a:])\/(?!\/)[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,10}(?=[\s'"`),;\]}\uff09:]|$)/g, '$1<path>')
+    // 清洗无扩展名单级 Unix 绝对路径（如 /etc、/root、/tmp、/var、/vol1 等，独立出现在边界符后）
+    .replace(/(^|[\s'"`(=,;[{\uff08\uff1a:])\/(?!\/)[A-Za-z][A-Za-z0-9._-]{1,32}(?=[\s'"`),;\]}\uff09:]|$)/g, '$1<path>')
 }
 
 export function sanitizeStoreErrorMessage(err) {
@@ -811,35 +813,19 @@ export function sanitizeStoreErrorMessage(err) {
   const scrubbed = stripLocalFilePaths(
     withUrlTokens
       .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
-      .replace(/\b(token|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|pwd|auth(?:orization)?|sig(?:nature)?|cookie|session(?:_?id)?|credential|key|jwt)\s*([=:])\s*[^\s&'",;)\]\}]+/gi, '$1$2***'),
+      .replace(
+        /(["']?)\b(token|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|pwd|auth(?:orization)?|sig(?:nature)?|cookie|session(?:_?id)?|credential|key|jwt)\1\s*([=:])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s&'",;)\]\}]+)/gi,
+        '$1$2$1$3***',
+      ),
   )
   const cleaned = scrubbed.replace(/__LM_SAFE_URL_(\d+)__/g, (_, i) => safeUrls[Number(i)] || '').trim()
   if (/ETIMEDOUT|ESOCKETTIMEDOUT|timeout|timed out/i.test(cleaned)) return '连接超时'
   if (/ECONNREFUSED/i.test(cleaned)) return '连接被拒绝'
   if (/ENOTFOUND|EAI_AGAIN/i.test(cleaned)) return '域名解析失败'
   if (/ECONNRESET|socket hang up/i.test(cleaned)) return '连接中断'
-  const httpMatch = cleaned.match(/HTTP\s+(\d{3})/i)
+  const httpMatch = cleaned.match(/\bHTTP\s+([1-5]\d{2})\b/i)
   if (httpMatch) return `HTTP ${httpMatch[1]}`
   return cleaned.slice(0, 120) || '拉取失败'
-}
-
-export function sanitizeErrorDetails(details, limit = 6) {
-  if (!Array.isArray(details) || !details.length) return undefined
-  const out = []
-  for (const item of details) {
-    if (out.length >= limit) break
-    const raw = String(item || '').trim()
-    if (!raw) continue
-    const firstLine = raw.split(/\r?\n/)[0].trim()
-    // 若符合 "<url>: <reason>" 结构，分别脱敏 URL 与原因，保留定位语义
-    const m = firstLine.match(/^(https?:\/\/\S+?):\s*(.+)$/i)
-    if (m) {
-      out.push(`${sanitizeUrlForError(m[1])}: ${sanitizeStoreErrorMessage(m[2])}`)
-      continue
-    }
-    out.push(sanitizeStoreErrorMessage(firstLine))
-  }
-  return out.length ? out : undefined
 }
 
 const CONTROLLED_PLUGIN_STORE_ERRORS = {
@@ -853,7 +839,7 @@ const CONTROLLED_PLUGIN_STORE_ERRORS = {
   PLUGIN_ID_MISMATCH: '下载的插件包标识与所选插件不一致，已拒绝安装',
   MISSING_ZIP_URL: '请提供插件 id 或 zipUrl',
   INVALID_ZIP_URL: '仅支持 http(s) 插件包链接',
-  ZIP_TOO_LARGE: '插件包体积超过上限',
+  ZIP_TOO_LARGE: '安装包体积超限',
   ZIP_DOWNLOAD_FAILED: '下载插件包失败，请检查网络或稍后重试',
   UNZIP_FAILED: '插件包解压失败，请确认压缩包完整有效',
   PLUGIN_SYMLINK_FORBIDDEN: '插件包包含非法符号链接，已拒绝安装',
@@ -867,6 +853,77 @@ const CONTROLLED_PLUGIN_STORE_ERRORS = {
   PLUGIN_DEP_MISSING: '插件缺少运行所需依赖',
   ENABLE_AFTER_IMPORT_FAILED: '插件已导入但启用失败，请检查插件兼容性',
   PLUGIN_NOT_FOUND: '插件不存在',
+}
+
+/**
+ * 纯受控允许列表错误原因分类器（用于客户端 details、单源 error 与服务端日志摘要）：
+ * 仅输出固定枚举文案或合法三位 HTTP 状态码，严禁将任意未分类的原始 err.message 拼入响应或日志。
+ */
+function classifyControlledErrorReason(err, fallback = '网络请求失败') {
+  const code = String(err?.code || '').trim()
+  if (code === 'STORE_DUPLICATE') {
+    const rawMsg = String(err?.message || '')
+    if (rawMsg.includes('不能改成官方商店')) return '不能改成官方商店地址'
+    if (rawMsg.includes('已是官方商店')) return '该地址已是官方商店'
+    return '该商店地址已存在'
+  }
+  if (code === 'STORE_READONLY') {
+    return String(err?.message || '').includes('删除') ? '官方商店不可删除' : '官方商店不可修改'
+  }
+  if (code === 'INVALID_STORE_URL') {
+    const rawMsg = String(err?.message || '')
+    if (rawMsg.includes('过长')) return '商店地址过长'
+    if (rawMsg.includes('http(s)')) return '地址须为 http(s) 链接'
+    return '地址不合法'
+  }
+  if (code && Object.prototype.hasOwnProperty.call(CONTROLLED_PLUGIN_STORE_ERRORS, code)) {
+    return CONTROLLED_PLUGIN_STORE_ERRORS[code]
+  }
+  if (err instanceof SafeHttpUrlError) {
+    return '地址不合法'
+  }
+
+  const rawFirstLine = String(err?.message || err || '').split(/\r?\n/)[0].trim()
+  if (!rawFirstLine) return fallback
+  const httpMatch = rawFirstLine.match(/\bHTTP\s+([1-5]\d{2})\b/i)
+  if (httpMatch) return `HTTP ${httpMatch[1]}`
+  if (/ETIMEDOUT|ESOCKETTIMEDOUT|timeout|timed out|请求超时|连接超时/i.test(rawFirstLine)) return '连接超时'
+  if (/ECONNREFUSED|连接被拒绝/i.test(rawFirstLine)) return '连接被拒绝'
+  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo|域名解析失败|DNS/i.test(rawFirstLine)) return '域名解析失败'
+  if (/ECONNRESET|socket hang up|EPIPE|ECONNABORTED|连接中断/i.test(rawFirstLine)) return '连接中断'
+  if (/CERT_|UNABLE_TO_VERIFY|SSL|TLS|证书/i.test(rawFirstLine)) return 'TLS 连接失败'
+  if (/内网|非法主机|重定向|禁止访问|地址不合法|地址无效/i.test(rawFirstLine)) return '地址不合法'
+  if (/体积超过上限|安装包体积超限/i.test(rawFirstLine)) return '安装包体积超限'
+  if (/不是\s*zip|下载文件过小|未收到有效响应体|安装包内容无效/i.test(rawFirstLine)) return '安装包内容无效'
+  if (/无效目录|空目录|空响应|无法解析目录\s*JSON|Unexpected token|JSON|plugins 数组|上游返回格式无效/i.test(rawFirstLine)) return '上游返回格式无效'
+  if (/ENOENT|EACCES|EPERM|ENOSPC|EISDIR|本地文件访问失败/i.test(rawFirstLine)) return '本地文件访问失败'
+  if (/商店不存在/i.test(rawFirstLine)) return '商店不存在'
+  if (/在线目录中未找到|缺少安装包地址/i.test(rawFirstLine)) return '在线目录中未找到对应插件'
+  return fallback
+}
+
+export function sanitizeErrorDetails(details, limit = 6) {
+  if (!Array.isArray(details) || !details.length) return undefined
+  const out = []
+  for (const item of details) {
+    if (out.length >= limit) break
+    const raw = String(item || '').trim()
+    if (!raw) continue
+    const firstLine = raw.split(/\r?\n/)[0].trim()
+    // 若符合 "<url>: <reason>" 结构（分隔符为冒号+空白，避免在 user:pass@ 或 :port 处误截断），
+    // URL 去参脱敏 + reason 严格走受控允许列表枚举
+    const m = firstLine.match(/^(https?:\/\/[^\s'"`),;\]}\uff09]+):\s+(.+)$/i)
+    if (m) {
+      out.push(`${sanitizeUrlForError(m[1])}: ${classifyControlledErrorReason(m[2], '网络请求失败')}`)
+      continue
+    }
+    if (/^local:\s*/i.test(firstLine)) {
+      out.push(`local: ${classifyControlledErrorReason(firstLine.replace(/^local:\s*/i, ''), '本地文件访问失败')}`)
+      continue
+    }
+    out.push(classifyControlledErrorReason(firstLine, '网络请求失败'))
+  }
+  return out.length ? out : undefined
 }
 
 /**
@@ -893,22 +950,22 @@ export function formatPluginStoreError(err, fallback = '操作失败') {
   if (code && Object.prototype.hasOwnProperty.call(CONTROLLED_PLUGIN_STORE_ERRORS, code)) {
     return CONTROLLED_PLUGIN_STORE_ERRORS[code]
   }
-  const safeReason = sanitizeStoreErrorMessage(err)
-  if (/^(?:连接超时|连接被拒绝|域名解析失败|连接中断|HTTP \d{3})$/.test(safeReason)) {
+  const safeReason = classifyControlledErrorReason(err, '')
+  if (/^(?:连接超时|连接被拒绝|域名解析失败|连接中断|TLS 连接失败|HTTP [1-5]\d{2})$/.test(safeReason)) {
     return `${fallback}（${safeReason}）`
   }
   return fallback
 }
 
 /**
- * 供服务端错误日志使用的脱敏单行摘要：
- * 仅输出受控错误码与全量脱敏后的单行原因，不输出堆栈、原始异常对象、本机路径或 URL 鉴权参数。
+ * 供服务端错误日志使用的受控单行摘要：
+ * 仅输出受控错误码与允许列表枚举原因，绝不输出堆栈、原始异常对象或任意未分类 err.message。
  */
 export function formatPluginStoreLogSummary(err, defaultCode = 'UNKNOWN_ERROR') {
   const rawCode = String(err?.code || '').trim()
   const safeCode = /^[A-Za-z0-9_-]{1,64}$/.test(rawCode) ? rawCode : defaultCode
-  const safeMsg = sanitizeStoreErrorMessage(err)
-  return `[code=${safeCode}] ${safeMsg}`
+  const safeReason = classifyControlledErrorReason(err, '网络请求失败')
+  return `[code=${safeCode}] ${safeReason}`
 }
 
 function parseSemver(raw) {
@@ -1239,7 +1296,7 @@ async function fetchRemoteCatalogQuick(opts = {}) {
       }
       return data
     } catch (e) {
-      errors.push(`${sanitizeUrlForError(url)}: ${sanitizeStoreErrorMessage(e)}`)
+      errors.push(`${sanitizeUrlForError(url)}: ${classifyControlledErrorReason(e, '网络请求失败')}`)
       throw e
     }
   })
@@ -1271,7 +1328,7 @@ async function fetchSingleStoreCatalog(store, opts = {}) {
     try {
       local = readLocalCatalogFn()
     } catch (e) {
-      errors.push(`local: ${sanitizeStoreErrorMessage(e)}`)
+      errors.push(`local: ${classifyControlledErrorReason(e, '本地文件访问失败')}`)
     }
   }
 
@@ -1349,7 +1406,7 @@ async function fetchSingleStoreCatalog(store, opts = {}) {
     try {
       await assertUrlFn(store.url, '商店地址')
     } catch (e) {
-      const msg = sanitizeStoreErrorMessage(e)
+      const msg = classifyControlledErrorReason(e, '地址不合法')
       return {
         ok: false,
         store,
@@ -1463,7 +1520,7 @@ async function fetchSingleStoreCatalog(store, opts = {}) {
         details: [],
       }
     } catch (e) {
-      errors.push(`${sanitizeUrlForError(url)}: ${sanitizeStoreErrorMessage(e)}`)
+      errors.push(`${sanitizeUrlForError(url)}: ${classifyControlledErrorReason(e, '网络请求失败')}`)
     }
   }
 
@@ -1557,8 +1614,8 @@ async function fetchSingleStoreCatalog(store, opts = {}) {
   }
 
   const firstReason = errors.length
-    ? String(errors[0]).replace(/^https?:\/\/[^:]+:\s*/i, '').trim()
-    : '拉取失败'
+    ? String(errors[0]).replace(/^https?:\/\/\S+?:\s*/i, '').trim()
+    : '网络请求失败'
   return {
     ok: false,
     store,
@@ -1568,7 +1625,7 @@ async function fetchSingleStoreCatalog(store, opts = {}) {
     stale: false,
     localFallback: false,
     refreshed: Boolean(force),
-    error: sanitizeStoreErrorMessage(firstReason),
+    error: classifyControlledErrorReason(firstReason, '网络请求失败'),
     details: sanitizeErrorDetails(errors, 4) || [],
   }
 }
@@ -1960,7 +2017,7 @@ export async function downloadZipToTemp(zipUrl, extraUrls = [], opts = {}) {
     } catch (e) {
       try { fs.unlinkSync(dest) } catch {}
       if (e?.code === 'ZIP_TOO_LARGE') throw e
-      errors.push(`${sanitizeUrlForError(url)}: ${sanitizeStoreErrorMessage(e)}`)
+      errors.push(`${sanitizeUrlForError(url)}: ${classifyControlledErrorReason(e, '网络请求失败')}`)
     }
   }
 

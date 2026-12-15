@@ -408,6 +408,7 @@ const selectedStoreFilter = ref('all')
 const singleStoreCatalogs = ref({})
 const singleStoreLoading = ref(false)
 const singleStoreError = ref('')
+let isUnmounted = false
 let onlineReqSeq = 0
 let singleStoreReqSeq = 0
 const storeBusy = ref(false)
@@ -427,9 +428,12 @@ function onStoreModalKeydown(e) {
 }
 
 async function openStoreModal() {
+  if (isUnmounted) return
   storeModalOpen.value = true
   await reloadStoreInfo()
+  if (isUnmounted) return
   await nextTick()
+  if (isUnmounted) return
   storeModalEl.value?.focus?.()
 }
 
@@ -445,13 +449,14 @@ watch(storeModalOpen, (open) => {
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   onlineReqSeq += 1
   singleStoreReqSeq += 1
   window.removeEventListener('keydown', onStoreModalKeydown)
 })
 
 function applyStoreInfo(info) {
-  if (!info || typeof info !== 'object') return
+  if (isUnmounted || !info || typeof info !== 'object') return
   const list = Array.isArray(info.stores) ? info.stores : []
   storeList.value = list.length
     ? list.map((s) => ({
@@ -576,18 +581,22 @@ function accessOptionsFor(p) {
 }
 
 async function reloadLocal() {
+  if (isUnmounted) return
   loading.value = true
   try {
     const res = await api.plugins.list()
+    if (isUnmounted) return
     catalog.value = res?.data || res
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, '加载本机插件失败')
   } finally {
-    loading.value = false
+    if (!isUnmounted) loading.value = false
   }
 }
 
 async function loadSingleStoreOnline(storeId, force = false) {
+  if (isUnmounted) return
   const sid = String(storeId || '').trim()
   if (!sid || sid === 'all') return
   const seq = ++singleStoreReqSeq
@@ -595,23 +604,24 @@ async function loadSingleStoreOnline(storeId, force = false) {
   singleStoreError.value = ''
   try {
     const res = await api.plugins.online({ storeId: sid, refresh: force })
-    if (seq !== singleStoreReqSeq) return
+    if (isUnmounted || seq !== singleStoreReqSeq) return
     const data = res?.data || res
     singleStoreCatalogs.value = {
       ...singleStoreCatalogs.value,
       [sid]: data,
     }
   } catch (e) {
-    if (seq !== singleStoreReqSeq) return
+    if (isUnmounted || seq !== singleStoreReqSeq) return
     singleStoreError.value = formatUserError(e, '获取该插件源目录失败（请检查源地址或稍后重试）')
   } finally {
-    if (seq === singleStoreReqSeq) {
+    if (!isUnmounted && seq === singleStoreReqSeq) {
       singleStoreLoading.value = false
     }
   }
 }
 
 function selectStoreFilter(sid) {
+  if (isUnmounted) return
   const target = String(sid || 'all')
   selectedStoreFilter.value = target
   singleStoreError.value = ''
@@ -624,6 +634,7 @@ function selectStoreFilter(sid) {
 }
 
 async function reloadOnline(force = false) {
+  if (isUnmounted) return
   const reqSeq = ++onlineReqSeq
   // 聚合刷新清空单源缓存时同步递增单源请求序号，作废所有在途单源请求，防止旧单源响应回落污染视图
   singleStoreReqSeq += 1
@@ -634,20 +645,20 @@ async function reloadOnline(force = false) {
   onlineError.value = ''
   try {
     const res = await api.plugins.online({ refresh: force })
-    if (reqSeq !== onlineReqSeq) return
+    if (isUnmounted || reqSeq !== onlineReqSeq) return
     const data = res?.data || res
     online.value = data
     syncPluginUpdatesFromCatalog(data)
     if (data?.stores || data?.storeUrl) applyStoreInfo(data)
   } catch (e) {
-    if (reqSeq !== onlineReqSeq) return
+    if (isUnmounted || reqSeq !== onlineReqSeq) return
     onlineError.value = formatUserError(e, '获取在线插件列表失败（请检查网络或稍后重试）')
   } finally {
-    if (reqSeq === onlineReqSeq) {
+    if (!isUnmounted && reqSeq === onlineReqSeq) {
       onlineLoading.value = false
     }
   }
-  if (reqSeq !== onlineReqSeq) return
+  if (isUnmounted || reqSeq !== onlineReqSeq) return
   if (
     selectedStoreFilter.value !== 'all'
     && enabledStores.value.some((s) => s.id === selectedStoreFilter.value)
@@ -658,8 +669,10 @@ async function reloadOnline(force = false) {
 }
 
 async function reloadStoreInfo() {
+  if (isUnmounted) return
   try {
     const res = await api.plugins.storeCatalog()
+    if (isUnmounted) return
     applyStoreInfo(res?.data || res)
   } catch {
     /* 目录接口也会带回商店信息 */
@@ -691,9 +704,10 @@ function closeStoreForm() {
 }
 
 async function submitStoreForm() {
-  if (!isAdmin.value || storeBusy.value) return
+  if (isUnmounted || !isAdmin.value || storeBusy.value) return
   const url = String(storeFormUrl.value || '').trim()
   if (!url) return
+  const editing = storeFormMode.value === 'edit'
   storeBusy.value = true
   error.value = ''
   notice.value = ''
@@ -702,10 +716,10 @@ async function submitStoreForm() {
       name: String(storeFormName.value || '').trim(),
       url,
     }
-    const res = storeFormMode.value === 'edit'
+    const res = editing
       ? await api.plugins.updateStoreCatalog(storeFormId.value, payload)
       : await api.plugins.addStoreCatalog(payload)
-    const editing = storeFormMode.value === 'edit'
+    if (isUnmounted) return
     const data = res?.data || res
     applyStoreInfo(data)
     closeStoreForm()
@@ -714,91 +728,108 @@ async function submitStoreForm() {
     notice.value = editing ? `商店已更新${countTip}` : `已添加商店并自动启用${countTip}`
     await reloadOnline(false)
   } catch (e) {
-    error.value = formatUserError(e, storeFormMode.value === 'edit' ? '修改商店失败' : '添加商店失败')
+    if (isUnmounted) return
+    error.value = formatUserError(e, editing ? '修改商店失败' : '添加商店失败')
   } finally {
-    storeBusy.value = false
+    if (!isUnmounted) storeBusy.value = false
   }
 }
 
 async function toggleStoreEnabled(s) {
-  if (!isAdmin.value || !s?.id || s.builtin || storeBusy.value) return
+  if (isUnmounted || !isAdmin.value || !s?.id || s.builtin || storeBusy.value) return
   const nextEnabled = s.enabled === false
   storeBusy.value = true
   error.value = ''
   notice.value = ''
   try {
     const res = await api.plugins.updateStoreCatalog(s.id, { enabled: nextEnabled })
+    if (isUnmounted) return
     applyStoreInfo(res?.data || res)
     notice.value = nextEnabled ? `已启用商店「${s.name || '第三方商店'}」` : `已停用商店「${s.name || '第三方商店'}」`
     await reloadOnline(false)
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, nextEnabled ? '启用商店失败' : '停用商店失败')
   } finally {
-    storeBusy.value = false
+    if (!isUnmounted) storeBusy.value = false
   }
 }
 
 async function removeStore(s) {
-  if (!isAdmin.value || !s?.id || s.builtin || storeBusy.value) return
+  if (isUnmounted || !isAdmin.value || !s?.id || s.builtin || storeBusy.value) return
   if (!confirm(`确定删除商店「${s.name}」？`)) return
+  if (isUnmounted) return
   storeBusy.value = true
   error.value = ''
   notice.value = ''
   try {
     const res = await api.plugins.removeStoreCatalog(s.id)
+    if (isUnmounted) return
     applyStoreInfo(res?.data || res)
     notice.value = `已删除「${s.name}」`
     closeStoreForm()
     await reloadOnline(false)
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, '删除商店失败')
   } finally {
-    storeBusy.value = false
+    if (!isUnmounted) storeBusy.value = false
   }
 }
 
 async function reloadAll() {
+  if (isUnmounted) return
   error.value = ''
   notice.value = ''
   await Promise.all([reloadLocal(), reloadOnline(true), loadPluginUi({ force: true })])
 }
 
 async function applyCatalog(res) {
+  if (isUnmounted) return
   catalog.value = res?.data || res
   await loadPluginUi({ force: true })
 }
 
 async function enable(p) {
+  if (isUnmounted) return
   busyId.value = p.id
   error.value = ''
   notice.value = ''
   try {
     await applyCatalog(await api.plugins.enable(p.id))
+    if (isUnmounted) return
     notice.value = `已启用「${p.name}」`
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, '启用失败')
   } finally {
-    busyId.value = ''
+    if (!isUnmounted) busyId.value = ''
   }
+  if (isUnmounted) return
   reloadOnline(false).catch(() => {})
 }
 
 async function disable(p) {
+  if (isUnmounted) return
   busyId.value = p.id
   error.value = ''
   notice.value = ''
   try {
     await applyCatalog(await api.plugins.disable(p.id))
+    if (isUnmounted) return
     notice.value = `已停用「${p.name}」`
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, '停用失败')
   } finally {
-    busyId.value = ''
+    if (!isUnmounted) busyId.value = ''
   }
+  if (isUnmounted) return
   reloadOnline(false).catch(() => {})
 }
 
 async function changeAccess(p, nextAccess) {
+  if (isUnmounted) return
   const value = String(nextAccess || '').trim()
   if (!value || busyId.value === p.id) return
   busyId.value = p.id
@@ -806,15 +837,17 @@ async function changeAccess(p, nextAccess) {
   notice.value = ''
   try {
     await applyCatalog(await api.plugins.setAccess(p.id, value))
+    if (isUnmounted) return
     const label = value === 'default'
       ? `恢复默认（${accessLabel(p.defaultAccess)}）`
       : accessLabel(value)
     notice.value = `已更新「${p.name}」访问权限：${label}`
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, '更新访问权限失败')
     await reloadLocal().catch(() => {})
   } finally {
-    busyId.value = ''
+    if (!isUnmounted) busyId.value = ''
   }
 }
 
@@ -827,22 +860,28 @@ async function disableLocal(p) {
 }
 
 async function uninstall(p) {
+  if (isUnmounted) return
   if (!confirm(`确定卸载「${p.name}」？预置插件不可卸载。`)) return
+  if (isUnmounted) return
   busyId.value = p.id
   error.value = ''
   notice.value = ''
   try {
     await applyCatalog(await api.plugins.uninstall(p.id))
+    if (isUnmounted) return
     notice.value = `已卸载「${p.name}」`
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, '卸载失败')
   } finally {
-    busyId.value = ''
+    if (!isUnmounted) busyId.value = ''
   }
+  if (isUnmounted) return
   reloadOnline(false).catch(() => {})
 }
 
 async function installOnline(p) {
+  if (isUnmounted) return
   busyId.value = p.id
   error.value = ''
   notice.value = ''
@@ -851,16 +890,20 @@ async function installOnline(p) {
       id: p.id,
       storeId: p.storeId || undefined,
     }))
+    if (isUnmounted) return
     notice.value = p.updateAvailable ? `已更新并启用「${p.name}」` : `已安装并启用「${p.name}」`
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, '在线安装失败')
   } finally {
-    busyId.value = ''
+    if (!isUnmounted) busyId.value = ''
   }
+  if (isUnmounted) return
   reloadOnline(true).catch(() => {})
 }
 
 async function onImport(ev) {
+  if (isUnmounted) return
   const input = ev.target
   const file = input?.files?.[0]
   if (input) input.value = ''
@@ -870,17 +913,21 @@ async function onImport(ev) {
   notice.value = ''
   try {
     await applyCatalog(await api.plugins.importZip(file))
+    if (isUnmounted) return
     notice.value = '插件已导入并启用'
   } catch (e) {
+    if (isUnmounted) return
     error.value = formatUserError(e, '导入失败')
   } finally {
-    busy.value = false
+    if (!isUnmounted) busy.value = false
   }
+  if (isUnmounted) return
   // 目录刷新独立进行，失败/超时不再挡住再次导入
   reloadOnline(false).catch(() => {})
 }
 
 onMounted(async () => {
+  if (isUnmounted) return
   await Promise.all([reloadStoreInfo(), reloadLocal(), reloadOnline(false)])
 })
 </script>
