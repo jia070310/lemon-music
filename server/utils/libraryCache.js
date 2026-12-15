@@ -964,12 +964,73 @@ export function clearAllCachedTracksMemo() {
   invalidateDerivedLibraryCaches({ bumpSeq: true })
 }
 
+function isRealPathWithinRoots(realTarget, realRoots) {
+  if (!realTarget || !Array.isArray(realRoots) || !realRoots.length) return false
+  const a = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget
+  return realRoots.some((rootReal) => {
+    const b = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal
+    const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`
+    return a === b || a.startsWith(prefix)
+  })
+}
+
+function resolveConfiguredMusicRealRootsSync() {
+  const out = []
+  const seen = new Set()
+  for (const raw of getAllMusicScanRoots() || []) {
+    const mapped = mapToContainerPath((raw || '').trim()) || String(raw || '').trim()
+    if (!mapped) continue
+    let real = ''
+    try {
+      real = fs.realpathSync(path.resolve(mapped))
+    } catch {
+      continue
+    }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(real)
+    }
+  }
+  return out
+}
+
+async function resolveConfiguredMusicRealRootsAsync() {
+  const out = []
+  const seen = new Set()
+  for (const raw of getAllMusicScanRoots() || []) {
+    const mapped = mapToContainerPath((raw || '').trim()) || String(raw || '').trim()
+    if (!mapped) continue
+    let real = ''
+    try {
+      real = await fs.promises.realpath(path.resolve(mapped))
+    } catch {
+      continue
+    }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(real)
+    }
+  }
+  return out
+}
+
 export function buildDiskIndex(dirs) {
   const map = new Map()
+  const allowedRealRoots = resolveConfiguredMusicRealRootsSync()
+  if (!allowedRealRoots.length) return map
   for (const dir of dirs) {
     if (!isUnderConfiguredMusicDir(dir)) continue
     if (!fs.existsSync(dir)) continue
-    const paths = listAudioFiles(dir)
+    let dirReal = ''
+    try {
+      dirReal = fs.realpathSync(path.resolve(dir))
+    } catch {
+      continue
+    }
+    if (!isRealPathWithinRoots(dirReal, allowedRealRoots)) continue
+    const paths = listAudioFiles(dir, { allowedRealRoots })
     for (const fp of paths) {
       const key = normalizePathKey(fp)
       try {
@@ -989,10 +1050,19 @@ export function buildDiskIndex(dirs) {
 /** 与 buildDiskIndex 等价，stat 按小批同步 + 批间让出事件循环（#60） */
 export async function buildDiskIndexAsync(dirs) {
   const map = new Map()
+  const allowedRealRoots = await resolveConfiguredMusicRealRootsAsync()
+  if (!allowedRealRoots.length) return map
   for (const dir of dirs) {
     if (!isUnderConfiguredMusicDir(dir)) continue
     if (!fs.existsSync(dir)) continue
-    const paths = await listAudioFilesAsync(dir)
+    let dirReal = ''
+    try {
+      dirReal = await fs.promises.realpath(path.resolve(dir))
+    } catch {
+      continue
+    }
+    if (!isRealPathWithinRoots(dirReal, allowedRealRoots)) continue
+    const paths = await listAudioFilesAsync(dir, { allowedRealRoots })
     for (let i = 0; i < paths.length; i += STAT_BATCH) {
       const end = Math.min(i + STAT_BATCH, paths.length)
       for (let j = i; j < end; j++) {

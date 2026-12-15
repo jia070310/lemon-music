@@ -52,9 +52,12 @@ const {
   removeCachePaths,
   clearAllCachedTracksMemo,
   getAllCachedTracks,
+  buildDiskIndex,
+  buildDiskIndexAsync,
 } = await import('./libraryCache.js')
 const {
   addMusicPath,
+  removeMusicPath,
   setPathsAccessPolicy,
   addPersonalMusicPath,
   removePersonalMusicPath,
@@ -911,5 +914,97 @@ test('9. [LH-PERF-R1-P2-2] buildDirSqlFilter / prefixUpperBound 全边界与多�
       "UPDATE library_index SET title = '晴天', artist = '周杰伦' WHERE file_path = ?",
     ).run(realFiles.early)
     db2.close()
+  }
+})
+
+test('10. [R2 P1] buildDiskIndex / buildDiskIndexAsync / organize(scope=dir) realpath 边界防护与合法软链库根兼容', async () => {
+  const outsideR2 = path.join(tmpRoot, 'r2-outside')
+  const outsideSong = path.join(outsideR2, 'secret-outside.flac')
+  const evilLink = path.join(musicRoot, 'r2-evil-link')
+  const legitDir = path.join(musicRoot, 'r2-legit-dir')
+  const legitSong = path.join(legitDir, 'legit-ok.flac')
+  const nestedEvilLink = path.join(legitDir, 'nested-evil')
+  const organizeTarget = path.join(musicRoot, 'r2-organize-target')
+  const realNasStorage = path.join(tmpRoot, 'r2-nas-real-storage')
+  const nasTrack = path.join(realNasStorage, 'album', 'nas-track.flac')
+  const nasEvilLink = path.join(realNasStorage, 'nas-evil-escape')
+  const symlinkMusicRoot = path.join(tmpRoot, 'r2-nas-music-link')
+
+  fs.mkdirSync(outsideR2, { recursive: true })
+  fs.mkdirSync(legitDir, { recursive: true })
+  fs.mkdirSync(organizeTarget, { recursive: true })
+  fs.mkdirSync(path.dirname(nasTrack), { recursive: true })
+  fs.writeFileSync(outsideSong, Buffer.from('fLaC' + 'x'.repeat(64)))
+  fs.writeFileSync(legitSong, Buffer.from('fLaC' + 'y'.repeat(64)))
+  fs.writeFileSync(nasTrack, Buffer.from('fLaC' + 'z'.repeat(64)))
+  fs.symlinkSync(outsideR2, evilLink)
+  fs.symlinkSync(outsideR2, nestedEvilLink)
+  fs.symlinkSync(realNasStorage, symlinkMusicRoot)
+  fs.symlinkSync(outsideR2, nasEvilLink)
+
+  try {
+    // 10.1 库内子目录 symlink 指向库外目录：buildDiskIndex / buildDiskIndexAsync 均拒绝索引库外文件（返回 0 条）
+    const syncEvilMap = buildDiskIndex([evilLink])
+    assert.equal(syncEvilMap.size, 0, 'buildDiskIndex 必须拒绝指向库外的子目录 symlink')
+    const asyncEvilMap = await buildDiskIndexAsync([evilLink])
+    assert.equal(asyncEvilMap.size, 0, 'buildDiskIndexAsync 必须拒绝指向库外的子目录 symlink')
+
+    // 扫描合法父目录时，嵌套的库外 symlink 也必须被跳过，仅索引合法库内文件
+    const syncLegitMap = buildDiskIndex([legitDir])
+    assert.equal(syncLegitMap.size, 1, 'buildDiskIndex 扫描含嵌套越界 symlink 的父目录时仅能索引合法文件')
+    assert.equal([...syncLegitMap.values()][0].filePath, legitSong)
+    const asyncLegitMap = await buildDiskIndexAsync([legitDir])
+    assert.equal(asyncLegitMap.size, 1, 'buildDiskIndexAsync 扫描含嵌套越界 symlink 的父目录时仅能索引合法文件')
+    assert.equal([...asyncLegitMap.values()][0].filePath, legitSong)
+
+    // 10.2 POST /api/library/organize (scope='dir') 拒绝指向库外的子目录 symlink（HTTP 400 且不触碰库外文件）
+    const orgEvilRes = await reqJson(baseUrl, '/api/library/organize', {
+      method: 'POST',
+      body: {
+        targetDir: organizeTarget,
+        scope: 'dir',
+        dir: evilLink,
+      },
+    })
+    assert.equal(orgEvilRes.status, 400, `organize(scope=dir) 遇到越界 symlink 应返回 400，实际 ${orgEvilRes.status}`)
+    assert.match(String(orgEvilRes.json.error || ''), /真实路径超出/)
+    assert.equal(fs.existsSync(outsideSong), true, '库外文件不得被移动或删除')
+    assert.deepEqual(fs.readdirSync(organizeTarget), [], '目标目录不应出现任何库外文件')
+
+    // 传入合法父目录但内部含越界 symlink：仅整理合法库内文件，不触碰库外文件
+    const orgLegitRes = await reqJson(baseUrl, '/api/library/organize', {
+      method: 'POST',
+      body: {
+        targetDir: organizeTarget,
+        scope: 'dir',
+        dir: legitDir,
+      },
+    })
+    assert.equal(orgLegitRes.status, 200)
+    assert.equal(orgLegitRes.json.data?.moved, 1, '应仅整理 1 首合法库内文件')
+    assert.equal(fs.existsSync(outsideSong), true, '库外文件不得被嵌套 symlink 拖入整理')
+
+    // 10.3 合法软链音乐库根（配置根本身为 symlink）：buildDiskIndex / buildDiskIndexAsync 均正常扫描入库，且内部越界软链仍被跳过
+    addMusicPath(symlinkMusicRoot)
+    const syncNasMap = buildDiskIndex([symlinkMusicRoot])
+    assert.equal(syncNasMap.size, 1, '合法软链音乐库根下 buildDiskIndex 应正常扫描合法音频且跳过内部越界 symlink')
+    assert.ok(
+      [...syncNasMap.values()][0].filePath.endsWith(path.join('album', 'nas-track.flac')),
+      '应命中合法软链库根内歌曲',
+    )
+    const asyncNasMap = await buildDiskIndexAsync([symlinkMusicRoot])
+    assert.equal(asyncNasMap.size, 1, '合法软链音乐库根下 buildDiskIndexAsync 应正常扫描合法音频且跳过内部越界 symlink')
+    assert.ok(
+      [...asyncNasMap.values()][0].filePath.endsWith(path.join('album', 'nas-track.flac')),
+      'async 应命中合法软链库根内歌曲',
+    )
+  } finally {
+    try { removeMusicPath(symlinkMusicRoot) } catch {}
+    for (const p of [evilLink, nestedEvilLink, nasEvilLink, symlinkMusicRoot]) {
+      try { fs.unlinkSync(p) } catch {}
+    }
+    for (const p of [outsideR2, legitDir, organizeTarget, realNasStorage]) {
+      try { fs.rmSync(p, { recursive: true, force: true }) } catch {}
+    }
   }
 })

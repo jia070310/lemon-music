@@ -826,21 +826,24 @@ libraryRouter.post('/scan-small-files', (req, res) => {
     // 下载目录可能尚未入索引：补扫小文件
     try {
       const dl = getDownloadSavePath(req.user?.id)
-      if (dl && fs.existsSync(dl)) {
-        for (const fp of listAudioFiles(dl)) {
-          const resolved = path.resolve(fp)
-          if (byPath.has(resolved)) continue
-          const size = fileSizeOrZero(resolved)
-          if (size <= 0 || size > maxBytes) continue
-          byPath.set(resolved, {
-            filePath: resolved,
-            fileName: path.basename(resolved),
-            title: '',
-            artist: '',
-            album: '',
-            duration: 0,
-            size,
-          })
+      if (dl && fs.existsSync(dl) && fs.statSync(dl).isDirectory()) {
+        const dlRealRoots = resolveRealRootsSync([dl])
+        if (dlRealRoots.length) {
+          for (const fp of listAudioFiles(dl, { allowedRealRoots: dlRealRoots })) {
+            const resolved = path.resolve(fp)
+            if (byPath.has(resolved)) continue
+            const size = fileSizeOrZero(resolved)
+            if (size <= 0 || size > maxBytes) continue
+            byPath.set(resolved, {
+              filePath: resolved,
+              fileName: path.basename(resolved),
+              title: '',
+              artist: '',
+              album: '',
+              duration: 0,
+              size,
+            })
+          }
         }
       }
     } catch {}
@@ -1073,6 +1076,36 @@ libraryRouter.post('/delete-files', (req, res) => {
     res.status(500).json({ error: e.message })
   }
 })
+
+function resolveRealRootsSync(roots) {
+  const out = []
+  const seen = new Set()
+  for (const root of roots || []) {
+    if (!root || typeof root !== 'string' || !root.trim()) continue
+    let real = ''
+    try {
+      real = fs.realpathSync(path.resolve(root.trim()))
+    } catch {
+      continue
+    }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(real)
+    }
+  }
+  return out
+}
+
+function isRealPathUnderRoots(realTarget, realRoots) {
+  if (!realTarget || !Array.isArray(realRoots) || !realRoots.length) return false
+  const a = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget
+  return realRoots.some((rootReal) => {
+    const b = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal
+    const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`
+    return a === b || a.startsWith(prefix)
+  })
+}
 
 function collectFakeFlacScanRoots(userId = null) {
   const roots = []
@@ -1731,13 +1764,28 @@ function resolveOrganizeFiles(body = {}, userId = null) {
   if (mode === 'dir') {
     const dir = String(body.dir || body.dirPath || '').trim()
     if (!dir) throw new Error('请选择要整理的文件夹')
-    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    const resolvedDir = path.resolve(dir)
+    if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
       throw new Error(`文件夹不存在：${dir}`)
     }
-    if (!isPathUnderMusicDirs(dir, userDirs) && !isAllowedMediaPath(dir, { userId, allowMissing: true })) {
+    if (!isPathUnderMusicDirs(resolvedDir, userDirs) && !isAllowedMediaPath(resolvedDir, { userId, allowMissing: true })) {
       throw new Error('该文件夹不在你的音乐库路径内')
     }
-    return listAudioFiles(dir) // 递归列出该目录下全部音频
+    const allowedRealRoots = resolveRealRootsSync(collectFakeFlacScanRoots(userId))
+    let dirReal = ''
+    try {
+      dirReal = fs.realpathSync(resolvedDir)
+    } catch {
+      const err = new Error(`文件夹不存在：${dir}`)
+      err.statusCode = 400
+      throw err
+    }
+    if (!isRealPathUnderRoots(dirReal, allowedRealRoots)) {
+      const err = new Error('该文件夹真实路径超出允许的音乐库或下载目录范围')
+      err.statusCode = 400
+      throw err
+    }
+    return listAudioFiles(resolvedDir, { allowedRealRoots }) // 递归列出该目录下全部音频
   }
 
   // all / 默认：当前用户生效音乐库
@@ -1908,6 +1956,6 @@ libraryRouter.post('/organize', async (req, res) => {
       },
     })
   } catch (e) {
-    res.status(500).json({ error: e.message })
+    res.status(Number(e?.statusCode) || 500).json({ error: e.message })
   }
 })
