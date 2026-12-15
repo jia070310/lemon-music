@@ -21,6 +21,8 @@ const {
   compareSemver,
   downloadZipToTemp,
   fetchOnlinePluginCatalog,
+  formatPluginStoreError,
+  formatPluginStoreLogSummary,
   getOnlineCatalogWithLocal,
   getPluginStoreCatalogInfo,
   installPluginFromOnline,
@@ -1011,5 +1013,276 @@ test('LH-56-R1-P2-2: 下载失败 details 与路由响应全面脱敏（剥离 q
     assert.equal(cleanDetails[0].includes('/root/app.js'), false)
   } finally {
     await closeServer(errSrv)
+  }
+})
+
+test('LH-56-R2-P2-1: 旧版单地址配置在 IMMEDIATE 事务内原子迁移且不覆盖既有新配置', async () => {
+  resetStoreSettings()
+  const db = getDB()
+  const legacyUrl = 'https://legacy-r2.example.com/catalog.json'
+  const existingUrl = 'https://existing-r2.example.com/catalog.json'
+
+  // 1. 仅存在旧键时：事务内自动迁移并删除旧键
+  db.prepare("INSERT INTO settings (key, value) VALUES ('plugins.storeCatalogUrl', ?)").run(legacyUrl)
+  const info1 = getPluginStoreCatalogInfo()
+  assert.equal(info1.stores.length, 2)
+  assert.equal(info1.stores[1].url, legacyUrl)
+  assert.equal(
+    db.prepare("SELECT value FROM settings WHERE key = 'plugins.storeCatalogUrl'").get(),
+    undefined,
+    '旧配置键应在事务内迁移后被删除',
+  )
+  assert.ok(
+    db.prepare("SELECT value FROM settings WHERE key = 'plugins.storeCatalogs'").get()?.value,
+    '新配置键应原子落盘',
+  )
+
+  // 2. 模拟新旧双键并存（例如多进程并发迁移已被另一进程先写入）：不得用旧键覆盖新配置
+  resetStoreSettings()
+  db.prepare("INSERT INTO settings (key, value) VALUES ('plugins.storeCatalogUrl', ?)").run(legacyUrl)
+  db.prepare("INSERT INTO settings (key, value) VALUES ('plugins.storeCatalogs', ?)").run(JSON.stringify({
+    activeId: 's_existing',
+    stores: [{ id: 's_existing', name: '已存在源', url: existingUrl, enabled: true }],
+  }))
+  const info2 = getPluginStoreCatalogInfo()
+  assert.equal(info2.stores.length, 2)
+  assert.equal(info2.stores[1].id, 's_existing')
+  assert.equal(info2.stores[1].url, existingUrl, '不得用旧键覆盖已存在的 plugins.storeCatalogs')
+
+  // 3. 首次直接走写事务 addPluginStoreCatalog 时，应先在事务内原子迁移旧键再追加新源（不丢旧源）
+  resetStoreSettings()
+  db.prepare("INSERT INTO settings (key, value) VALUES ('plugins.storeCatalogUrl', ?)").run(legacyUrl)
+  const addedUrl = 'https://added-r2.example.com/catalog.json'
+  await addPluginStoreCatalog({ name: '新源', url: addedUrl }, {
+    assertUrlFn: allowAnyHttpUrl,
+    fetchJsonFn: async () => ({ version: 1, plugins: [] }),
+  })
+  const info3 = getPluginStoreCatalogInfo()
+  assert.equal(info3.stores.length, 3, '旧源与新添加源应全部保留')
+  assert.ok(info3.stores.some((s) => s.url === legacyUrl))
+  assert.ok(info3.stores.some((s) => s.url === addedUrl))
+  assert.equal(
+    db.prepare("SELECT value FROM settings WHERE key = 'plugins.storeCatalogUrl'").get(),
+    undefined,
+    '写事务触发迁移后旧键应被清理',
+  )
+})
+
+test('LH-56-R2-P2-2: 聚合排队等待并发槽位期间发生改址/删源/全局失效后，旧快照不得回填缓存', async () => {
+  resetStoreSettings()
+  const urls = Array.from({ length: 5 }, (_, i) => `https://queue-s${i + 1}.example.com/catalog.json`)
+  const ids = []
+  for (let i = 0; i < urls.length; i += 1) {
+    const r = await addPluginStoreCatalog({ name: `队列源${i + 1}`, url: urls[i] }, {
+      assertUrlFn: allowAnyHttpUrl,
+      fetchJsonFn: async () => ({
+        version: 1,
+        updatedAt: '2026-07-01T00:00:00Z',
+        plugins: [{ id: `q.p${i + 1}`, name: `P${i + 1}`, version: '1.0.0', zipUrl: `https://queue-s${i + 1}.example.com/p${i + 1}.zip` }],
+      }),
+    })
+    ids.push(r.addedStoreId)
+  }
+  clearOnlineCatalogCache()
+
+  const id4 = ids[3] // 第 5 个启用源（官方 + s1..s3 占满 4 个并发槽位，s4/s5 真实排队等待）
+  const id5 = ids[4] // 第 6 个启用源
+  const url4Old = urls[3]
+  const url4New = 'https://queue-s4-new.example.com/catalog.json'
+  const url5 = urls[4]
+
+  // 子场景 A + B：排队期间 S4 改址、S5 被删除，释放并发槽位后旧快照跑完旧 URL 不得污染新缓存或复活已删源缓存
+  let releaseFrontGate = null
+  const frontGate = new Promise((resolve) => { releaseFrontGate = resolve })
+  const startedUrls = new Set()
+  let notifyFourStarted = null
+  const fourStarted = new Promise((resolve) => { notifyFourStarted = resolve })
+
+  const queuedAggPromise = fetchOnlinePluginCatalog({
+    force: true,
+    assertUrlFn: allowAnyHttpUrl,
+    readLocalCatalogFn: () => null,
+    fetchJsonFn: async (url) => {
+      const clean = stripCacheBust(url)
+      startedUrls.add(clean)
+      // 前 4 个源（官方 + s1 + s2 + s3）占满 MAX_STORE_FETCH_CONCURRENCY=4 槽位并阻塞
+      if (clean === DEFAULT_STORE_CATALOG_URL || clean.includes('raw.githubusercontent') || clean.includes('github') || clean.includes('jsdelivr') || urls.slice(0, 3).includes(clean)) {
+        const activeFrontCount = urls.slice(0, 3).filter((u) => startedUrls.has(u)).length
+        if (activeFrontCount >= 3) notifyFourStarted?.()
+        await frontGate
+        return { version: 1, updatedAt: '2026-07-01T00:00:00Z', plugins: [{ id: 'front.p', name: 'Front', version: '1.0.0', zipUrl: 'https://front.example.com/p.zip' }] }
+      }
+      if (clean === url4Old) {
+        return { version: 1, updatedAt: '2026-07-01T00:00:00Z', plugins: [{ id: 'q.p4', name: 'OldS4', version: '1.0.0', zipUrl: 'https://queue-s4.example.com/p4-old.zip' }] }
+      }
+      if (clean === url5) {
+        return { version: 1, updatedAt: '2026-07-01T00:00:00Z', plugins: [{ id: 'q.p5', name: 'DeletedS5', version: '1.0.0', zipUrl: 'https://queue-s5.example.com/p5.zip' }] }
+      }
+      throw new Error(`unexpected url ${clean}`)
+    },
+  })
+
+  await fourStarted
+  // 此时 S4 与 S5 仍在排队，尚未发起任何网络请求
+  assert.equal(startedUrls.has(url4Old), false, 'S4 应仍在并发排队中尚未启动')
+  assert.equal(startedUrls.has(url5), false, 'S5 应仍在并发排队中尚未启动')
+
+  // 排队期间：修改 S4 地址到新 URL（预热 v2.0.0），并删除 S5
+  await updatePluginStoreCatalog(id4, { url: url4New }, {
+    assertUrlFn: allowAnyHttpUrl,
+    fetchJsonFn: async () => ({
+      version: 1,
+      updatedAt: '2026-07-02T00:00:00Z',
+      plugins: [{ id: 'q.p4', name: 'NewS4', version: '2.0.0', zipUrl: 'https://queue-s4-new.example.com/p4-new.zip' }],
+    }),
+  })
+  removePluginStoreCatalog(id5)
+
+  // 放行前 4 个源，让排队的旧快照 S4(old) 和 S5(deleted) 执行完
+  releaseFrontGate()
+  await queuedAggPromise
+
+  // 断言 1：S4 缓存未被旧快照(1.0.0 / url4Old) 覆盖，仍保持新地址的 2.0.0
+  let s4ReFetched = 0
+  const s4After = await fetchOnlinePluginCatalog({
+    storeId: id4,
+    force: false,
+    assertUrlFn: allowAnyHttpUrl,
+    fetchJsonFn: async () => {
+      s4ReFetched += 1
+      return { version: 1, plugins: [] }
+    },
+  })
+  assert.equal(s4ReFetched, 0, 'S4 新地址预热缓存应保持完整，未被旧快照破坏')
+  assert.equal(s4After.plugins[0]?.version, '2.0.0', 'S4 应返回新地址 2.0.0，绝非排队旧快照 1.0.0')
+
+  // 断言 2：磁盘缓存中绝不出现已删除的 S5 分桶
+  const cacheFile = path.join(getAppCacheSubdir('plugin-store'), 'online-catalog-cache.json')
+  const diskData = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))
+  assert.equal(Object.prototype.hasOwnProperty.call(diskData.buckets || {}, id5), false, '已删除源的排队旧快照绝不得回填磁盘缓存')
+  assert.equal(diskData.buckets?.[id4]?.storeUrl, url4New, 'S4 磁盘缓存 URL 应保持最新地址')
+
+  // 子场景 C：排队期间触发全局失效 clearOnlineCatalogCache()，排队旧快照完成后不得回填缓存
+  clearOnlineCatalogCache()
+  let releaseGate2 = null
+  const gate2 = new Promise((resolve) => { releaseGate2 = resolve })
+  const started2 = new Set()
+  let notifyGate2 = null
+  const ready2 = new Promise((resolve) => { notifyGate2 = resolve })
+
+  const globalInvPromise = fetchOnlinePluginCatalog({
+    force: true,
+    assertUrlFn: allowAnyHttpUrl,
+    readLocalCatalogFn: () => null,
+    fetchJsonFn: async (url) => {
+      const clean = stripCacheBust(url)
+      started2.add(clean)
+      if (urls.slice(0, 3).includes(clean)) {
+        if (urls.slice(0, 3).every((u) => started2.has(u))) notifyGate2?.()
+        await gate2
+      }
+      if (clean === url4New) {
+        return { version: 1, updatedAt: '2026-07-03T00:00:00Z', plugins: [{ id: 'q.p4', name: 'StaleGlobal', version: '2.0.0', zipUrl: 'https://queue-s4-new.example.com/p4-v2.zip' }] }
+      }
+      return { version: 1, updatedAt: '2026-07-03T00:00:00Z', plugins: [{ id: 'front.p', name: 'Front', version: '1.0.0', zipUrl: 'https://front.example.com/p.zip' }] }
+    },
+  })
+
+  await ready2
+  assert.equal(started2.has(url4New), false, 'S4 在第二轮也应处于排队状态')
+  // 排队期间触发全局缓存失效
+  clearOnlineCatalogCache()
+  releaseGate2()
+  await globalInvPromise
+
+  // 断言：因排队期间全局代次已递增，S4 旧快照结果不得写入缓存，下一次非强制拉取必须重新拉远端
+  let s4FreshFetch = 0
+  const s4Fresh = await fetchOnlinePluginCatalog({
+    storeId: id4,
+    force: false,
+    assertUrlFn: allowAnyHttpUrl,
+    fetchJsonFn: async () => {
+      s4FreshFetch += 1
+      return { version: 1, updatedAt: '2026-07-04T00:00:00Z', plugins: [{ id: 'q.p4', name: 'FreshAfterGlobalInv', version: '3.0.0', zipUrl: 'https://queue-s4-new.example.com/p4-v3.zip' }] }
+    },
+  })
+  assert.equal(s4FreshFetch, 1, '全局失效后排队旧快照不得回填缓存，应重新拉取最新数据')
+  assert.equal(s4Fresh.plugins[0]?.version, '3.0.0')
+})
+
+test('LH-56-R2-P2-3: 通用本机路径脱敏、受控错误文案与 install-online 日志零泄露', async () => {
+  // 1. 通用路径过滤：覆盖任意非固定前缀 Unix 路径、Windows 盘符（正反斜杠）、UNC、file:// 与 query token
+  const unixCustom = sanitizeStoreErrorMessage(new Error('ENOENT: open \'/vol1/1000/music/secret.db\' and /app/config/keys.json and /secret.env failed'))
+  assert.equal(unixCustom.includes('/vol1/1000'), false, '应脱敏非固定前缀 Unix 路径 /vol1/...')
+  assert.equal(unixCustom.includes('/app/config'), false, '应脱敏非固定前缀 Unix 路径 /app/...')
+  assert.equal(unixCustom.includes('/secret.env'), false, '应脱敏根级文件绝对路径')
+
+  const winPaths = sanitizeStoreErrorMessage(new Error('read C:\\Users\\Admin\\AppData\\Local\\secret.zip and D:/workspace/keys/token.json and \\\\nas01\\share\\priv.zip'))
+  assert.equal(winPaths.includes('C:\\Users'), false, '应脱敏 Windows 反斜杠路径')
+  assert.equal(winPaths.includes('D:/workspace'), false, '应脱敏 Windows 正斜杠路径')
+  assert.equal(winPaths.includes('\\\\nas01'), false, '应脱敏 Windows UNC 路径')
+
+  const fileUrl = sanitizeStoreErrorMessage(new Error('failed loading file:///custom_vol/secret/pkg.zip?token=FILE_SECRET_123'))
+  assert.equal(fileUrl.includes('file://'), false, '应脱敏 file:// URL')
+  assert.equal(fileUrl.includes('FILE_SECRET_123'), false, '应脱敏 file:// 中的 query token')
+  assert.equal(fileUrl.includes('/custom_vol/'), false, '应脱敏 file:// 中的本机路径')
+
+  // 正常中文斜杠短语与脱敏后 http(s) URL 不应被误伤
+  const safeNormal = sanitizeStoreErrorMessage('网络/代理异常 https://cdn.example.com/a/b/pkg.zip?token=URL_SECRET_777')
+  assert.equal(safeNormal.includes('网络/代理异常'), true, '不应误伤正常中文斜杠短语')
+  assert.equal(safeNormal.includes('https://cdn.example.com/a/b/pkg.zip'), true, '应保留已去参的 http(s) 定位 URL')
+  assert.equal(safeNormal.includes('URL_SECRET_777'), false, '应剥离 http(s) URL 的 query token')
+
+  // 2. 受控错误格式化函数：未知异常不得透传原始路径/英文/堆栈
+  const rawBoom = new Error('SQLITE_CANTOPEN: /vol1/1000/lemon/db.sqlite?token=DB_TOK_999\n    at open (/custom-app/server/db.js:42:5)')
+  const userMsg = formatPluginStoreError(rawBoom, '在线安装失败')
+  assert.equal(userMsg, '在线安装失败', '未知底层错误应统一回落受控文案，绝不透传原始路径或英文')
+  assert.equal(formatPluginStoreError(Object.assign(new Error('raw leak /vol1/a/b'), { code: 'PLUGIN_ID_MISMATCH' }), '在线安装失败'), '下载的插件包标识与所选插件不一致，已拒绝安装')
+
+  const logLine = formatPluginStoreLogSummary(rawBoom, 'INSTALL_ONLINE_FAILED')
+  assert.equal(logLine.includes('\n'), false, '日志摘要应为单行，不含堆栈换行')
+  assert.equal(logLine.includes('/vol1/1000'), false, '日志摘要不得包含本机路径')
+  assert.equal(logLine.includes('/custom-app/'), false, '日志摘要不得包含堆栈路径')
+  assert.equal(logLine.includes('DB_TOK_999'), false, '日志摘要不得包含 token 参数')
+  assert.equal(logLine.startsWith('[code=INSTALL_ONLINE_FAILED]'), true)
+
+  // 3. Express 路由 /api/plugins/install-online 真实日志与 HTTP 响应脱敏验真
+  const app = express()
+  app.use(express.json())
+  app.use((req, _res, next) => {
+    req.user = { id: 1, role: 'admin', username: 'admin' }
+    next()
+  })
+  app.use('/api/plugins', pluginsRouter)
+  const apiSrv = http.createServer(app)
+  const apiBase = await listenServer(apiSrv)
+
+  const capturedLogs = []
+  const origConsoleError = console.error
+  console.error = (...args) => {
+    capturedLogs.push(args.map((a) => String(a)).join(' '))
+  }
+  try {
+    const r = await fetch(`${apiBase}/api/plugins/install-online`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        zipUrl: 'http://127.0.0.1:9999/vol1/secret/evil.zip?token=ROUTE_LEAK_TOKEN_999&sig=SIG_SECRET_888',
+      }),
+    })
+    assert.equal(r.status, 400)
+    const body = await r.json()
+    const respText = JSON.stringify(body)
+    const logText = capturedLogs.join('\n')
+    assert.equal(respText.includes('ROUTE_LEAK_TOKEN_999'), false, 'HTTP 响应严禁泄露 token')
+    assert.equal(respText.includes('SIG_SECRET_888'), false, 'HTTP 响应严禁泄露 sig')
+    assert.equal(respText.includes('127.0.0.1'), false, '受控 HTTP 错误文案不应泄露内网 IP 原文')
+    assert.ok(capturedLogs.length >= 1, '应记录受控脱敏日志')
+    assert.equal(logText.includes('ROUTE_LEAK_TOKEN_999'), false, '服务端日志严禁泄露 URL token')
+    assert.equal(logText.includes('SIG_SECRET_888'), false, '服务端日志严禁泄露 URL sig')
+    assert.equal(logText.includes('\n    at '), false, '服务端日志严禁输出原始堆栈')
+  } finally {
+    console.error = origConsoleError
+    await closeServer(apiSrv)
   }
 })

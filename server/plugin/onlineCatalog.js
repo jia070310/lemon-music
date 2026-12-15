@@ -343,10 +343,61 @@ function writeStoreStateRecord({ activeId, customs }) {
   writeSetting(STORE_LIST_SETTING_KEY, JSON.stringify(payload))
 }
 
+function buildStoreState({ activeId = OFFICIAL_STORE_ID, customs = [] } = {}) {
+  const official = officialStoreEntry()
+  const list = Array.isArray(customs) ? customs.map(withStoreFlags) : []
+  const stores = [withStoreFlags(official), ...list]
+  const active = stores.find((s) => s.id === activeId) || stores[0]
+  return { activeId: active.id, stores, customs: list }
+}
+
+function parseStoreStateFromRaw(rawList) {
+  let activeId = OFFICIAL_STORE_ID
+  let customs = []
+  try {
+    const parsed = JSON.parse(rawList)
+    const list = Array.isArray(parsed?.stores) ? parsed.stores : []
+    customs = list.map(sanitizeCustomStore).filter(Boolean)
+    const want = String(parsed?.activeId || '').trim()
+    if (want === OFFICIAL_STORE_ID || customs.some((s) => s.id === want)) activeId = want
+  } catch {
+    /* ignore */
+  }
+  return buildStoreState({ activeId, customs })
+}
+
+/**
+ * 必须在 SQLite IMMEDIATE 写事务内调用：
+ * 重读新旧双键（plugins.storeCatalogs / plugins.storeCatalogUrl），仅在目标键仍缺失时原子迁移写入并清理旧键，
+ * 避免多进程共享 SQLite 时发生旧快照覆盖窗口。
+ */
+function readStoreStateInTx() {
+  const rawList = readSetting(STORE_LIST_SETTING_KEY)
+  if (rawList) {
+    return parseStoreStateFromRaw(rawList)
+  }
+  const legacy = normalizeStoreCatalogUrl(readSetting(STORE_URL_LEGACY_KEY))
+  if (legacy && legacy !== DEFAULT_STORE_CATALOG_URL) {
+    const migrated = withStoreFlags({
+      id: newStoreId(),
+      name: '第三方商店',
+      url: legacy,
+      builtin: false,
+      enabled: true,
+    })
+    const customs = [migrated]
+    const activeId = migrated.id
+    writeStoreStateRecord({ activeId, customs })
+    deleteSetting(STORE_URL_LEGACY_KEY)
+    return buildStoreState({ activeId, customs })
+  }
+  return buildStoreState()
+}
+
 function runStoreMutation(mutator) {
   const db = getDB()
   const tx = db.transaction(() => {
-    const state = readStoreState()
+    const state = readStoreStateInTx()
     const result = mutator(state)
     if (result && result.write) {
       writeStoreStateRecord({
@@ -368,50 +419,31 @@ function runStoreMutation(mutator) {
 }
 
 function readStoreState() {
-  const official = officialStoreEntry()
-  let activeId = OFFICIAL_STORE_ID
-  let customs = []
-
   const rawList = readSetting(STORE_LIST_SETTING_KEY)
   if (rawList) {
+    return parseStoreStateFromRaw(rawList)
+  }
+  // 兼容旧版单地址配置（迁移默认 enabled: true）：
+  // 仅当检测到待迁移旧键时才开启 IMMEDIATE 事务，并在事务内重读新旧双键后再原子写入。
+  const legacyHint = normalizeStoreCatalogUrl(readSetting(STORE_URL_LEGACY_KEY))
+  if (legacyHint && legacyHint !== DEFAULT_STORE_CATALOG_URL) {
     try {
-      const parsed = JSON.parse(rawList)
-      const list = Array.isArray(parsed?.stores) ? parsed.stores : []
-      customs = list.map(sanitizeCustomStore).filter(Boolean)
-      const want = String(parsed?.activeId || '').trim()
-      if (want === OFFICIAL_STORE_ID || customs.some((s) => s.id === want)) activeId = want
+      const db = getDB()
+      const migrateTx = db.transaction(() => readStoreStateInTx())
+      return typeof migrateTx.immediate === 'function' ? migrateTx.immediate() : migrateTx()
     } catch {
-      /* ignore */
-    }
-  } else {
-    // 兼容旧版单地址配置（迁移默认 enabled: true）
-    const legacy = normalizeStoreCatalogUrl(readSetting(STORE_URL_LEGACY_KEY))
-    if (legacy && legacy !== DEFAULT_STORE_CATALOG_URL) {
+      /* db 未就绪时仅内存迁移 */
       const migrated = withStoreFlags({
         id: newStoreId(),
         name: '第三方商店',
-        url: legacy,
+        url: legacyHint,
         builtin: false,
         enabled: true,
       })
-      customs = [migrated]
-      activeId = migrated.id
-      try {
-        const db = getDB()
-        const migrateTx = db.transaction(() => {
-          writeStoreStateRecord({ activeId, customs })
-          deleteSetting(STORE_URL_LEGACY_KEY)
-        })
-        migrateTx()
-      } catch {
-        /* db 未就绪时仅内存迁移 */
-      }
+      return buildStoreState({ activeId: migrated.id, customs: [migrated] })
     }
   }
-
-  const stores = [withStoreFlags(official), ...customs.map(withStoreFlags)]
-  const active = stores.find((s) => s.id === activeId) || stores[0]
-  return { activeId: active.id, stores, customs }
+  return buildStoreState()
 }
 
 /** 商店列表 + 向后兼容字段（官方始终存在、始终启用且不可改删） */
@@ -750,23 +782,38 @@ function sanitizeUrlForError(rawUrl) {
 
 function stripLocalFilePaths(text) {
   return String(text || '')
-    // 清洗 Unix 本机绝对路径（保留 http(s):// 中的路径段，只匹配空白/引号/标点后的根路径）
-    .replace(/(^|[\s'"`(,:])\/(?:tmp|var|etc|root|home|data|usr|opt|srv|mnt|Users|private)\/[^\s'"`),;]+/g, '$1<path>')
-    // 清洗 Windows 本机绝对路径
-    .replace(/(^|[\s'"`(,:])[A-Za-z]:\\[^\s'"`),;]+/g, '$1<path>')
+    // 清洗 file:// URL（涵盖 file:///xxx/yyy、file:///C:/xxx 等）
+    .replace(/file:\/\/[^\s'"`),;\]}\uff09]+/gi, '<path>')
+    // 清洗 Windows UNC 路径（\\server\share\path）
+    .replace(/(^|[\s'"`(=,;[{\uff08\uff1a:])\\\\[^\s\\'"`),;\]}\uff09]+\\[^\s'"`),;\]}\uff09]+/g, '$1<path>')
+    // 清洗 Windows 盘符路径（支持反斜杠与正斜杠，如 C:\Users\... 或 D:/secret/...）
+    .replace(/(^|[\s'"`(=,;[{\uff08\uff1a:])[A-Za-z]:[\\/][^\s'"`),;\]}\uff09]+/g, '$1<path>')
+    // 清洗通用 Unix 绝对路径（任意两级及以上 /seg1/seg2...，不限于固定前缀）
+    .replace(/(^|[\s'"`(=,;[{\uff08\uff1a:])\/(?!\/)[^\s/'"`),;\]}\uff09]+(?:\/[^\s'"`),;\]}\uff09]+)+/g, '$1<path>')
+    // 清洗单级根文件绝对路径（如 /secret.env）
+    .replace(/(^|[\s'"`(=,;[{\uff08\uff1a:])\/(?!\/)[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,10}(?=[\s'"`),;\]}\uff09:]|$)/g, '$1<path>')
 }
 
 export function sanitizeStoreErrorMessage(err) {
   const raw = String(err?.message || err || '').trim()
   if (!raw) return '拉取失败'
-  // 只保留首行，剥离堆栈、URL 鉴权 query/凭据、敏感键值对与本机路径
+  // 只保留首行，剥离多行堆栈
   const firstLine = raw.split(/\r?\n/)[0].trim()
-  const cleaned = stripLocalFilePaths(
-    firstLine
-      .replace(/https?:\/\/\S+/gi, (m) => sanitizeUrlForError(m))
+  // 先占位保护并脱敏合法 http(s):// URL，防止后续通用路径规则误伤 URL 路径段
+  const safeUrls = []
+  const withUrlTokens = firstLine
+    .replace(/file:\/\/[^\s'"`),;\]}\uff09]+/gi, '<path>')
+    .replace(/https?:\/\/[^\s'"`),;\]}\uff09]+/gi, (m) => {
+      const idx = safeUrls.length
+      safeUrls.push(sanitizeUrlForError(m))
+      return `__LM_SAFE_URL_${idx}__`
+    })
+  const scrubbed = stripLocalFilePaths(
+    withUrlTokens
       .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
-      .replace(/(token|api[_-]?key|access[_-]?token|key|secret|password|auth|sig)=[^&\s,;)]+/gi, '$1=***'),
-  ).trim()
+      .replace(/\b(token|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|pwd|auth(?:orization)?|sig(?:nature)?|cookie|session(?:_?id)?|credential|key|jwt)\s*([=:])\s*[^\s&'",;)\]\}]+/gi, '$1$2***'),
+  )
+  const cleaned = scrubbed.replace(/__LM_SAFE_URL_(\d+)__/g, (_, i) => safeUrls[Number(i)] || '').trim()
   if (/ETIMEDOUT|ESOCKETTIMEDOUT|timeout|timed out/i.test(cleaned)) return '连接超时'
   if (/ECONNREFUSED/i.test(cleaned)) return '连接被拒绝'
   if (/ENOTFOUND|EAI_AGAIN/i.test(cleaned)) return '域名解析失败'
@@ -793,6 +840,75 @@ export function sanitizeErrorDetails(details, limit = 6) {
     out.push(sanitizeStoreErrorMessage(firstLine))
   }
   return out.length ? out : undefined
+}
+
+const CONTROLLED_PLUGIN_STORE_ERRORS = {
+  STORE_NOT_FOUND: '商店不存在',
+  STORE_LIMIT: '最多添加 20 个第三方商店',
+  INVALID_STORE_ENABLED: '商店启用状态参数无效',
+  STORE_CATALOG_INVALID: '商店目录格式无效（须为含 plugins 数组的 JSON 对象）',
+  STORE_FETCH_FAILED: '无法拉取商店目录（网络失败、地址无效或非 JSON）',
+  CATALOG_FETCH_FAILED: '无法获取在线插件目录，请检查网络或商店源配置',
+  PLUGIN_NOT_IN_CATALOG: '在线目录中未找到对应插件',
+  PLUGIN_ID_MISMATCH: '下载的插件包标识与所选插件不一致，已拒绝安装',
+  MISSING_ZIP_URL: '请提供插件 id 或 zipUrl',
+  INVALID_ZIP_URL: '仅支持 http(s) 插件包链接',
+  ZIP_TOO_LARGE: '插件包体积超过上限',
+  ZIP_DOWNLOAD_FAILED: '下载插件包失败，请检查网络或稍后重试',
+  UNZIP_FAILED: '插件包解压失败，请确认压缩包完整有效',
+  PLUGIN_SYMLINK_FORBIDDEN: '插件包包含非法符号链接，已拒绝安装',
+  UPLOAD_MISSING: '插件包文件不存在或已失效',
+  MANIFEST_MISSING: '插件包缺少有效的 lemon-plugin.json 清单',
+  INVALID_MANIFEST: '插件包清单格式无效',
+  INVALID_PLUGIN_MANIFEST: '插件包清单格式无效',
+  INVALID_PLUGIN_ID: '插件标识格式无效',
+  PLUGIN_API_VERSION_UNSUPPORTED: '插件要求的宿主接口版本不兼容',
+  HOST_API_MISSING: '当前宿主版本缺少该插件所需接口',
+  PLUGIN_DEP_MISSING: '插件缺少运行所需依赖',
+  ENABLE_AFTER_IMPORT_FAILED: '插件已导入但启用失败，请检查插件兼容性',
+  PLUGIN_NOT_FOUND: '插件不存在',
+}
+
+/**
+ * 将商店管理 / 目录拉取 / 在线安装异常统一映射为受控安全中文文案：
+ * 严禁透传原始异常堆栈、本机路径、URL 凭据/查询串或任意底层英文错误原文。
+ */
+export function formatPluginStoreError(err, fallback = '操作失败') {
+  const code = String(err?.code || '').trim()
+  const rawMsg = String(err?.message || '')
+
+  if (code === 'STORE_DUPLICATE') {
+    if (rawMsg.includes('不能改成官方商店')) return '不能改成官方商店地址'
+    if (rawMsg.includes('已是官方商店')) return '该地址已是官方商店'
+    return '该商店地址已存在'
+  }
+  if (code === 'STORE_READONLY') {
+    return rawMsg.includes('删除') ? '官方商店不可删除' : '官方商店不可修改'
+  }
+  if (code === 'INVALID_STORE_URL') {
+    if (rawMsg.includes('过长')) return '商店地址过长'
+    if (rawMsg.includes('http(s)')) return '地址须为 http(s) 链接'
+    return '地址无效或不允许使用内网地址'
+  }
+  if (code && Object.prototype.hasOwnProperty.call(CONTROLLED_PLUGIN_STORE_ERRORS, code)) {
+    return CONTROLLED_PLUGIN_STORE_ERRORS[code]
+  }
+  const safeReason = sanitizeStoreErrorMessage(err)
+  if (/^(?:连接超时|连接被拒绝|域名解析失败|连接中断|HTTP \d{3})$/.test(safeReason)) {
+    return `${fallback}（${safeReason}）`
+  }
+  return fallback
+}
+
+/**
+ * 供服务端错误日志使用的脱敏单行摘要：
+ * 仅输出受控错误码与全量脱敏后的单行原因，不输出堆栈、原始异常对象、本机路径或 URL 鉴权参数。
+ */
+export function formatPluginStoreLogSummary(err, defaultCode = 'UNKNOWN_ERROR') {
+  const rawCode = String(err?.code || '').trim()
+  const safeCode = /^[A-Za-z0-9_-]{1,64}$/.test(rawCode) ? rawCode : defaultCode
+  const safeMsg = sanitizeStoreErrorMessage(err)
+  return `[code=${safeCode}] ${safeMsg}`
 }
 
 function parseSemver(raw) {
@@ -1144,7 +1260,9 @@ async function fetchSingleStoreCatalog(store, opts = {}) {
   const readLocalCatalogFn = typeof opts.readLocalCatalogFn === 'function'
     ? opts.readLocalCatalogFn
     : readLocalCatalogFile
-  const genToken = getStoreCacheGeneration(store.id)
+  const genToken = opts.genToken && typeof opts.genToken === 'object'
+    ? opts.genToken
+    : getStoreCacheGeneration(store.id)
 
   const errors = []
   // 仅官方默认店才用本机 plugin-packs/catalog.json，避免盖住第三方商店
@@ -1479,10 +1597,17 @@ export async function fetchOnlinePluginCatalog(opts = {}) {
     targetStores = info.stores.filter((s) => s.enabled !== false)
   }
 
+  // 在捕获目标源列表快照的同一同步时刻一并捕获失效代次（全局代次 + 单源代次），
+  // 防止排队等待并发槽位期间发生改址/删源/全局失效后，旧快照拿着新代次回填缓存。
+  const targetTasks = targetStores.map((store) => ({
+    store,
+    genToken: getStoreCacheGeneration(store.id),
+  }))
+
   const buckets = await mapWithConcurrency(
-    targetStores,
+    targetTasks,
     MAX_STORE_FETCH_CONCURRENCY,
-    (s) => fetchSingleStoreCatalog(s, opts),
+    ({ store, genToken }) => fetchSingleStoreCatalog(store, { ...opts, genToken }),
   )
 
   const okBuckets = buckets.filter((b) => b?.ok && b.data)

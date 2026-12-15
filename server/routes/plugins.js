@@ -18,12 +18,13 @@ import {
 } from '../plugin/pluginStore.js'
 import {
   addPluginStoreCatalog,
+  formatPluginStoreError,
+  formatPluginStoreLogSummary,
   getOnlineCatalogWithLocal,
   getPluginStoreCatalogInfo,
   installPluginFromOnline,
   removePluginStoreCatalog,
   sanitizeErrorDetails,
-  sanitizeStoreErrorMessage,
   setActivePluginStoreCatalog,
   updatePluginStoreCatalog,
 } from '../plugin/onlineCatalog.js'
@@ -180,13 +181,13 @@ pluginsRouter.get('/online', async (req, res) => {
     const code = e?.code || 'CATALOG_FETCH_FAILED'
     if (code === 'STORE_NOT_FOUND') {
       return res.status(404).json({
-        error: formatUserError(e, '商店不存在'),
+        error: formatPluginStoreError(e, '商店不存在'),
         code,
       })
     }
-    console.error('[plugins] online catalog failed:', e?.message || e)
+    console.error('[plugins] online catalog failed:', formatPluginStoreLogSummary(e, code))
     res.status(502).json({
-      error: formatUserError(e, '获取在线插件列表失败'),
+      error: formatPluginStoreError(e, '获取在线插件列表失败'),
       code,
       details: sanitizeErrorDetails(e?.details),
       storeErrors: e?.storeErrors,
@@ -199,7 +200,8 @@ pluginsRouter.get('/store-catalog', (_req, res) => {
   try {
     res.json({ ok: true, data: getPluginStoreCatalogInfo() })
   } catch (e) {
-    res.status(500).json({ error: formatUserError(e, '读取商店列表失败') })
+    console.error('[plugins] store-catalog list failed:', formatPluginStoreLogSummary(e, 'STORE_LIST_FAILED'))
+    res.status(500).json({ error: formatPluginStoreError(e, '读取商店列表失败') })
   }
 })
 
@@ -215,7 +217,7 @@ pluginsRouter.post('/store-catalog', requireAdmin, async (req, res) => {
     const code = e?.code || 'INVALID_STORE_URL'
     const status = code === 'STORE_FETCH_FAILED' ? 502 : 400
     res.status(status).json({
-      error: formatUserError(e, '添加商店失败'),
+      error: formatPluginStoreError(e, '添加商店失败'),
       code,
       details: sanitizeErrorDetails(e?.details),
     })
@@ -229,7 +231,7 @@ pluginsRouter.put('/store-catalog/active', requireAdmin, (req, res) => {
     res.json({ ok: true, data })
   } catch (e) {
     res.status(400).json({
-      error: formatUserError(e, '切换商店失败'),
+      error: formatPluginStoreError(e, '切换商店失败'),
       code: e?.code || 'STORE_NOT_FOUND',
     })
   }
@@ -248,7 +250,7 @@ pluginsRouter.put('/store-catalog/:id', requireAdmin, async (req, res) => {
     const code = e?.code || 'INVALID_STORE_URL'
     const status = code === 'STORE_NOT_FOUND' ? 404 : code === 'STORE_FETCH_FAILED' ? 502 : 400
     res.status(status).json({
-      error: formatUserError(e, '修改商店失败'),
+      error: formatPluginStoreError(e, '修改商店失败'),
       code,
       details: sanitizeErrorDetails(e?.details),
     })
@@ -263,7 +265,7 @@ pluginsRouter.delete('/store-catalog/:id', requireAdmin, (req, res) => {
   } catch (e) {
     const code = e?.code || 'STORE_NOT_FOUND'
     res.status(code === 'STORE_NOT_FOUND' ? 404 : 400).json({
-      error: formatUserError(e, '删除商店失败'),
+      error: formatPluginStoreError(e, '删除商店失败'),
       code,
     })
   }
@@ -287,13 +289,10 @@ pluginsRouter.post('/install-online', requireAdmin, async (req, res) => {
     const data = await installPluginFromOnline(payload)
     res.json({ ok: true, data })
   } catch (e) {
-    console.error('[plugins] install-online failed:', e?.code || '', e?.message || e)
     const code = e?.code || 'INSTALL_ONLINE_FAILED'
+    console.error('[plugins] install-online failed:', formatPluginStoreLogSummary(e, code))
     const status = (code === 'STORE_NOT_FOUND' || code === 'PLUGIN_NOT_IN_CATALOG') ? 404 : 400
-    const safeDetail = sanitizeStoreErrorMessage(e)
-    const msg = safeDetail && /[\u4e00-\u9fff]/.test(safeDetail)
-      ? safeDetail.slice(0, 200)
-      : formatUserError(e, safeDetail ? `在线安装失败：${safeDetail.slice(0, 120)}` : '在线安装失败')
+    const msg = formatPluginStoreError(e, '在线安装失败')
     res.status(status).json({ error: msg, code, details: sanitizeErrorDetails(e?.details) })
   }
 })

@@ -408,6 +408,7 @@ const selectedStoreFilter = ref('all')
 const singleStoreCatalogs = ref({})
 const singleStoreLoading = ref(false)
 const singleStoreError = ref('')
+let onlineReqSeq = 0
 let singleStoreReqSeq = 0
 const storeBusy = ref(false)
 const storeModalOpen = ref(false)
@@ -444,6 +445,8 @@ watch(storeModalOpen, (open) => {
 })
 
 onUnmounted(() => {
+  onlineReqSeq += 1
+  singleStoreReqSeq += 1
   window.removeEventListener('keydown', onStoreModalKeydown)
 })
 
@@ -621,21 +624,30 @@ function selectStoreFilter(sid) {
 }
 
 async function reloadOnline(force = false) {
-  onlineLoading.value = true
-  onlineError.value = ''
+  const reqSeq = ++onlineReqSeq
+  // 聚合刷新清空单源缓存时同步递增单源请求序号，作废所有在途单源请求，防止旧单源响应回落污染视图
+  singleStoreReqSeq += 1
+  singleStoreLoading.value = false
   singleStoreError.value = ''
   singleStoreCatalogs.value = {}
+  onlineLoading.value = true
+  onlineError.value = ''
   try {
     const res = await api.plugins.online({ refresh: force })
+    if (reqSeq !== onlineReqSeq) return
     const data = res?.data || res
     online.value = data
     syncPluginUpdatesFromCatalog(data)
     if (data?.stores || data?.storeUrl) applyStoreInfo(data)
   } catch (e) {
+    if (reqSeq !== onlineReqSeq) return
     onlineError.value = formatUserError(e, '获取在线插件列表失败（请检查网络或稍后重试）')
   } finally {
-    onlineLoading.value = false
+    if (reqSeq === onlineReqSeq) {
+      onlineLoading.value = false
+    }
   }
+  if (reqSeq !== onlineReqSeq) return
   if (
     selectedStoreFilter.value !== 'all'
     && enabledStores.value.some((s) => s.id === selectedStoreFilter.value)
