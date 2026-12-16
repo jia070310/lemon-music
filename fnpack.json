@@ -225,18 +225,18 @@
         },
         "1.2.38": {
           "changelog": "本版重点；大曲库（10 万+）性能：目录范围改主键 B-Tree 扫描，消灭 match-online / 聚合全表扫描；在线匹配改进程内索引 + 响应缓存；搜索页切平台防抖与请求中止，减轻主线程卡死；下载页新增 summary / 分页 slim 列表与索引；启动与角标不再反复全量拉任务；文件管理 / 标签扫描优先走库索引分页，磁盘回退异步分片；伪 FLAC 扫描让出事件循环；路径安全：realpath / 环形 symlink 护栏；插件 bootstrap 恢复管理员 fail-closed",
-          "updated_at": "2026-12-17T02:09:03+08:00",
+          "updated_at": "2026-12-17T02:17:01+08:00",
           "os_min_version": "1.1.3100",
           "packages": {
             "x86": {
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.38/lemon-music-1.2.38-x86.fpk",
-              "sha256": "7d9c70f857a3390771b43bc5c55f767f049cf38934b9c611b6d681640faac8ea",
-              "size": 7368230
+              "sha256": "9d1fb605b026496647120cfc0d3bce4ffc8f3be5677310bfba22c9da47b26ffa",
+              "size": 7367422
             },
             "arm": {
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.38/lemon-music-1.2.38-arm.fpk",
-              "sha256": "a87fbbea6bc45b9f4cfed5e8f5ed5b33fe62dc236b6a33b00bc6c1e34ab0df45",
-              "size": 7368341
+              "sha256": "9eb971ef8ded965787a067d526c3db0c1b36b009c3e6786afbbaf2de46e1657b",
+              "size": 7367344
             }
           }
         }
