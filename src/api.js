@@ -534,7 +534,7 @@ export const api = {
         ? payload
         : { songId: payload, source: options.source, name: options.name, singer: options.singer, quality: options.quality, localPath: options.localPath }
       const { source, name, singer, quality, localPath, ...reqOptions } = options
-      return request('/play/url', { method: 'POST', body, ...reqOptions })
+      return request('/play/url', { method: 'POST', body, retries: 2, ...reqOptions })
     },
     getLyric: (songIdOrPayload, source, lyric) =>
       request('/play/lyric', {
