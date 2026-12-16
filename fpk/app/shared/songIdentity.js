@@ -256,7 +256,7 @@ function recentRowLocalPathNorm(row) {
   if (!row || typeof row !== 'object') return ''
   const key = String(row.key || '').trim()
   const raw = row.localPath || row.filePath || (key.startsWith('local:') ? key.slice(6) : '')
-  return String(raw || '').trim().replace(/\\/g, '/')
+  return String(raw || '').trim().replace(/\\/g, '/').toLowerCase()
 }
 
 function findMatchingRecentIndex(list, item) {
