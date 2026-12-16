@@ -7,6 +7,7 @@
 - 下载页新增 summary / 分页 slim 列表与索引；启动与角标不再反复全量拉任务
 - 文件管理 / 标签扫描优先走库索引分页，磁盘回退异步分片；伪 FLAC 扫描让出事件循环
 - 路径安全：realpath / 环形 symlink 护栏；插件 bootstrap 恢复管理员 fail-closed
+- 插件清单可选 `homepage`（须为 http/https）；商店卡片显示「访问插件首页」
 
 ## 安装包
 

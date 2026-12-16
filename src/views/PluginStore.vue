@@ -141,6 +141,14 @@
               <span v-if="p.enabled" class="badge on">已启用</span>
               <span v-else-if="p.installed" class="badge">已安装</span>
               <span v-if="p.updateAvailable" class="badge warn">可更新</span>
+              <a
+                v-if="pluginHomepage(p)"
+                class="badge homepage-badge"
+                :href="pluginHomepage(p)"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="打开插件首页"
+              >访问插件首页</a>
             </div>
             <p class="plugin-desc">{{ p.description || '无简介' }}</p>
             <p class="plugin-meta">
@@ -217,6 +225,14 @@
               >
                 自定义权限
               </span>
+              <a
+                v-if="pluginHomepage(p)"
+                class="badge homepage-badge"
+                :href="pluginHomepage(p)"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="打开插件首页"
+              >访问插件首页</a>
             </div>
             <p class="plugin-desc">{{ p.description || '无简介' }}</p>
             <p class="plugin-meta">
@@ -555,6 +571,19 @@ const onlineMeta = computed(() => {
     refreshed: Boolean(src.refreshed),
   }
 })
+
+/** 清单 / 目录里的可选主页；仅 http(s) 才展示入口 */
+function pluginHomepage(p) {
+  const raw = String(p?.homepage || '').trim()
+  if (!raw) return ''
+  try {
+    const u = new URL(raw)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    return u.toString()
+  } catch {
+    return ''
+  }
+}
 
 function pluginSourceLabel(p) {
   const name = String(p?.storeName || '').trim()
@@ -1253,6 +1282,16 @@ onMounted(async () => {
 }
 .badge.on {
   background: color-mix(in srgb, var(--success) 26%, transparent);
+}
+.badge.homepage-badge {
+  text-decoration: none;
+  border: 1px solid var(--border-light);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text);
+  cursor: pointer;
+}
+.badge.homepage-badge:hover {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
 }
 .badge.off {
   background: var(--bg-elevated);

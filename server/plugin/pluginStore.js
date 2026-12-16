@@ -178,6 +178,7 @@ function catalogEntry(manifest, { kind, enabled, dir, accessOverride = null }) {
     name: manifest.name,
     version: manifest.version,
     description: manifest.description,
+    homepage: String(manifest.homepage || '').trim(),
     permissions: manifest.permissions,
     capabilities: caps,
     kind, // preset | installed
