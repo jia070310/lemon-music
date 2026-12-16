@@ -75,7 +75,6 @@ import { isPwaStandalone } from '../utils/pwa.js'
 import { logRuntime, snapshotAudioError } from '../utils/runtimeLog.js'
 import {
   isConstrainedNetwork,
-  isCellularNetwork,
   isTouchMobileDevice,
   isLocalNetworkAccess,
 } from '../utils/device.js'
@@ -248,8 +247,8 @@ export async function setVisualizerStyle(_style) {
   visualizerStyle.value = 'classic'
 }
 /**
- * 本地流畅转码：开启后公网本地 FLAC 等优先转 AAC（弱网/车机更稳）。
- * 关闭时默认直出原格式；公网卡住会临时转码重试，不改本开关。
+ * 弱网自动转码：开启后弱网（含公网远程访问）下本地 FLAC 等优先转 AAC。
+ * 关闭时默认直出原格式；卡住可弹窗询问，不改本开关。
  */
 export const smoothStreamEnabled = ref(false)
 export const PLAYER_SMOOTH_STREAM_KEY = 'player.smoothStream'
@@ -310,15 +309,15 @@ function canSilentSmoothRetryLocal(item, source, reason = 'error') {
 }
 
 /**
- * 公网本地直出硬失败：静默 forceSmoothLocalOnce 一次。
- * 开播卡住（stall）不调用——改为弹窗询问是否开启「本地转码」。
+ * 弱网本地直出硬失败：静默 forceSmoothLocalOnce 一次。
+ * 开播卡住（stall）不调用——改为弹窗询问是否开启「弱网自动转码」。
  * @returns {Promise<boolean>} 是否已发起静默重试
  */
 async function trySilentSmoothRetryLocal(idx, item, source, reason = 'error') {
   if (!canSilentSmoothRetryLocal(item, source, reason)) return false
   const key = getTrackKey(item, source || item.source || 'local')
   localWanSilentSmoothKeys.add(key)
-  showPlayerNotice('原格式无法直出，正在改用流畅转码重试…', 5000)
+  showPlayerNotice('原格式无法直出，正在改用弱网转码重试…', 5000)
   logPlayerIssue('warn', 'public local silent smooth retry', {
     event: 'track.fallback.silent-smooth',
     reason,
@@ -333,7 +332,7 @@ async function trySilentSmoothRetryLocal(idx, item, source, reason = 'error') {
 }
 
 /**
- * 弹窗询问是否长期开启「本地转码」（仅本地曲、公网）。
+ * 弹窗询问是否长期开启「弱网自动转码」（仅本地曲、非局域网）。
  * 在线音源卡顿来自 NAS→平台 CDN，开转码帮不上忙。
  * 卡住时询问；解码硬失败才静默单次转码。
  * @returns {'enabled'|'declined'|'skip'}
@@ -343,17 +342,17 @@ async function maybeOfferSmoothStreamOnWeakNet(isLocalTrackNow) {
   if (!shouldOfferWeakNetSmoothPrompt()) return 'skip'
   const constrained = isConstrainedNetwork()
   const ok = await appConfirm({
-    title: constrained ? '弱网播放' : '公网播放较慢',
+    title: constrained ? '弱网播放' : '远程播放较慢',
     message: constrained
-      ? '当前网络受限，本地高码率直出易卡顿。是否开启「本地转码」？'
-      : '公网访问服务器本地高码率直出较慢。是否开启「本地转码」，让后续本地曲更稳？',
-    hint: '开启后公网本地 FLAC 等会优先转约 128k AAC。仅影响本地文件，在线试听仍按「试听音质」。',
+      ? '当前网络受限，本地高码率直出易卡顿。是否开启「弱网自动转码」？'
+      : '远程访问服务器本地高码率直出较慢。是否开启「弱网自动转码」，让后续本地曲更稳？',
+    hint: '开启后弱网下本地 FLAC 等会优先转约 128k AAC。仅影响本地文件，在线试听仍按「试听音质」。',
     confirmText: '开启',
     cancelText: '暂不',
   })
   if (ok) {
     await enableSmoothStreamForWeakNet()
-    showPlayerNotice('已开启转码，正在重试播放…', 5500)
+    showPlayerNotice('已开启弱网自动转码，正在重试播放…', 5500)
     return 'enabled'
   }
   weakNetSmoothPromptMutedUntil = Date.now() + WEAK_NET_SMOOTH_PROMPT_COOLDOWN_MS
@@ -409,7 +408,7 @@ async function retryCurrentTrackBeforeSkip(reason = 'stall') {
     }
 
     if (isLocal) {
-      // 公网：解码硬失败才静默转 AAC；卡住先问是否开「本地转码」，避免 FLAC 误切
+      // 弱网/远程：解码硬失败才静默转 AAC；卡住先问是否开「弱网自动转码」，避免 FLAC 误切
       if (reason === 'error' && await trySilentSmoothRetryLocal(idx, item, source, reason)) {
         return true
       }
@@ -429,7 +428,7 @@ async function retryCurrentTrackBeforeSkip(reason = 'stall') {
       return true
     }
 
-    // 在线曲：绝不弹本地转码「弱网」窗
+    // 在线曲：绝不弹「弱网自动转码」窗
     markCurrentPlayComboFailed()
     const tip = reason === 'error'
       ? '在线音源中断，正在换平台/音源重试…'
@@ -527,10 +526,10 @@ function tickPlayStatSession() {
 const LOCAL_SMOOTH_EXTS = new Set([
   'flac', 'wav', 'aiff', 'aif', 'ape', 'dsf', 'dff', 'wv', 'tak',
 ])
-/** 浏览器无法直出，始终走服务端转码（与「本地转码」开关无关） */
+/** 浏览器无法直出，始终走服务端转码（与「弱网自动转码」开关无关） */
 const LOCAL_FORCE_TRANSCODE_EXTS = new Set(['ape', 'dsf', 'dff', 'alac'])
 /**
- * 直出失败后即使关了「本地转码」也允许转 AAC 修复。
+ * 直出失败后即使关了「弱网自动转码」也允许转 AAC 修复。
  * M4A 常装 ALAC/杜比，浏览器解不了；WMA 同理。
  */
 const LOCAL_ALWAYS_REPAIR_EXTS = new Set(['m4a', 'aac', 'alac', 'mp4', 'wma'])
@@ -2301,7 +2300,7 @@ function shouldAvoidWebAudio() {
   // 频谱关闭 / 后台临时改原生：不创建 AudioContext
   if (backgroundNativeOverride || !visualizerEnabled.value) return true
   // 手机端整机禁用 Web Audio 直通（含频谱），避免无线 CarPlay 幽灵节点
-  // 桌面端即使用「本地转码」也继续挂频谱
+  // 桌面端即使用「弱网自动转码」也继续挂频谱
   if (isMobileAudioClient()) return true
   return false
 }
@@ -2322,7 +2321,9 @@ function recreateMainAudioElement() {
 
 const DEFAULT_PLAY_QUALITY = PLAY_QUALITY_ORIGINAL
 export const PLAYER_PLAY_QUALITY_KEY = 'player.playQuality'
+/** @deprecated 已合并为单一试听音质，保留键名仅兼容旧设置读取 */
 export const PLAYER_PLAY_QUALITY_WIFI_KEY = 'player.playQualityWifi'
+/** @deprecated 已合并为单一试听音质 */
 export const PLAYER_PLAY_QUALITY_MOBILE_KEY = 'player.playQualityMobile'
 export { PLAY_QUALITY_ORIGINAL }
 
@@ -2338,19 +2339,12 @@ export const PLAY_QUALITY_OPTIONS = [
 /** @deprecated 兼容旧引用，等同 PLAY_QUALITY_OPTIONS */
 export const LISTEN_QUALITY_OPTIONS = PLAY_QUALITY_OPTIONS
 
-/** 当前网络下生效的试听音质（由 WiFi / 移动流量偏好推导） */
+/** 全局试听音质（不再按 WiFi / 流量分档） */
 export const playQuality = ref(DEFAULT_PLAY_QUALITY)
-/** Wi‑Fi / 有线偏好（默认原格式） */
-export const playQualityWifi = ref(DEFAULT_PLAY_QUALITY)
-/** 移动流量偏好（默认 128，省流量） */
-export const playQualityMobile = ref('128k')
-/** 当前试听网络档：wifi | mobile */
-export const playNetworkProfile = ref('wifi')
 /** 跨平台同音质补源（默认开） */
 export const crossPlatformSupplement = ref(true)
 /** >0 时静默换平台/音源（推荐歌单取歌等），前台只显示「取歌中」类提示 */
 let quietPlayDepth = 0
-let networkPlayQualityBound = false
 
 function noticeUnlessQuiet(text, ms = 10000) {
   if (quietPlayDepth > 0) return
@@ -2375,45 +2369,33 @@ export function normalizeListenQuality(raw) {
   return DEFAULT_PLAY_QUALITY
 }
 
-function refreshPlayNetworkProfile() {
-  const cellular = isCellularNetwork()
-  playNetworkProfile.value = cellular ? 'mobile' : 'wifi'
-  playQuality.value = normalizeListenQuality(
-    cellular ? playQualityMobile.value : playQualityWifi.value,
-  )
-  return playQuality.value
+/** 从设置映射解析单一试听音质（兼容旧 WiFi/流量分键） */
+function resolvePlayQualityFromSettingsMap(s = {}) {
+  const primary = s[PLAYER_PLAY_QUALITY_KEY]
+  if (primary != null && String(primary).trim() !== '') {
+    return normalizeListenQuality(primary)
+  }
+  const wifi = s[PLAYER_PLAY_QUALITY_WIFI_KEY]
+  if (wifi != null && String(wifi).trim() !== '') {
+    return normalizeListenQuality(wifi)
+  }
+  const mobile = s[PLAYER_PLAY_QUALITY_MOBILE_KEY]
+  if (mobile != null && String(mobile).trim() !== '') {
+    return normalizeListenQuality(mobile)
+  }
+  return DEFAULT_PLAY_QUALITY
 }
 
 export function getPlayQuality() {
-  // 按当前网络选用 WiFi / 移动流量偏好；「本地转码」只作用于本地文件
-  return normalizeListenQuality(
-    playNetworkProfile.value === 'mobile' ? playQualityMobile.value : playQualityWifi.value,
-  )
+  return normalizeListenQuality(playQuality.value)
 }
 
-function bindNetworkPlayQualityWatcher() {
-  if (networkPlayQualityBound || typeof navigator === 'undefined') return
-  networkPlayQualityBound = true
-  const onChange = () => {
-    const prev = playQuality.value
-    const next = refreshPlayNetworkProfile()
-    if (prev !== next) {
-      // 仅提示，不打断当前曲；下一首起按新偏好取链
-      noticeUnlessQuiet(
-        playNetworkProfile.value === 'mobile'
-          ? `已切换移动流量试听：${playQualityLabel(next)}`
-          : `已切换 WiFi 试听：${playQualityLabel(next)}`,
-        3500,
-      )
-    }
-  }
+export async function setPlayQuality(q) {
+  playQuality.value = normalizeListenQuality(q)
   try {
-    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection
-    c?.addEventListener?.('change', onChange)
+    await api.settings.update({ [PLAYER_PLAY_QUALITY_KEY]: playQuality.value })
   } catch {}
-  try {
-    window.addEventListener('online', onChange)
-  } catch {}
+  return playQuality.value
 }
 
 function listTrackQualities(item) {
@@ -3200,7 +3182,8 @@ function allowMediaSessionAfterUserPlay() {
 function syncMediaSessionPlaybackState() {
   if (!isBackgroundPlayActive() || !('mediaSession' in navigator)) return
   try {
-    navigator.mediaSession.playbackState = (isPaused.value || isBuffering.value) ? 'paused' : 'playing'
+    const playing = Boolean(audio && !audio.paused && !isPaused.value && !isBuffering.value)
+    navigator.mediaSession.playbackState = playing ? 'playing' : 'paused'
   } catch {}
 }
 
@@ -5318,8 +5301,6 @@ export function initPlayer() {
 
   restoreSessionState()
   loadPlayerSettings()
-  bindNetworkPlayQualityWatcher()
-  refreshPlayNetworkProfile()
 
   window.addEventListener('beforeunload', () => {
     saveQueueState({ immediate: true })
@@ -5369,9 +5350,25 @@ export function initPlayer() {
       // 桌面：回前台恢复频谱直通
       ensureAudioContextRunning().then(() => ensurePlaybackGraph()).catch(() => {})
     } else if ((isBackgroundPlayActive() || isMobileAudioClient()) && audio && !isPaused.value && !dlnaCastingUdn.value) {
-      if (audio.paused) audio.play().catch(() => {})
-      syncMediaSessionPlaybackState()
-      syncMediaSessionPosition()
+      if (audio.paused) {
+        playAudioWithBackgroundRetry(audio)
+          .then(() => {
+            if (!audio || !hasMediaSrc) return
+            isPaused.value = false
+            pendingBackgroundAutoplayResume = false
+            playerError.value = ''
+            endPlaybackBuffer()
+            syncMediaSessionPlaybackState()
+            syncMediaSessionPosition()
+          })
+          .catch(() => {
+            pendingBackgroundAutoplayResume = true
+            syncMediaSessionPlaybackState()
+          })
+      } else {
+        syncMediaSessionPlaybackState()
+        syncMediaSessionPosition()
+      }
     }
   })
   window.addEventListener('pagehide', () => {
@@ -5612,7 +5609,7 @@ function scheduleMediaErrorAutoSkip(reason = '') {
         localNoSmooth
           ? (isLocalNetworkAccess()
             ? '本地原文件播放中断，已跳过本曲'
-            : '公网本地直出中断。可在设置开启「本地转码」，已跳过本曲')
+            : '远程本地直出中断。可在设置开启「弱网自动转码」，已跳过本曲')
           : '当前曲目各平台/音源暂不可用，已跳过',
         5500,
       )
@@ -5747,23 +5744,11 @@ export async function applyPlayerSettingsFromMap(settings = {}) {
     try { await api.settings.update({ 'player.visualizer': 'false' }) } catch {}
   }
   {
-    const legacy = normalizeListenQuality(s[PLAYER_PLAY_QUALITY_KEY])
-    const hasWifi = s[PLAYER_PLAY_QUALITY_WIFI_KEY] != null && String(s[PLAYER_PLAY_QUALITY_WIFI_KEY]).trim() !== ''
-    const hasMobile = s[PLAYER_PLAY_QUALITY_MOBILE_KEY] != null && String(s[PLAYER_PLAY_QUALITY_MOBILE_KEY]).trim() !== ''
-    playQualityWifi.value = hasWifi
-      ? normalizeListenQuality(s[PLAYER_PLAY_QUALITY_WIFI_KEY])
-      : legacy
-    playQualityMobile.value = hasMobile
-      ? normalizeListenQuality(s[PLAYER_PLAY_QUALITY_MOBILE_KEY])
-      : (hasWifi ? '128k' : legacy)
-    refreshPlayNetworkProfile()
-    if (!hasWifi || !hasMobile) {
+    const next = resolvePlayQualityFromSettingsMap(s)
+    playQuality.value = next
+    if (normalizeListenQuality(s[PLAYER_PLAY_QUALITY_KEY]) !== next) {
       try {
-        await api.settings.update({
-          [PLAYER_PLAY_QUALITY_WIFI_KEY]: playQualityWifi.value,
-          [PLAYER_PLAY_QUALITY_MOBILE_KEY]: playQualityMobile.value,
-          [PLAYER_PLAY_QUALITY_KEY]: playQuality.value,
-        })
+        await api.settings.update({ [PLAYER_PLAY_QUALITY_KEY]: next })
       } catch {}
     }
   }
@@ -5822,19 +5807,10 @@ export async function loadVisualizerSetting() {
 export async function loadPlayQualitySetting() {
   try {
     const settings = await api.settings.get()
-    const legacy = normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_KEY])
-    playQualityWifi.value = settings[PLAYER_PLAY_QUALITY_WIFI_KEY] != null
-      ? normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_WIFI_KEY])
-      : legacy
-    playQualityMobile.value = settings[PLAYER_PLAY_QUALITY_MOBILE_KEY] != null
-      ? normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_MOBILE_KEY])
-      : (settings[PLAYER_PLAY_QUALITY_WIFI_KEY] != null ? '128k' : legacy)
-    refreshPlayNetworkProfile()
+    playQuality.value = resolvePlayQualityFromSettingsMap(settings)
     crossPlatformSupplement.value = settings['download.isUseOtherSource'] !== 'false'
   } catch {
-    playQualityWifi.value = DEFAULT_PLAY_QUALITY
-    playQualityMobile.value = '128k'
-    refreshPlayNetworkProfile()
+    playQuality.value = DEFAULT_PLAY_QUALITY
     crossPlatformSupplement.value = true
   }
 }
@@ -6039,8 +6015,8 @@ function fileExtOf(filePath) {
 }
 
 /**
- * 「本地转码」开关是否作用于当前本地文件。
- * 局域网内直出原文件（带宽足够）；APE/DSD 等浏览器无法直出仍转码。
+ * 「弱网自动转码」开关是否作用于当前本地文件。
+ * 网络良好（局域网）直出原文件；APE/DSD 等浏览器无法直出仍转码。
  */
 function localTrackNeedsForcedSmooth(item, ext = '') {
   const e = String(ext || fileExtOf(getTrackFilePath(item)) || '').toLowerCase()
@@ -6065,9 +6041,9 @@ function shouldTranscodeLocalExt(ext, { forceDirectLocal = false, forceSmoothLoc
   }
   // 未开开关：直出原格式（APE/DSD 除外）
   if (!smoothStreamEnabled.value) return false
-  // 局域网带宽够：即使开了开关也优先直出原文件（车机可再靠失败回退）
+  // 网络良好（局域网）：即使开了开关也优先直出原文件
   if (isLocalNetworkAccess()) return false
-  // 公网 + 已开「本地转码」：首轮就走 AAC，更稳
+  // 弱网 / 远程访问 + 已开「弱网自动转码」：首轮就走 AAC
   return LOCAL_SMOOTH_EXTS.has(ext)
 }
 
@@ -7934,7 +7910,7 @@ export async function playTrackAt(index, {
   try {
     let lastError = null
 
-    // —— 本地：默认直出原格式；仅「本地转码」开关 / 强制格式才走 AAC ——
+    // —— 本地：默认直出原格式；仅「弱网自动转码」开关 / 强制格式才走 AAC ——
     // APE / DSF / DFF 始终转码，不受开关影响
     if (isLocal) {
       const quality = preferredQuality
@@ -8274,7 +8250,7 @@ export async function playTrackAt(index, {
           playerError.value = ''
           const tip = isLocalNetworkAccess()
             ? '局域网直出失败，已跳过本曲'
-            : '本地原文件暂时无法播放。可在设置开启「本地转码」后再试，已跳过本曲'
+            : '本地原文件暂时无法播放。可在设置开启「弱网自动转码」后再试，已跳过本曲'
           showPlayerNotice(tip, 6500)
           logPlayerIssue('warn', message || tip, { item, source, stage: 'playTrackAt.local-direct-skip' })
           playNextAutoDepth += 1
@@ -8295,7 +8271,7 @@ export async function playTrackAt(index, {
       if (isLocal && !preferLocalSmoothTranscode() && message) {
         const hint = isLocalNetworkAccess()
           ? '局域网直出失败，请检查文件或路径'
-          : '本地原文件暂时无法播放。可在设置中开启「本地转码」后重试'
+          : '本地原文件暂时无法播放。可在设置中开启「弱网自动转码」后重试'
         playerError.value = hint
         showPlayerNotice(hint, 6500)
       }
@@ -8337,7 +8313,7 @@ function getAudioElementError(el = audio) {
     if (code === 4) {
       return smoothStreamEnabled.value
         ? '本地文件暂时无法播放，请再点一次'
-        : '本地文件暂时无法播放。网络不佳时可在设置开启「本地转码」'
+        : '本地文件暂时无法播放。网络不佳时可在设置开启「弱网自动转码」'
     }
   }
   if (isLiveRadioPlaying() || isRadioItem(currentPlaying.value)) {
