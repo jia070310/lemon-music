@@ -1,7 +1,7 @@
 import { formatUserError } from './utils/userError.js'
 import { getToken, clearAuthSession } from './utils/auth.js'
 import { logRuntime } from './utils/runtimeLog.js'
-import { withBase } from './utils/appBase.js'
+import { withBase, withoutBase } from './utils/appBase.js'
 
 const BASE = withBase('/api')
 const DEFAULT_TIMEOUT = 30000
@@ -28,7 +28,9 @@ async function redirectAfterUnauthorized() {
   const loginPath = withBase('/login')
   const changePath = withBase('/change-account')
   if (!path.startsWith(loginPath) && !path.startsWith(changePath)) {
-    location.href = `${target}?redirect=${encodeURIComponent(path + location.search)}`
+    // redirect 必须是站内路由路径（不含 base），否则 login 后再拼一次会变成双前缀空白页
+    const appPath = withoutBase(path + location.search)
+    location.href = `${target}?redirect=${encodeURIComponent(appPath)}`
   }
 }
 
@@ -197,6 +199,8 @@ export const api = {
     ffmpegInstallStatus: () => request('/settings/ffmpeg/install-status'),
     ffmpegEnable: () => request('/settings/ffmpeg/enable', { method: 'POST' }),
     ffmpegDisable: () => request('/settings/ffmpeg/disable', { method: 'POST' }),
+    listenHost: () => request('/settings/listen-host'),
+    updateListenHost: (body) => request('/settings/listen-host', { method: 'PUT', body }),
     subsonicInfo: () => request('/settings/subsonic'),
     subsonicSetAppPassword: (password) => request('/settings/subsonic/app-password', {
       method: 'PUT',
@@ -711,10 +715,11 @@ export const api = {
       body: { files },
       timeout: 180000,
     }),
-    moodAnalyzeStart: (force = false, analyzer) => request('/library/mood/analyze-start', {
+    moodAnalyzeStart: (force = false, analyzer, { reanalyze = false } = {}) => request('/library/mood/analyze-start', {
       method: 'POST',
       body: {
-        force,
+        force: !!force || !!reanalyze,
+        reanalyze: !!reanalyze,
         ...(analyzer ? { analyzer } : {}),
       },
       timeout: 60000,

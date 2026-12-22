@@ -791,29 +791,62 @@ function wantsDlnaHeaders(req) {
   return /DLNA|UPnP|Intel Micro|Portable SDK|Linux\/.*UPnP| Lavf|ffmpeg|MiTV|hyperDLNA|AirKan/i.test(ua)
 }
 
+/** @type {Map<string, { signature: string, promise: Promise<number>, value?: number }>} */
 const localAudioDurationCache = new Map()
 
 async function getLocalAudioDuration(filePath, stat) {
   const cacheKey = path.resolve(filePath)
   const signature = `${stat.size}:${stat.mtimeMs}`
   const cached = localAudioDurationCache.get(cacheKey)
-  if (cached?.signature === signature) return cached.promise
+  if (cached?.signature === signature) {
+    if (typeof cached.value === 'number') return cached.value
+    return cached.promise
+  }
 
-  const promise = probeFileDurationSeconds(filePath).catch(() => 0)
-  localAudioDurationCache.set(cacheKey, { signature, promise })
+  const entry = { signature, promise: null, value: undefined }
+  entry.promise = probeFileDurationSeconds(filePath)
+    .catch(() => 0)
+    .then((d) => {
+      const n = Number(d) || 0
+      entry.value = n
+      return n
+    })
+  localAudioDurationCache.set(cacheKey, entry)
   while (localAudioDurationCache.size > 2000) {
     localAudioDurationCache.delete(localAudioDurationCache.keys().next().value)
   }
-  return promise
+  return entry.promise
+}
+
+/** 仅返回已解析完成的时长；冷启动不阻塞，避免开播等 music-metadata */
+function peekResolvedLocalAudioDuration(filePath, stat) {
+  const cacheKey = path.resolve(filePath)
+  const signature = `${stat.size}:${stat.mtimeMs}`
+  const cached = localAudioDurationCache.get(cacheKey)
+  if (cached?.signature === signature && typeof cached.value === 'number') {
+    return cached.value
+  }
+  return null
 }
 
 async function applyRangeOrFull(res, req, filePath, mime) {
   const stat = fs.statSync(filePath)
   const total = stat.size
   const range = req.headers.range
-  const durationSec = await getLocalAudioDuration(filePath, stat)
+  const dlna = wantsDlnaHeaders(req)
+  // 浏览器试听：时长只是进度条增强；冷探测曾堵在首字节前，表现为局域网「有时卡有时好」
+  // DLNA 投屏更依赖时长头，冷路径仍等待
+  let durationSec = peekResolvedLocalAudioDuration(filePath, stat)
+  if (durationSec == null) {
+    if (dlna) {
+      durationSec = await getLocalAudioDuration(filePath, stat)
+    } else {
+      void getLocalAudioDuration(filePath, stat)
+      durationSec = 0
+    }
+  }
   setLocalStreamHeaders(res, req)
-  if (wantsDlnaHeaders(req)) applyDlnaStreamHeaders(res, mime)
+  if (dlna) applyDlnaStreamHeaders(res, mime, { durationSec })
   res.setHeader('Accept-Ranges', 'bytes')
   res.setHeader('Content-Type', mime)
   if (Number.isFinite(durationSec) && durationSec > 0 && durationSec < 86400) {
@@ -923,8 +956,9 @@ async function localPlayHandler(req, res) {
       }
     }
 
-    // FLAC：历史内嵌封面宽高为 0 / WebP 会导致 Chromium 无法 demux，播放前就地修复
-    if (ext === '.flac') {
+    // FLAC：历史内嵌封面宽高为 0 / WebP 会导致 Chromium 无法 demux，播放前就地修复。
+    // 仅 GET 修复：客户端常并行 HEAD+GET，HEAD 上再修会双倍读盘甚至与 GET 抢写。
+    if (req.method !== 'HEAD' && ext === '.flac') {
       try {
         const fix = await ensureFlacCoverSafeForBrowser(exists)
         if (fix?.repaired) {

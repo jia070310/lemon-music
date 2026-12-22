@@ -75,6 +75,7 @@ import {
   syncNativeDesktopProtocol,
   writeDesktopProtocolHint,
 } from './utils/httpsConfig.js'
+import { syncListenHostPreferenceToEtc } from './utils/listenHostConfig.js'
 
 installServerRuntimeLog()
 installSourceFaultHandlers()
@@ -90,13 +91,21 @@ const GATEWAY_PREFIX = normalizeGatewayPrefix(
   process.env.GATEWAY_PREFIX || process.env.FNNAS_GATEWAY_PREFIX || '',
 )
 
-/** 默认双栈 `::`（对齐 1.2.21）；飞牛网页入口走统一网关，不强制公网直连端口 */
+/** 默认仅 IPv4；飞牛网页入口走统一网关。双栈需用户在设置中显式开启 LISTEN_HOST=:: */
 function resolveListenHost() {
   const raw = String(process.env.LISTEN_HOST || '').trim()
   if (raw) return raw
-  return '::'
+  return '0.0.0.0'
 }
 const LISTEN_HOST = resolveListenHost()
+try {
+  const synced = syncListenHostPreferenceToEtc()
+  if (synced?.ok) {
+    console.log(`[listen-host] synced preference host=${synced.host} appEnv=${synced.appEnvUpdated}`)
+  }
+} catch (e) {
+  console.warn('[listen-host] sync failed:', e?.message || e)
+}
 
 const app = express()
 const tls = resolveTlsListen()
@@ -377,7 +386,14 @@ function startBootJobs() {
       .catch(() => {})
   }, 10 * 60 * 1000).unref?.()
 
-  // 5) ~15min：音乐库目录监测（大库指纹 walk 很重）
+  // 5a) ~12s：首次安装且库为空时自动扫库（有路径才扫，只跑一次）
+  setTimeout(() => {
+    import('./utils/libraryAutoWatch.js')
+      .then(({ maybeStartInitialLibraryScan }) => maybeStartInitialLibraryScan({ delayMs: 0 }))
+      .catch(() => {})
+  }, 12 * 1000).unref?.()
+
+  // 5b) ~15min：音乐库目录监测（大库指纹 walk 很重）
   // 自动备份改为「用户数据变更后安静 10 分钟」触发，不再拉 GitHub 新版本备份
   setTimeout(() => {
     startLibraryAutoWatch()

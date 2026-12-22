@@ -416,9 +416,14 @@ function markCurrentPlayComboFailed() {
   failedPlayCombos.add(playComboKey(currentPlaySourceApiId, plat, currentPlayQuality.value || getPlayQuality()))
 }
 
-/** 开启弱网自动转码后，对真正卡顿的本地曲静默回退到 AAC，一首只尝试一次。 */
+/**
+ * 开启弱网自动转码后，对真正卡顿的本地曲静默回退到 AAC，一首只尝试一次。
+ * 本机/局域网不走此回退：卡顿多半是解码或 NAS 首包慢，切 AAC 与「原格式」预期冲突。
+ */
 async function tryAutoSmoothRetryLocal(idx, item, source, resumeTime = 0) {
   if (!smoothStreamEnabled.value || !item) return false
+  // 与 shouldTranscodeLocalExt / 弹窗护栏对齐：局域网禁止因 stall 强制转码
+  if (isLocalNetworkAccess()) return false
   const ext = fileExtOf(getTrackFilePath(item))
   if (!LOCAL_REPAIR_EXTS.has(ext) || localTrackNeedsForcedSmooth(item, ext)) return false
   if (String(currentPlayQuality.value || '').toLowerCase() === 'smooth') return false
