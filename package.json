@@ -33,6 +33,7 @@
     "cors": "^2.8.6",
     "crypto-js": "^4.2.0",
     "express": "^5.2.1",
+    "hls.js": "^1.7.5",
     "iconv-lite": "^0.7.3",
     "multer": "^2.4.0",
     "music-metadata": "^11.15.0",

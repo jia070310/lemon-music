@@ -499,10 +499,22 @@ export const api = {
     saveProgress: (body) => request('/podcasts/progress', { method: 'PUT', body }),
     getProgress: (episodeId) => request(`/podcasts/progress/${encodeURIComponent(episodeId)}`),
     markRead: (id) => request(`/podcasts/${encodeURIComponent(id)}/read`, { method: 'POST' }),
+    catalog: (params = {}) => {
+      const q = new URLSearchParams()
+      if (params.q) q.set('q', String(params.q))
+      if (params.source) q.set('source', String(params.source))
+      if (params.tag) q.set('tag', String(params.tag))
+      if (params.limit) q.set('limit', String(params.limit))
+      if (params.offset != null && params.offset !== '') q.set('offset', String(params.offset))
+      const qs = q.toString()
+      return request(`/podcasts/catalog${qs ? `?${qs}` : ''}`, { timeout: 30000 })
+    },
+    catalogStatus: () => request('/podcasts/catalog/status', { timeout: 10000 }),
   },
   radio: {
     stations: () => request('/radio/stations'),
     addStation: (body) => request('/radio/stations', { method: 'POST', body, timeout: 30000 }),
+    importStations: (body) => request('/radio/stations/import', { method: 'POST', body, timeout: 120000 }),
     updateStation: (id, body) => request(`/radio/stations/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body,
@@ -518,6 +530,7 @@ export const api = {
       if (params.tag) q.set('tag', String(params.tag))
       if (params.country) q.set('country', String(params.country))
       if (params.countrycode) q.set('countrycode', String(params.countrycode))
+      if (params.scope) q.set('scope', String(params.scope))
       if (params.limit) q.set('limit', String(params.limit))
       if (params.offset != null && params.offset !== '') q.set('offset', String(params.offset))
       if (params.order) q.set('order', String(params.order))

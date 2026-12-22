@@ -177,6 +177,12 @@ try {
 } catch (e) {
   console.warn('[auth] 初始化默认管理员失败:', e?.message || e)
 }
+import('./utils/remoteFeatureFlags.js')
+  .then(({ setRemoteFeatureFlagsConfigPath, loadRemoteFeatureFlagsFromDisk }) => {
+    setRemoteFeatureFlagsConfigPath(CONFIG_PATH)
+    loadRemoteFeatureFlagsFromDisk(CONFIG_PATH)
+  })
+  .catch(() => {})
 // 音源元数据刷新 / 沙箱加载放到 listen 之后后台跑，避免拖慢「应用可打开」
 
 // Audiobookshelf 兼容（有声书入口 → 柠檬播客）：须在柠檬 /api 之前认领 ABS 路径
@@ -408,6 +414,39 @@ function startBootJobs() {
     const raw = Number.parseInt(String(process.env.LEMON_RADIO_WARM_BOOT_MS || ''), 10)
     if (Number.isFinite(raw) && raw >= 0) return raw
     return 12 * 60 * 1000
+  })()).unref?.()
+
+  // 6b) 国内 FM（iptv.hacks.tools 同源 m3u，排除电视 IPTV；可用 LEMON_HACKS_FM_BOOT_MS）
+  setTimeout(() => {
+    import('./utils/hacksFmCatalog.js')
+      .then(({ startHacksFmCatalogWarm }) => startHacksFmCatalogWarm())
+      .catch(() => {})
+  }, (() => {
+    const raw = Number.parseInt(String(process.env.LEMON_HACKS_FM_BOOT_MS || ''), 10)
+    if (Number.isFinite(raw) && raw >= 0) return raw
+    return 3 * 60 * 1000
+  })()).unref?.()
+
+  // 6c) 公共电台连通/延迟静默探测（推荐页按可用+低延迟排序；可用 LEMON_RADIO_PROBE_BOOT_MS）
+  setTimeout(() => {
+    import('./utils/radioStreamProbe.js')
+      .then(({ startRadioStreamProbe }) => startRadioStreamProbe())
+      .catch(() => {})
+  }, (() => {
+    const raw = Number.parseInt(String(process.env.LEMON_RADIO_PROBE_BOOT_MS || ''), 10)
+    if (Number.isFinite(raw) && raw >= 0) return raw
+    return 5 * 60 * 1000
+  })()).unref?.()
+
+  // 6d) 播客公共目录（getpodcast.xyz + 声链；可用 LEMON_PODCAST_CATALOG_BOOT_MS）
+  setTimeout(() => {
+    import('./utils/podcastCatalogSync.js')
+      .then(({ startPodcastCatalogWarm }) => startPodcastCatalogWarm())
+      .catch(() => {})
+  }, (() => {
+    const raw = Number.parseInt(String(process.env.LEMON_PODCAST_CATALOG_BOOT_MS || ''), 10)
+    if (Number.isFinite(raw) && raw >= 0) return raw
+    return 4 * 60 * 1000
   })()).unref?.()
 
   // 7) ~30min：发现页预热（内部默认再隔 6h）

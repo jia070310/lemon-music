@@ -57,7 +57,7 @@ import {
 import { isPlatformEnabled } from '../utils/enabledPlatforms.js'
 import { AVAILABLE_SOURCES } from '../plugin/onlineMediaRegistry.js'
 import { getEpisodeForUser } from '../utils/podcastStore.js'
-import { getStationForUser, resolveStreamUrl } from '../utils/radioStore.js'
+import { getStationForUser, resolveStreamUrl, isHlsStreamUrl } from '../utils/radioStore.js'
 import {
   getRadioBrowserStationFromIndex,
   getRadioBrowserStationByUrlFromIndex,
@@ -190,6 +190,13 @@ function wrapPlayUrl(url, source, cacheKey = '') {
   return cacheKey ? `${base}&ck=${encodeURIComponent(cacheKey)}` : base
 }
 
+/** HLS（m3u8）走专用代理：改写清单内分片地址为同源，供 hls.js / Safari 播放 */
+function wrapHlsPlayUrl(url, source = 'radio') {
+  if (!url || url.startsWith('/api/play/') || url.startsWith('/api/v1/play/')) return url
+  if (!/^https?:\/\//i.test(url)) return url
+  return `/api/play/hls?url=${encodeURIComponent(url)}&source=${encodeURIComponent(source || 'radio')}`
+}
+
 /**
  * 对齐 lxserver：直连排第一（HTTPS 公网 CDN）；失败由前端自动切代理。
  * HTTP / 内网地址 / 电台 / 播客仍走同源代理（混合内容、SSRF 隔离与特殊头）。
@@ -283,6 +290,30 @@ function isAllowedNonOnlineProxyUrl(userId, source, url) {
     return false
   }
   return true
+}
+
+/** HLS 分片与已放行清单常同 host；disabled 账号按同 host 放行，避免只记了 m3u8 却拦 .ts */
+function isAllowedNonOnlineProxyUrlOrHlsPeer(userId, source, url) {
+  if (isAllowedNonOnlineProxyUrl(userId, source, url)) return true
+  const src = String(source || '').trim().toLowerCase()
+  if (src !== 'radio' || !userId) return false
+  let host = ''
+  try { host = new URL(String(url || '').trim()).host.toLowerCase() } catch { return false }
+  if (!host) return false
+  const prefix = `${String(userId)}|radio|`
+  const now = Date.now()
+  for (const [key, exp] of allowedNonOnlineProxyUrls) {
+    if (!key.startsWith(prefix)) continue
+    if (exp < now) {
+      allowedNonOnlineProxyUrls.delete(key)
+      continue
+    }
+    const allowedUrl = key.slice(prefix.length)
+    try {
+      if (new URL(allowedUrl).host.toLowerCase() === host) return true
+    } catch {}
+  }
+  return false
 }
 
 function normalizeComparableHttpUrl(raw) {
@@ -388,6 +419,13 @@ export async function resolvePlayStreamRel(req) {
     // 未禁用在线源账号可继续兼容播放个人自定义收藏或直链，但绝不写入白名单，防止切为 disabled 后沿用绕过代理。
     if (verifiedCatalogStation) {
       rememberAllowedNonOnlineProxyUrl(req.user?.id, 'radio', streamUrl)
+    }
+    const hls = isHlsStreamUrl(streamUrl)
+    if (hls) {
+      return {
+        rel: wrapHlsPlayUrl(streamUrl, 'radio'),
+        extra: { radio: true, live: true, hls: true, directUrl: streamUrl },
+      }
     }
     return { rel: wrapPlayUrl(streamUrl, 'radio'), extra: { radio: true, live: true } }
   }
@@ -1600,6 +1638,228 @@ playRouter.get('/proxy', playProxyHandler)
 playRouter.head('/proxy', playProxyHandler)
 playRouter.get('/proxy.mp3', playProxyHandler)
 playRouter.head('/proxy.mp3', playProxyHandler)
+
+const HLS_PLAYLIST_MAX_BYTES = 2 * 1024 * 1024
+
+function isHlsPlaylistContentType(contentType) {
+  const t = String(contentType || '').split(';')[0].trim().toLowerCase()
+  return /mpegurl|m3u8|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|audio\/mpegurl|audio\/x-mpegurl/i.test(t)
+}
+
+function looksLikeHlsPlaylistBody(buf) {
+  const head = Buffer.isBuffer(buf)
+    ? buf.subarray(0, Math.min(buf.length, 64)).toString('utf8')
+    : String(buf || '').slice(0, 64)
+  return /^\s*#EXTM3U/im.test(head)
+}
+
+function pickHlsAuthQuery(req) {
+  const ticket = String(req.query?.ticket || req.streamTicket?.ticket || '').trim()
+  if (ticket) return { ticket }
+  const token = String(req.query?.token || req.authToken || '').trim()
+  if (token) return { token }
+  return {}
+}
+
+function buildHlsProxyAbs(req, targetUrl, source = 'radio') {
+  const auth = pickHlsAuthQuery(req)
+  const qs = new URLSearchParams()
+  qs.set('url', targetUrl)
+  qs.set('source', source || 'radio')
+  if (auth.ticket) qs.set('ticket', auth.ticket)
+  else if (auth.token) qs.set('token', auth.token)
+  // 必须用根相对路径：Vite 开发态 changeOrigin 后 Host 会变成后端端口，
+  // 若写成 http://127.0.0.1:7983/...，页面在 :5174 时会跨域，hls.js 拉分片失败。
+  return `/api/play/hls?${qs.toString()}`
+}
+
+function rewriteHlsPlaylistText(body, playlistUrl, req, source = 'radio') {
+  const lines = String(body || '').split(/\r?\n/)
+  const out = []
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) {
+      out.push(line)
+      continue
+    }
+    if (trimmed.startsWith('#')) {
+      out.push(line.replace(/URI="([^"]+)"/gi, (_, uri) => {
+        try {
+          const abs = new URL(uri, playlistUrl).toString()
+          if (!/^https?:\/\//i.test(abs)) return `URI="${uri}"`
+          return `URI="${buildHlsProxyAbs(req, abs, source)}"`
+        } catch {
+          return `URI="${uri}"`
+        }
+      }))
+      continue
+    }
+    try {
+      const abs = new URL(trimmed, playlistUrl).toString()
+      if (!/^https?:\/\//i.test(abs)) {
+        out.push(line)
+        continue
+      }
+      out.push(buildHlsProxyAbs(req, abs, source))
+    } catch {
+      out.push(line)
+    }
+  }
+  return out.join('\n')
+}
+
+async function playHlsHandler(req, res) {
+  const url = req.query.url
+  const source = typeof req.query.source === 'string' ? req.query.source : 'radio'
+  const normalizedSource = source.trim().toLowerCase() || 'radio'
+  const userId = req.user?.id || null
+
+  if (userId && isUserSourceDisabled(userId)) {
+    const allowedNonOnline = normalizedSource === 'radio'
+      && hasCapability('radio')
+      && typeof url === 'string'
+      && isAllowedNonOnlineProxyUrlOrHlsPeer(userId, 'radio', url)
+    if (!allowedNonOnline) {
+      const err = createSourceDisabledError('管理员已禁用当前账号的在线音源权限，仅可使用本地音乐库')
+      return res.status(err.status).json({ error: err.message, code: err.code })
+    }
+  }
+
+  if (activePlayProxies >= MAX_PLAY_PROXIES) {
+    return res.status(503).json({ error: '播放服务繁忙，请稍后重试' })
+  }
+
+  if (!url || typeof url !== 'string' || !isAllowedRemoteUrl(url)) {
+    return res.status(400).json({ error: '无效播放链接' })
+  }
+
+  let validatedUrl = url
+  let validatedObj = null
+  try {
+    validatedObj = await assertPlayRemoteUrl(url)
+    validatedUrl = typeof validatedObj === 'string' ? validatedObj : validatedObj.href
+  } catch (e) {
+    return res.status(e.status || 400).json({ error: e.message || '无效播放链接', code: e.code })
+  }
+
+  activePlayProxies++
+  let released = false
+  const releaseProxy = () => {
+    if (released) return
+    released = true
+    activePlayProxies = Math.max(0, activePlayProxies - 1)
+  }
+
+  let aborted = false
+  const abortUpstream = () => {
+    if (aborted) return
+    aborted = true
+    releaseProxy()
+  }
+  req.on('close', abortUpstream)
+  res.on('close', abortUpstream)
+  res.on('finish', releaseProxy)
+
+  try {
+    const { safeNeedleGet } = await import('../utils/safeHttpUrl.js')
+    const upstream = await safeNeedleGet(validatedUrl, {
+      open_timeout: Math.max(PLAY_PROXY_OPEN_TIMEOUT_MS, 15000),
+      response_timeout: Math.max(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 25000),
+      compressed: true,
+      parse_response: false,
+      headers: {
+        'User-Agent': 'LemonMusic-Radio/1.0',
+        Accept: 'application/vnd.apple.mpegurl,application/x-mpegURL,audio/mpegurl,audio/*,*/*;q=0.8',
+        Connection: 'keep-alive',
+      },
+    })
+
+    if (aborted) return
+    const statusCode = Number(upstream.statusCode) || 0
+    if (statusCode !== 200 && statusCode !== 206) {
+      abortUpstream()
+      if (!res.headersSent) {
+        res.status(statusCode >= 400 ? statusCode : 502).json({ error: '电台 HLS 流暂时不可用' })
+      }
+      return
+    }
+
+    const rawMime = String(upstream.headers?.['content-type'] || '').split(';')[0].trim()
+    let body = upstream.body
+    if (Buffer.isBuffer(body) && body.length > HLS_PLAYLIST_MAX_BYTES) {
+      body = body.subarray(0, HLS_PLAYLIST_MAX_BYTES)
+    }
+
+    const asPlaylist = isHlsPlaylistContentType(rawMime)
+      || isHlsStreamUrl(validatedUrl)
+      || looksLikeHlsPlaylistBody(body)
+
+    if (asPlaylist) {
+      const text = Buffer.isBuffer(body) ? body.toString('utf8') : String(body || '')
+      const rewritten = rewriteHlsPlaylistText(text, validatedUrl, req, normalizedSource)
+      if (!res.headersSent) {
+        res.status(200)
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-store')
+        // 同源相对清单为主；若仍有跨域直连，带凭证时不能用 *
+        const origin = String(req.headers.origin || '').trim()
+        if (origin) {
+          res.setHeader('Access-Control-Allow-Origin', origin)
+          res.setHeader('Access-Control-Allow-Credentials', 'true')
+          res.setHeader('Vary', 'Origin')
+        }
+      }
+      if (req.method === 'HEAD') {
+        res.end()
+        abortUpstream()
+        return
+      }
+      res.end(rewritten)
+      releaseProxy()
+      return
+    }
+
+    // 分片（ts / aac / mp3 等）：流式转发
+    const mime = rawMime
+      || (/\.ts(\?|#|$)/i.test(validatedUrl) ? 'video/mp2t'
+        : /\.aac(\?|#|$)/i.test(validatedUrl) ? 'audio/aac'
+          : /\.m4s(\?|#|$)/i.test(validatedUrl) ? 'video/iso.segment'
+            : 'application/octet-stream')
+    if (!res.headersSent) {
+      res.status(200)
+      res.setHeader('Content-Type', mime)
+      res.setHeader('Cache-Control', 'no-store')
+      const origin = String(req.headers.origin || '').trim()
+      if (origin) {
+        res.setHeader('Access-Control-Allow-Origin', origin)
+        res.setHeader('Access-Control-Allow-Credentials', 'true')
+        res.setHeader('Vary', 'Origin')
+      }
+      if (Buffer.isBuffer(body) && body.length) {
+        res.setHeader('Content-Length', String(body.length))
+      }
+    }
+    if (req.method === 'HEAD') {
+      res.end()
+      abortUpstream()
+      return
+    }
+    if (Buffer.isBuffer(body) || typeof body === 'string') {
+      res.end(body)
+    } else {
+      res.end()
+    }
+    releaseProxy()
+  } catch (err) {
+    abortUpstream()
+    if (!res.headersSent) {
+      res.status(502).json({ error: formatUserError(err, '电台 HLS 流传输失败') })
+    }
+  }
+}
+
+playRouter.get('/hls', playHlsHandler)
+playRouter.head('/hls', playHlsHandler)
 
 // 核心补全：不检查 online* 插件能力（停用音源包后仍可拉歌词）
 playRouter.post('/lyric', async (req, res) => {

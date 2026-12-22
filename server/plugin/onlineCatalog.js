@@ -1800,7 +1800,11 @@ export async function fetchOnlinePluginCatalog(opts = {}) {
     )
   }
 
-  const plugins = mergeMultiSourcePlugins(okBuckets)
+  let plugins = mergeMultiSourcePlugins(okBuckets)
+  try {
+    const { filterOfficialStorePlugins } = await import('../utils/remoteFeatureFlags.js')
+    plugins = filterOfficialStorePlugins(plugins, { officialStoreId: OFFICIAL_STORE_ID })
+  } catch {}
   let latestUpdatedAt = ''
   let latestMs = -1
   for (const b of okBuckets) {
