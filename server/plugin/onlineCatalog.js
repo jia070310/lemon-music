@@ -10,7 +10,7 @@ import {
 } from '../utils/githubAccelerate.js'
 import { assertPublicHttpUrl, createPinnedAgent, isLikelyPublicHttpUrl, safeNeedleGet, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
 import { importPluginZip, listPluginCatalog } from './pluginStore.js'
-import { getAppCacheSubdir } from '../utils/appPaths.js'
+import { getAppCacheSubdir, getPluginUploadDir } from '../utils/appPaths.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_PACKS_DIR = path.resolve(__dirname, '../../plugin-packs')
@@ -2058,8 +2058,7 @@ export async function downloadZipToTemp(zipUrl, extraUrls = [], opts = {}) {
   }
 
   const dest = path.join(
-    os.tmpdir(),
-    'lemon-plugin-upload',
+    getPluginUploadDir(),
     `online-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.zip`,
   )
   fs.mkdirSync(path.dirname(dest), { recursive: true })
