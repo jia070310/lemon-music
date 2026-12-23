@@ -117,6 +117,10 @@ const RULES = [
     message: '网络异常，无法连接服务器',
   },
   {
+    test: /因版权问题无法启用|远程功能开关关闭/i,
+    keepRaw: true,
+  },
+  {
     test: /PLUGIN_DEP_MISSING|Cannot find package|Cannot find module|ERR_MODULE_NOT_FOUND|插件缺少依赖/i,
     message: '插件依赖未就绪，请更新柠檬音乐后重新导入该 zip',
     keepRaw: true,

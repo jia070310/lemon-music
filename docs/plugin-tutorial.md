@@ -7,7 +7,7 @@
 ## 1. 用户：导入与卸载
 
 1. 打开左侧栏 **插件商店**。
-2. 从 **在线目录** 安装（数据来自仓库 [`plugin-packs/catalog.json`](../plugin-packs/catalog.json)），或本地导入 `.zip`，或对预置项点「一键启用」。
+2. 从 **在线目录** 安装（官方商店数据来自 [`jia070310/lemon-music-plugin` 的 catalog.json](https://github.com/jia070310/lemon-music-plugin/blob/main/catalog.json)；本机开发亦可对照 [`plugin-packs/catalog.json`](../plugin-packs/catalog.json)），或本地导入 `.zip`，或对预置项点「一键启用」。
 3. 核心校验：
    - `engines.lemonPlugin === 1`
    - 清单字段完整

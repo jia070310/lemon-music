@@ -492,7 +492,13 @@ async function onRefresh() {
 }
 
 async function onUnsubscribe() {
-  if (!window.confirm('取消订阅后节目列表会从本账号移除，确定吗？')) return
+  const ok = await appConfirm({
+    title: '取消订阅',
+    message: '取消订阅后节目列表会从本账号移除，确定吗？',
+    confirmText: '取消订阅',
+    danger: true,
+  })
+  if (!ok) return
   try {
     await api.podcasts.unsubscribe(String(route.params.id))
     router.push('/podcasts')

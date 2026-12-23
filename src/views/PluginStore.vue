@@ -166,28 +166,28 @@
                 v-if="!p.installed || p.updateAvailable"
                 type="button"
                 class="btn-primary btn-sm"
-                :disabled="busyId === p.id"
+                :disabled="isBusy(p.id)"
                 @click="installOnline(p)"
               >
-                {{ busyId === p.id ? '安装中…' : (p.updateAvailable ? '更新' : '安装并启用') }}
+                {{ isBusy(p.id) ? '安装中…' : (p.updateAvailable ? '更新' : '安装并启用') }}
               </button>
               <button
                 v-else-if="!p.enabled"
                 type="button"
                 class="btn-primary btn-sm"
-                :disabled="busyId === p.id"
+                :disabled="isBusy(p.id)"
                 @click="enableLocal(p)"
               >
-                {{ busyId === p.id ? '启用中…' : '启用' }}
+                {{ isBusy(p.id) ? '启用中…' : '启用' }}
               </button>
               <button
                 v-else
                 type="button"
                 class="btn-ghost btn-sm"
-                :disabled="busyId === p.id"
+                :disabled="isBusy(p.id)"
                 @click="disableLocal(p)"
               >
-                {{ busyId === p.id ? '停用中…' : '停用' }}
+                {{ isBusy(p.id) ? '停用中…' : '停用' }}
               </button>
               <a
                 v-if="p.zipUrl"
@@ -253,7 +253,7 @@
                   size="sm"
                   block
                   min-width="140px"
-                  :disabled="busyId === p.id"
+                  :disabled="isBusy(p.id)"
                   :title="`访问权限（清单默认：${accessLabel(p.defaultAccess)}）`"
                   @change="(v) => changeAccess(p, v)"
                 />
@@ -262,25 +262,25 @@
                 v-if="!p.enabled"
                 type="button"
                 class="btn-primary btn-sm"
-                :disabled="busyId === p.id"
+                :disabled="isBusy(p.id)"
                 @click="enable(p)"
               >
-                {{ busyId === p.id ? '启用中…' : (p.bundled ? '一键启用' : '启用') }}
+                {{ isBusy(p.id) ? '启用中…' : (p.bundled ? '一键启用' : '启用') }}
               </button>
               <button
                 v-else
                 type="button"
                 class="btn-ghost btn-sm"
-                :disabled="busyId === p.id"
+                :disabled="isBusy(p.id)"
                 @click="disable(p)"
               >
-                {{ busyId === p.id ? '停用中…' : '停用' }}
+                {{ isBusy(p.id) ? '停用中…' : '停用' }}
               </button>
               <button
                 v-if="!p.bundled"
                 type="button"
                 class="btn-ghost btn-sm danger"
-                :disabled="busyId === p.id"
+                :disabled="isBusy(p.id)"
                 @click="uninstall(p)"
               >
                 卸载
@@ -400,24 +400,62 @@ import AppSelect from '../components/AppSelect.vue'
 import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
+import { appAlert, appConfirm } from '../stores/appDialog.js'
 import { loadPluginUi } from '../stores/pluginUi.js'
 import { syncPluginUpdatesFromCatalog } from '../composables/usePluginStoreUpdates.js'
+
+const REMOTE_FLAG_BLOCKED_MSG = '因版权问题无法启用'
+
+function isRemoteFlagBlockedError(e) {
+  if (e?.code === 'REMOTE_FLAG_BLOCKED') return true
+  const msg = String(e?.message || e || '')
+  return /远程功能开关|因版权问题无法启用/.test(msg)
+}
+
+async function alertRemoteFlagBlocked() {
+  await appAlert({
+    title: '无法启用',
+    message: REMOTE_FLAG_BLOCKED_MSG,
+    confirmText: '知道了',
+  })
+}
 
 defineOptions({ name: 'PluginStore' })
 
 const pluginDocUrl = `${REPO_URL}/blob/main/docs/plugin-tutorial.md`
-const DEFAULT_FALLBACK_STORE = 'https://raw.githubusercontent.com/jia070310/lemon-music/main/plugin-packs/catalog.json'
+const DEFAULT_FALLBACK_STORE = 'https://raw.githubusercontent.com/jia070310/lemon-music-plugin/main/catalog.json'
 
 const loading = ref(false)
 const onlineLoading = ref(false)
 const busy = ref(false)
-const busyId = ref('')
+/** 支持多插件并行安装/启停：按 id 各自保持「…中」直到该任务结束 */
+const busyIds = ref(new Set())
 const error = ref('')
 const onlineError = ref('')
 const notice = ref('')
 const catalog = ref(null)
 const online = ref(null)
 const zipInput = ref(null)
+
+function isBusy(id) {
+  return busyIds.value.has(String(id || ''))
+}
+
+function markBusy(id) {
+  const key = String(id || '').trim()
+  if (!key) return
+  const next = new Set(busyIds.value)
+  next.add(key)
+  busyIds.value = next
+}
+
+function clearBusy(id) {
+  const key = String(id || '').trim()
+  if (!key) return
+  const next = new Set(busyIds.value)
+  next.delete(key)
+  busyIds.value = next
+}
 
 const storeList = ref([])
 const selectedStoreFilter = ref('all')
@@ -786,8 +824,13 @@ async function toggleStoreEnabled(s) {
 
 async function removeStore(s) {
   if (isUnmounted || !isAdmin.value || !s?.id || s.builtin || storeBusy.value) return
-  if (!confirm(`确定删除商店「${s.name}」？`)) return
-  if (isUnmounted) return
+  const ok = await appConfirm({
+    title: '删除商店',
+    message: `确定删除商店「${s.name}」？`,
+    confirmText: '删除',
+    danger: true,
+  })
+  if (!ok || isUnmounted) return
   storeBusy.value = true
   error.value = ''
   notice.value = ''
@@ -820,8 +863,8 @@ async function applyCatalog(res) {
 }
 
 async function enable(p) {
-  if (isUnmounted) return
-  busyId.value = p.id
+  if (isUnmounted || isBusy(p.id)) return
+  markBusy(p.id)
   error.value = ''
   notice.value = ''
   try {
@@ -830,17 +873,21 @@ async function enable(p) {
     notice.value = `已启用「${p.name}」`
   } catch (e) {
     if (isUnmounted) return
-    error.value = formatUserError(e, '启用失败')
+    if (isRemoteFlagBlockedError(e)) {
+      await alertRemoteFlagBlocked()
+    } else {
+      error.value = formatUserError(e, '启用失败')
+    }
   } finally {
-    if (!isUnmounted) busyId.value = ''
+    clearBusy(p.id)
   }
   if (isUnmounted) return
   reloadOnline(false).catch(() => {})
 }
 
 async function disable(p) {
-  if (isUnmounted) return
-  busyId.value = p.id
+  if (isUnmounted || isBusy(p.id)) return
+  markBusy(p.id)
   error.value = ''
   notice.value = ''
   try {
@@ -851,7 +898,7 @@ async function disable(p) {
     if (isUnmounted) return
     error.value = formatUserError(e, '停用失败')
   } finally {
-    if (!isUnmounted) busyId.value = ''
+    clearBusy(p.id)
   }
   if (isUnmounted) return
   reloadOnline(false).catch(() => {})
@@ -860,8 +907,8 @@ async function disable(p) {
 async function changeAccess(p, nextAccess) {
   if (isUnmounted) return
   const value = String(nextAccess || '').trim()
-  if (!value || busyId.value === p.id) return
-  busyId.value = p.id
+  if (!value || isBusy(p.id)) return
+  markBusy(p.id)
   error.value = ''
   notice.value = ''
   try {
@@ -876,7 +923,7 @@ async function changeAccess(p, nextAccess) {
     error.value = formatUserError(e, '更新访问权限失败')
     await reloadLocal().catch(() => {})
   } finally {
-    if (!isUnmounted) busyId.value = ''
+    clearBusy(p.id)
   }
 }
 
@@ -890,9 +937,15 @@ async function disableLocal(p) {
 
 async function uninstall(p) {
   if (isUnmounted) return
-  if (!confirm(`确定卸载「${p.name}」？预置插件不可卸载。`)) return
-  if (isUnmounted) return
-  busyId.value = p.id
+  const ok = await appConfirm({
+    title: '卸载插件',
+    message: `确定卸载「${p.name}」？`,
+    hint: '预置插件不可卸载。',
+    confirmText: '卸载',
+    danger: true,
+  })
+  if (!ok || isUnmounted || isBusy(p.id)) return
+  markBusy(p.id)
   error.value = ''
   notice.value = ''
   try {
@@ -903,15 +956,15 @@ async function uninstall(p) {
     if (isUnmounted) return
     error.value = formatUserError(e, '卸载失败')
   } finally {
-    if (!isUnmounted) busyId.value = ''
+    clearBusy(p.id)
   }
   if (isUnmounted) return
   reloadOnline(false).catch(() => {})
 }
 
 async function installOnline(p) {
-  if (isUnmounted) return
-  busyId.value = p.id
+  if (isUnmounted || isBusy(p.id)) return
+  markBusy(p.id)
   error.value = ''
   notice.value = ''
   try {
@@ -923,9 +976,13 @@ async function installOnline(p) {
     notice.value = p.updateAvailable ? `已更新并启用「${p.name}」` : `已安装并启用「${p.name}」`
   } catch (e) {
     if (isUnmounted) return
-    error.value = formatUserError(e, '在线安装失败')
+    if (isRemoteFlagBlockedError(e)) {
+      await alertRemoteFlagBlocked()
+    } else {
+      error.value = formatUserError(e, '在线安装失败')
+    }
   } finally {
-    if (!isUnmounted) busyId.value = ''
+    clearBusy(p.id)
   }
   if (isUnmounted) return
   reloadOnline(true).catch(() => {})
@@ -946,7 +1003,11 @@ async function onImport(ev) {
     notice.value = '插件已导入并启用'
   } catch (e) {
     if (isUnmounted) return
-    error.value = formatUserError(e, '导入失败')
+    if (isRemoteFlagBlockedError(e)) {
+      await alertRemoteFlagBlocked()
+    } else {
+      error.value = formatUserError(e, '导入失败')
+    }
   } finally {
     if (!isUnmounted) busy.value = false
   }

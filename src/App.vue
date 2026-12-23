@@ -148,32 +148,35 @@
             <Teleport to="body">
               <div
                 v-if="showDesktopThirdParty"
+                ref="desktopThirdPartyFlyoutRef"
                 class="third-party-flyout card"
                 role="menu"
                 :style="desktopThirdPartyStyle"
               >
                 <p class="third-party-flyout-title">第三方插件</p>
-                <template v-if="thirdPartyNavItems.length">
-                  <router-link
-                    v-for="item in thirdPartyNavItems"
-                    :key="item.id"
-                    :to="item.path"
-                    class="third-party-flyout-item"
-                    :class="{ active: isThirdPartyItemActive(item) }"
-                    role="menuitem"
-                    @click="onThirdPartyNav(item.path)"
-                  >
-                    <span class="third-party-flyout-icon" aria-hidden="true">
-                      <svg v-if="item.kind === 'mv'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="m10 9.2 5.2 2.8L10 14.8V9.2z" fill="currentColor" stroke="none"/></svg>
-                      <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1"/></svg>
-                    </span>
-                    <span class="third-party-flyout-text">
-                      <span class="third-party-flyout-name">{{ item.name }}</span>
-                      <span v-if="item.desc" class="third-party-flyout-desc">{{ item.desc }}</span>
-                    </span>
-                  </router-link>
-                </template>
-                <p v-else class="third-party-flyout-empty">暂无已启用的第三方插件</p>
+                <div class="third-party-flyout-scroll">
+                  <template v-if="thirdPartyNavItems.length">
+                    <router-link
+                      v-for="item in thirdPartyNavItems"
+                      :key="item.id"
+                      :to="item.path"
+                      class="third-party-flyout-item"
+                      :class="{ active: isThirdPartyItemActive(item) }"
+                      role="menuitem"
+                      @click="onThirdPartyNav(item.path)"
+                    >
+                      <span class="third-party-flyout-icon" aria-hidden="true">
+                        <svg v-if="item.kind === 'mv'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="m10 9.2 5.2 2.8L10 14.8V9.2z" fill="currentColor" stroke="none"/></svg>
+                        <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1"/></svg>
+                      </span>
+                      <span class="third-party-flyout-text">
+                        <span class="third-party-flyout-name">{{ item.name }}</span>
+                        <span v-if="item.desc" class="third-party-flyout-desc">{{ item.desc }}</span>
+                      </span>
+                    </router-link>
+                  </template>
+                  <p v-else class="third-party-flyout-empty">暂无已启用的第三方插件</p>
+                </div>
                 <router-link
                   to="/plugins"
                   class="third-party-flyout-store"
@@ -652,28 +655,30 @@
         </button>
         <div v-if="showMobileThirdParty" class="third-party-mobile-sheet card" role="menu">
           <p class="third-party-sheet-title">第三方插件</p>
-          <template v-if="thirdPartyNavItems.length">
-            <router-link
-              v-for="item in thirdPartyNavItems"
-              :key="item.id"
-              :to="item.path"
-              class="mobile-more-item"
-              :class="{ active: isThirdPartyItemActive(item) }"
-              role="menuitem"
-              @click="onThirdPartyNav(item.path); closeMobileThirdParty()"
-            >
-              <svg v-if="item.kind === 'mv'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="2.5" y="5" width="19" height="14" rx="2.2"/>
-                <path d="m10 9.2 5.2 2.8L10 14.8V9.2z" fill="currentColor" stroke="none"/>
-              </svg>
-              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="3.5"/>
-                <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1"/>
-              </svg>
-              <span>{{ item.name }}</span>
-            </router-link>
-          </template>
-          <p v-else class="third-party-sheet-empty">暂无已启用的第三方插件</p>
+          <div class="third-party-sheet-scroll">
+            <template v-if="thirdPartyNavItems.length">
+              <router-link
+                v-for="item in thirdPartyNavItems"
+                :key="item.id"
+                :to="item.path"
+                class="mobile-more-item"
+                :class="{ active: isThirdPartyItemActive(item) }"
+                role="menuitem"
+                @click="onThirdPartyNav(item.path); closeMobileThirdParty()"
+              >
+                <svg v-if="item.kind === 'mv'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2.5" y="5" width="19" height="14" rx="2.2"/>
+                  <path d="m10 9.2 5.2 2.8L10 14.8V9.2z" fill="currentColor" stroke="none"/>
+                </svg>
+                <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3.5"/>
+                  <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1l2.1-2.1M17 7l2.1-2.1"/>
+                </svg>
+                <span>{{ item.name }}</span>
+              </router-link>
+            </template>
+            <p v-else class="third-party-sheet-empty">暂无已启用的第三方插件</p>
+          </div>
           <router-link
             to="/plugins"
             class="mobile-more-item third-party-sheet-store"
@@ -998,6 +1003,7 @@ const showMobileMore = ref(false)
 const mobileMoreRef = ref(null)
 const showDesktopThirdParty = ref(false)
 const desktopThirdPartyRef = ref(null)
+const desktopThirdPartyFlyoutRef = ref(null)
 const desktopThirdPartyStyle = ref({})
 const showMobileThirdParty = ref(false)
 const mobileThirdPartyRef = ref(null)
@@ -1023,19 +1029,42 @@ function placeDesktopThirdPartyFlyout() {
     desktopThirdPartyStyle.value = {}
     return
   }
+  const gap = 12
   const width = Math.min(240, Math.max(200, window.innerWidth - rect.right - 16))
+  const maxHeight = Math.max(180, window.innerHeight - gap * 2)
+  // 先按按钮对齐；超出视口时上移，且整体高度不超过可视区域
   let top = rect.top
-  const estimatedHeight = 56 + Math.max(1, thirdPartyNavItems.value.length) * 52 + 48
-  if (top + estimatedHeight > window.innerHeight - 12) {
-    top = Math.max(12, window.innerHeight - estimatedHeight - 12)
+  const estimatedHeight = Math.min(
+    maxHeight,
+    56 + Math.max(1, thirdPartyNavItems.value.length) * 56 + 52,
+  )
+  if (top + estimatedHeight > window.innerHeight - gap) {
+    top = Math.max(gap, window.innerHeight - estimatedHeight - gap)
   }
   desktopThirdPartyStyle.value = {
     position: 'fixed',
     top: `${Math.round(top)}px`,
     left: `${Math.round(rect.right + 10)}px`,
     width: `${Math.round(width)}px`,
+    maxHeight: `${Math.round(maxHeight)}px`,
     zIndex: 320,
   }
+  // 渲染后再按真实高度微调，避免估算偏差仍被裁切
+  nextTick(() => {
+    const flyout = desktopThirdPartyFlyoutRef.value
+    if (!flyout || !showDesktopThirdParty.value) return
+    const h = flyout.getBoundingClientRect().height
+    let nextTop = rect.top
+    if (nextTop + h > window.innerHeight - gap) {
+      nextTop = Math.max(gap, window.innerHeight - h - gap)
+    }
+    if (Math.abs(nextTop - top) >= 1) {
+      desktopThirdPartyStyle.value = {
+        ...desktopThirdPartyStyle.value,
+        top: `${Math.round(nextTop)}px`,
+      }
+    }
+  })
 }
 
 function toggleDesktopThirdParty() {
@@ -1043,6 +1072,10 @@ function toggleDesktopThirdParty() {
   if (showDesktopThirdParty.value) {
     nextTick(() => placeDesktopThirdPartyFlyout())
   }
+}
+
+function onDesktopThirdPartyViewportChange() {
+  if (showDesktopThirdParty.value) placeDesktopThirdPartyFlyout()
 }
 
 function closeMobileThirdParty() {
@@ -1632,8 +1665,28 @@ function toggleTheme() {
   persistTheme(theme.value === 'light' ? 'dark' : 'light')
 }
 
+/** 远程开关变更后尽快刷新侧栏 / 第三方插件入口（与服务端 flags 轮询同量级） */
+let remoteFlagUiTimer = null
+const REMOTE_FLAG_UI_POLL_MS = 2 * 60 * 1000
+
+function stopRemoteFlagUiPoll() {
+  if (remoteFlagUiTimer) {
+    clearInterval(remoteFlagUiTimer)
+    remoteFlagUiTimer = null
+  }
+}
+
+function startRemoteFlagUiPoll() {
+  stopRemoteFlagUiPoll()
+  remoteFlagUiTimer = setInterval(() => {
+    if (!getToken() || !isSessionValid.value) return
+    loadPluginUi({ force: true }).catch(() => {})
+  }, REMOTE_FLAG_UI_POLL_MS)
+}
+
 function resetSessionScopedAppState() {
   downloadBootstrapSeq += 1
+  stopRemoteFlagUiPoll()
   try { resetPluginBootstrap() } catch {}
   try { cancelSourceFallback() } catch {}
   try { resetPlaybackForAuthChange() } catch {}
@@ -1651,6 +1704,7 @@ function resetSessionScopedAppState() {
 function initSessionScopedAppState() {
   if (!getToken() || !isSessionValid.value) return
   loadPluginUi({ force: true }).catch(() => {})
+  startRemoteFlagUiPoll()
   checkPluginStoreUpdates().catch(() => {})
   loadDownloadBootstrapSummary()
   api.paths.list().then((res) => {
@@ -1755,6 +1809,8 @@ onMounted(() => {
     checkPluginStoreUpdates().catch(() => {})
   }
   document.addEventListener('pointerdown', onMobileMorePointerDown, true)
+  window.addEventListener('resize', onDesktopThirdPartyViewportChange)
+  window.addEventListener('scroll', onDesktopThirdPartyViewportChange, true)
   offDowngradeWS = onWS('download:status', (d) => {
     if (d?.status === 'await_confirm' && d.downgradeOffer?.toQuality) {
       enqueueDowngradePrompt(d)
@@ -1811,6 +1867,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   document.removeEventListener('pointerdown', onMobileMorePointerDown, true)
+  window.removeEventListener('resize', onDesktopThirdPartyViewportChange)
+  window.removeEventListener('scroll', onDesktopThirdPartyViewportChange, true)
   offDowngradeWS?.()
   offDownloadSourceWS?.()
   offDownloadPlatformWS?.()
@@ -2026,10 +2084,13 @@ onUnmounted(() => {
   position: fixed;
   z-index: 320;
   width: 240px;
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
   padding: 10px;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow: hidden;
   box-shadow: 0 14px 36px -18px rgba(0, 0, 0, 0.55), var(--panel-inset);
 }
 .third-party-flyout-title {
@@ -2039,6 +2100,18 @@ onUnmounted(() => {
   font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--text-muted);
+  flex-shrink: 0;
+}
+.third-party-flyout-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 .third-party-flyout-item {
   display: flex;
@@ -2106,6 +2179,7 @@ onUnmounted(() => {
   color: var(--accent);
   text-decoration: none;
   background: var(--accent-muted);
+  flex-shrink: 0;
 }
 .third-party-flyout-store:hover {
   filter: brightness(1.05);
@@ -2825,11 +2899,13 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     min-width: 168px;
     width: max-content;
     max-width: min(240px, calc(100vw - 24px));
+    max-height: min(70vh, calc(100dvh - 96px));
     padding: 6px;
     z-index: 130;
     display: flex;
     flex-direction: column;
     gap: 2px;
+    overflow: hidden;
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
   }
   .third-party-sheet-title {
@@ -2839,6 +2915,18 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     font-weight: 600;
     letter-spacing: 0.06em;
     color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .third-party-sheet-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
   .third-party-sheet-empty {
     margin: 0;
@@ -2851,6 +2939,7 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     margin-top: 2px;
     border-top: 1px solid var(--border-light, rgba(255, 255, 255, 0.08));
     border-radius: 0 0 8px 8px;
+    flex-shrink: 0;
   }
 
   .mobile-more-sheet {

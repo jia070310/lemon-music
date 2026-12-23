@@ -626,7 +626,7 @@ import { ref, computed, watch, onMounted, onUnmounted, onActivated, onErrorCaptu
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { onWS } from '../ws.js'
-import { appConfirm, appPrompt } from '../stores/appDialog.js'
+import { appAlert, appConfirm, appPrompt } from '../stores/appDialog.js'
 import { reloadLibraryTracksFromServer } from '../stores/library.js'
 import AppSelect from '../components/AppSelect.vue'
 import TagEditor from './TagEditor.vue'
@@ -634,6 +634,10 @@ import QualityUpgradeDialog from '../components/QualityUpgradeDialog.vue'
 import PlaylistPacedJobPanel from '../components/PlaylistPacedJobPanel.vue'
 
 defineOptions({ name: 'FileManager' })
+
+async function uiAlert(message, title = '提示') {
+  await appAlert({ title, message: String(message || '') })
+}
 
 const route = useRoute()
 const router = useRouter()
@@ -856,7 +860,7 @@ async function scanSmallFiles() {
     smallSelected.value = new Set()
     smallScanned.value = true
   } catch (e) {
-    alert(e.message || '扫描小文件失败')
+    await uiAlert(e.message || '扫描小文件失败')
   } finally {
     smallScanning.value = false
   }
@@ -888,12 +892,12 @@ async function deleteSmallOne(file) {
     const res = await api.library.deleteFiles([filePath])
     const failed = res?.data?.failed || []
     if (failed.length) {
-      alert(failed[0]?.error || '删除失败')
+      await uiAlert(failed[0]?.error || '删除失败')
       return
     }
     pruneSmallResult(new Set([filePath]))
   } catch (e) {
-    alert(e.message || '删除失败')
+    await uiAlert(e.message || '删除失败')
   } finally {
     smallBusy.value = false
   }
@@ -917,10 +921,10 @@ async function deleteSmallSelected() {
     const deleted = new Set(data.deleted || [])
     pruneSmallResult(deleted)
     if (failed.length) {
-      alert(`${deleted.size > 0 ? `已删除 ${deleted.size} 个，` : ''}${failed.length} 个删除失败：${failed[0]?.error || ''}`)
+      await uiAlert(`${deleted.size > 0 ? `已删除 ${deleted.size} 个，` : ''}${failed.length} 个删除失败：${failed[0]?.error || ''}`)
     }
   } catch (e) {
-    alert(e.message || '批量删除失败')
+    await uiAlert(e.message || '批量删除失败')
   } finally {
     smallBusy.value = false
   }
@@ -961,7 +965,7 @@ async function scanDuplicates() {
     dupResult.value = res?.data || { groupCount: 0, fileCount: 0, groups: [] }
     dupScanned.value = true
   } catch (e) {
-    alert(e.message || '查重失败')
+    await uiAlert(e.message || '查重失败')
   } finally {
     dupScanning.value = false
   }
@@ -985,13 +989,13 @@ async function deleteDupFile(group, file) {
     const res = await api.library.deleteFiles([filePath])
     const failed = res?.data?.failed || []
     if (failed.length) {
-      alert(failed[0]?.error || '删除失败')
+      await uiAlert(failed[0]?.error || '删除失败')
       return
     }
     group.files = group.files.filter((f) => f.filePath !== filePath)
     pruneDupResult()
   } catch (e) {
-    alert(e.message || '删除失败')
+    await uiAlert(e.message || '删除失败')
   } finally {
     dupDeletingPath.value = ''
   }
@@ -1075,10 +1079,10 @@ async function runBatchDelete(list) {
     }
     pruneDupResult()
     if (failed.length) {
-      alert(`${deleted.size > 0 ? `已删除 ${deleted.size} 个，` : ''}${failed.length} 个删除失败：${failed[0]?.error || ''}`)
+      await uiAlert(`${deleted.size > 0 ? `已删除 ${deleted.size} 个，` : ''}${failed.length} 个删除失败：${failed[0]?.error || ''}`)
     }
   } catch (e) {
-    alert(e.message || '批量删除失败')
+    await uiAlert(e.message || '批量删除失败')
   } finally {
     batchDeleting.value = false
   }
@@ -1141,7 +1145,7 @@ async function scanFakeFlac() {
     fakeScanned.value = true
     fakeSelected.value = new Set()
   } catch (e) {
-    alert(e.message || '扫描失败')
+    await uiAlert(e.message || '扫描失败')
   } finally {
     fakeScanning.value = false
   }
@@ -1166,7 +1170,7 @@ async function renameFakeFile(file) {
     if (data.unchanged) return
     applyFakeRenameLocal(file.filePath, data.to, data.fileName)
   } catch (e) {
-    alert(e.message || '重命名失败')
+    await uiAlert(e.message || '重命名失败')
   } finally {
     fakeBusy.value = false
   }
@@ -1191,7 +1195,7 @@ async function fixFakeExt(file) {
     // 扩展名已正确则不再视为伪 flac，从列表移除
     pruneFakeResult([file.filePath])
   } catch (e) {
-    alert(e.message || '改扩展名失败')
+    await uiAlert(e.message || '改扩展名失败')
   } finally {
     fakeBusy.value = false
   }
@@ -1202,7 +1206,7 @@ async function fixFakeExtSelected() {
     (f) => fakeSelected.value.has(f.filePath) && f.suggestedExt && f.suggestedExt !== '.flac',
   )
   if (!list.length) {
-    alert('选中项没有可改的扩展名（需识别出真实容器）')
+    await uiAlert('选中项没有可改的扩展名（需识别出真实容器）')
     return
   }
   const ok = await appConfirm({
@@ -1227,7 +1231,7 @@ async function fixFakeExtSelected() {
     }
     pruneFakeResult(done)
     if (failed.length) {
-      alert(`已修正 ${done.length} 个，${failed.length} 个失败：${failed[0]?.error || ''}`)
+      await uiAlert(`已修正 ${done.length} 个，${failed.length} 个失败：${failed[0]?.error || ''}`)
     }
   } finally {
     fakeBusy.value = false
@@ -1249,12 +1253,12 @@ async function deleteFakeFile(file) {
     const res = await api.library.deleteFiles([file.filePath])
     const failed = res?.data?.failed || []
     if (failed.length) {
-      alert(failed[0]?.error || '删除失败')
+      await uiAlert(failed[0]?.error || '删除失败')
       return
     }
     pruneFakeResult([file.filePath])
   } catch (e) {
-    alert(e.message || '删除失败')
+    await uiAlert(e.message || '删除失败')
   } finally {
     fakeBusy.value = false
   }
@@ -1278,10 +1282,10 @@ async function deleteFakeSelected() {
     const failed = data.failed || []
     pruneFakeResult(deleted)
     if (failed.length) {
-      alert(`${deleted.length ? `已删除 ${deleted.length} 个，` : ''}${failed.length} 个失败：${failed[0]?.error || ''}`)
+      await uiAlert(`${deleted.length ? `已删除 ${deleted.length} 个，` : ''}${failed.length} 个失败：${failed[0]?.error || ''}`)
     }
   } catch (e) {
-    alert(e.message || '批量删除失败')
+    await uiAlert(e.message || '批量删除失败')
   } finally {
     fakeBusy.value = false
   }
@@ -1408,7 +1412,7 @@ async function loadOrgDirs() {
       await loadOrgFiles(orgActiveDir.value)
     }
   } catch (e) {
-    alert(e.message || '加载目录失败')
+    await uiAlert(e.message || '加载目录失败')
   } finally {
     orgLoadingDirs.value = false
   }
@@ -1462,7 +1466,7 @@ async function loadOrgFiles(dirPath) {
     orgFiles.value = (Array.isArray(res.data) ? res.data : []).filter((f) => f.filePath)
   } catch (e) {
     orgFiles.value = []
-    alert(e.message || '加载文件失败')
+    await uiAlert(e.message || '加载文件失败')
   }
 }
 
@@ -1487,11 +1491,11 @@ function toggleAllOrgFiles() {
 async function startOrganize() {
   const target = organizeTarget.value.trim()
   if (!target) {
-    alert('请填写目标目录')
+    await uiAlert('请填写目标目录')
     return
   }
   if (!orgPickedFiles.value.size) {
-    alert('请勾选要整理的音频文件')
+    await uiAlert('请勾选要整理的音频文件')
     return
   }
   const filePaths = [...orgPickedFiles.value]
@@ -1520,7 +1524,7 @@ async function startOrganize() {
       groupByInitial: organizeGroupByInitial.value,
     })
     organizeResult.value = res?.data || {}
-    alert(`整理完成：迁移 ${organizeResult.value.moved || 0} 首，跳过 ${organizeResult.value.skipped || 0} 首${organizeResult.value.failed ? `，失败 ${organizeResult.value.failed} 首` : ''}${organizeResult.value.cleanedDirs ? `，清理空目录 ${organizeResult.value.cleanedDirs} 个` : ''}`)
+    await uiAlert(`整理完成：迁移 ${organizeResult.value.moved || 0} 首，跳过 ${organizeResult.value.skipped || 0} 首${organizeResult.value.failed ? `，失败 ${organizeResult.value.failed} 首` : ''}${organizeResult.value.cleanedDirs ? `，清理空目录 ${organizeResult.value.cleanedDirs} 个` : ''}`)
     if (organizeResult.value.moved) {
       selectedPaths.value = new Set()
       orgPickedFiles.value = new Set()
@@ -1532,8 +1536,8 @@ async function startOrganize() {
       } catch {}
     }
   } catch (e) {
-    if (e.message) alert(e.message)
-    else alert('整理失败')
+    if (e.message) await uiAlert(e.message)
+    else await uiAlert('整理失败')
   } finally {
     organizing.value = false
   }

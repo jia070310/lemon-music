@@ -6,6 +6,7 @@
  *   LEMON_DAU_TOKEN   与接收端 DAU_TOKEN 一致
  *   LEMON_DAU_DISABLED=1  关闭上报
  *   LEMON_DAU_HEARTBEAT_MS  心跳间隔（默认 30 分钟；下限 5 分钟）
+ *   LEMON_DAU_FLAGS_POLL_MS 远程开关轮询（默认 2 分钟；下限 30 秒；0=仅随心跳）
  */
 import fs from 'fs'
 import path from 'path'
@@ -33,11 +34,16 @@ const HEARTBEAT_MS = Math.max(
   5 * 60 * 1000,
   Number(process.env.LEMON_DAU_HEARTBEAT_MS) || 30 * 60 * 1000,
 )
+const FLAGS_POLL_RAW = Number(process.env.LEMON_DAU_FLAGS_POLL_MS)
+const FLAGS_POLL_MS = Number.isFinite(FLAGS_POLL_RAW) && FLAGS_POLL_RAW === 0
+  ? 0
+  : Math.max(30 * 1000, Number.isFinite(FLAGS_POLL_RAW) ? FLAGS_POLL_RAW : 2 * 60 * 1000)
 const BOOT_DELAY_MS = 5 * 1000
 const MAX_ACTIVE_SEC = 30 * 60
 const TZ = 'Asia/Shanghai'
 
 let timer = null
+let flagsTimer = null
 let bootTimer = null
 let lastBeatAt = 0
 let inflight = false
@@ -327,7 +333,8 @@ export function startDauReporter(opts = {}) {
     return () => {}
   }
   console.info(
-    `[dau] 上报已启用 → ${getEndpoint()} · edition=${getDeployEdition()} · heartbeat=${Math.round(HEARTBEAT_MS / 60000)}m`,
+    `[dau] 上报已启用 → ${getEndpoint()} · edition=${getDeployEdition()} · heartbeat=${Math.round(HEARTBEAT_MS / 60000)}m`
+      + (FLAGS_POLL_MS ? ` · flags=${Math.round(FLAGS_POLL_MS / 1000)}s` : ''),
   )
 
   lastBeatAt = Date.now()
@@ -357,6 +364,15 @@ export function startDauReporter(opts = {}) {
   timer = setInterval(() => beat('heartbeat'), HEARTBEAT_MS)
   timer.unref?.()
 
+  if (flagsTimer) clearInterval(flagsTimer)
+  flagsTimer = null
+  if (FLAGS_POLL_MS > 0) {
+    flagsTimer = setInterval(() => {
+      fetchRemoteFeatureFlagsOnce({ configPath }).catch(() => {})
+    }, FLAGS_POLL_MS)
+    flagsTimer.unref?.()
+  }
+
   const onExit = () => {
     // best-effort；进程退出时不一定等得到
     try {
@@ -369,7 +385,9 @@ export function startDauReporter(opts = {}) {
   return () => {
     if (bootTimer) clearTimeout(bootTimer)
     if (timer) clearInterval(timer)
+    if (flagsTimer) clearInterval(flagsTimer)
     bootTimer = null
     timer = null
+    flagsTimer = null
   }
 }

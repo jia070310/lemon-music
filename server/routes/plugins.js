@@ -317,8 +317,15 @@ export function createPluginsRouter(deps = {}) {
       const data = await enablePlugin(id)
       res.json({ ok: true, data })
     } catch (e) {
-      const status = e?.code === 'PLUGIN_NOT_FOUND' ? 404 : 400
-      res.status(status).json({ error: formatUserError(e, '启用插件失败') })
+      const code = e?.code || 'ENABLE_FAILED'
+      // 用 400 而非 403，避免前端 formatUserError 把「403」误映射成音源版权文案
+      const status = code === 'PLUGIN_NOT_FOUND' ? 404 : 400
+      res.status(status).json({
+        error: code === 'REMOTE_FLAG_BLOCKED'
+          ? '因版权问题无法启用'
+          : formatUserError(e, '启用插件失败'),
+        code,
+      })
     }
   })
 

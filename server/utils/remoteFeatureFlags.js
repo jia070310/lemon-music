@@ -10,9 +10,9 @@ export const REMOTE_FLAG_DEFAULTS = Object.freeze({
   podcastPublicCatalog: true,
   /** 电台公共目录（热门/国内/FM） */
   radioPublicCatalog: true,
-  /** 官方默认商店是否展示 community.mv */
+  /** 官方默认商店是否列出 community.mv（已安装用户不受影响） */
   officialStorePluginMv: true,
-  /** 官方默认商店是否展示 community.online-sources */
+  /** 官方默认商店是否列出 community.online-sources（已安装用户不受影响） */
   officialStorePluginOnlineSources: true,
 })
 
@@ -24,6 +24,29 @@ const OFFICIAL_STORE_PLUGIN_IDS = Object.freeze({
 let cached = { ...REMOTE_FLAG_DEFAULTS }
 let cachedAt = 0
 let configPathRef = ''
+/** @type {null | ((flags: Record<string, boolean>, prev: Record<string, boolean>) => void | Promise<void>)} */
+let changeHandler = null
+
+/** 开关落盘/内存更新后回调（用于停用已装官方插件等） */
+export function setRemoteFeatureFlagsChangeHandler(handler) {
+  changeHandler = typeof handler === 'function' ? handler : null
+}
+
+function notifyFlagsChanged(next, prev) {
+  if (!changeHandler) return
+  try {
+    const ret = changeHandler({ ...next }, { ...prev })
+    if (ret && typeof ret.then === 'function') {
+      ret.catch((e) => console.warn('[remote-flags] change handler:', e?.message || e))
+    }
+  } catch (e) {
+    console.warn('[remote-flags] change handler:', e?.message || e)
+  }
+}
+
+export function getOfficialStorePluginFlagMap() {
+  return { ...OFFICIAL_STORE_PLUGIN_IDS }
+}
 
 function flagsFile(configPath) {
   return path.join(String(configPath || configPathRef || ''), 'remote-feature-flags.json')
@@ -69,7 +92,9 @@ export function setRemoteFeatureFlagsConfigPath(configPath) {
 }
 
 export function loadRemoteFeatureFlagsFromDisk(configPath = configPathRef) {
-  const fp = flagsFile(configPath)
+  const resolved = String(configPath || configPathRef || process.env.CONFIG_PATH || '').trim()
+  if (resolved && resolved !== configPathRef) configPathRef = resolved
+  const fp = flagsFile(resolved)
   if (!fp || fp === 'remote-feature-flags.json') {
     cached = envOverrides({ ...REMOTE_FLAG_DEFAULTS })
     return cached
@@ -87,23 +112,27 @@ export function loadRemoteFeatureFlagsFromDisk(configPath = configPathRef) {
 }
 
 export function saveRemoteFeatureFlags(flags, configPath = configPathRef) {
+  const prev = { ...cached }
   const next = envOverrides(normalizeRemoteFeatureFlags(flags))
+  const changed = Object.keys(REMOTE_FLAG_DEFAULTS).some((k) => prev[k] !== next[k])
   cached = next
   cachedAt = Date.now()
   const fp = flagsFile(configPath)
-  if (!fp || fp === 'remote-feature-flags.json') return next
-  try {
-    fs.mkdirSync(path.dirname(fp), { recursive: true })
-    const tmp = `${fp}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify({
-      flags: next,
-      updatedAt: cachedAt,
-      source: 'dau',
-    }, null, 2), 'utf8')
-    fs.renameSync(tmp, fp)
-  } catch (e) {
-    console.warn('[remote-flags] 写入失败:', e?.message || e)
+  if (fp && fp !== 'remote-feature-flags.json') {
+    try {
+      fs.mkdirSync(path.dirname(fp), { recursive: true })
+      const tmp = `${fp}.${process.pid}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify({
+        flags: next,
+        updatedAt: cachedAt,
+        source: 'dau',
+      }, null, 2), 'utf8')
+      fs.renameSync(tmp, fp)
+    } catch (e) {
+      console.warn('[remote-flags] 写入失败:', e?.message || e)
+    }
   }
+  if (changed) notifyFlagsChanged(next, prev)
   return next
 }
 

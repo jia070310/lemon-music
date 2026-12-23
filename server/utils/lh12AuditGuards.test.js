@@ -236,7 +236,7 @@ test('HOST-LH12-002: 第三方 GitHub 商店 URL 绝不静默混入官方目录�
   assert.ok(c2.every((u) => !u.includes('jia070310/lemon-music')))
 
   const official = catalogCandidateUrls(DEFAULT_STORE_CATALOG_URL)
-  assert.ok(official.some((u) => u.includes('github.com/jia070310/lemon-music/raw/main/plugin-packs/catalog.json')))
+  assert.ok(official.some((u) => u.includes('github.com/jia070310/lemon-music-plugin/raw/main/catalog.json')))
 })
 
 test('HOST-LH12-002: tryLocalZipForUrl 仅允许官方仓库路径且防目录穿越', () => {

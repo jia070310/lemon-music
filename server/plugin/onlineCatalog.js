@@ -18,13 +18,13 @@ const LOCAL_CATALOG = path.resolve(PLUGIN_PACKS_DIR, 'catalog.json')
 /** 在线插件包下载体积硬上限（与本地 /import 保持一致：40 MB） */
 export const MAX_ONLINE_ZIP_BYTES = 40 * 1024 * 1024
 
-const REPO = 'jia070310/lemon-music'
+const REPO = 'jia070310/lemon-music-plugin'
 const BRANCH = 'main'
-/** 官方默认商店目录（仓库 plugin-packs/catalog.json） */
+/** 官方默认商店目录（独立插件仓根目录 catalog.json） */
 export const DEFAULT_STORE_CATALOG_URL =
-  `https://raw.githubusercontent.com/${REPO}/${BRANCH}/plugin-packs/catalog.json`
+  `https://raw.githubusercontent.com/${REPO}/${BRANCH}/catalog.json`
 export const OFFICIAL_STORE_ID = 'official'
-const CATALOG_GITHUB = `https://github.com/${REPO}/raw/${BRANCH}/plugin-packs/catalog.json`
+const CATALOG_GITHUB = `https://github.com/${REPO}/raw/${BRANCH}/catalog.json`
 /** 多商店配置；兼容旧单地址 key */
 const STORE_LIST_SETTING_KEY = 'plugins.storeCatalogs'
 const STORE_URL_LEGACY_KEY = 'plugins.storeCatalogUrl'
@@ -861,6 +861,7 @@ export const ALLOWED_PLUGIN_STORE_ERROR_CODES = Object.freeze(new Set([
   'PLUGIN_DEP_MISSING',
   'ENABLE_AFTER_IMPORT_FAILED',
   'PLUGIN_NOT_FOUND',
+  'REMOTE_FLAG_BLOCKED',
   DEFAULT_PLUGIN_STORE_ERROR_CODE,
 ]))
 
@@ -907,6 +908,7 @@ const CONTROLLED_PLUGIN_STORE_ERRORS = {
   PLUGIN_DEP_MISSING: '插件缺少运行所需依赖',
   ENABLE_AFTER_IMPORT_FAILED: '插件已导入但启用失败，请检查插件兼容性',
   PLUGIN_NOT_FOUND: '插件不存在',
+  REMOTE_FLAG_BLOCKED: '因版权问题无法启用',
   PLUGIN_STORE_ERROR: '插件商店操作失败',
 }
 

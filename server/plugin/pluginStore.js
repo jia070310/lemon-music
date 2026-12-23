@@ -24,7 +24,10 @@ import {
   unregisterPlugin,
 } from './capabilityRegistry.js'
 import { getPluginUiSnapshot } from './uiRegistry.js'
-import { getRemoteFeatureFlags } from '../utils/remoteFeatureFlags.js'
+import {
+  getRemoteFeatureFlags,
+  loadRemoteFeatureFlagsFromDisk,
+} from '../utils/remoteFeatureFlags.js'
 import {
   canUserAccessPlugin,
   getEffectivePluginAccess,
@@ -544,6 +547,8 @@ export async function bootPlugins({ force = false } = {}) {
     if (prevBoot) {
       try { await prevBoot } catch {}
     }
+    // 引导前再读一次磁盘开关（播客/电台公共页等）；商店插件开关仅影响官方目录展示
+    try { loadRemoteFeatureFlagsFromDisk() } catch {}
     const state = ensureState()
     const enabledSet = new Set(state.enabled)
     // 清理已不再处于 enabled 列表中的活跃插件，避免 force 重引导遗留孤儿实例
@@ -620,6 +625,7 @@ export function getPluginBootstrap(userOrOpts = null, deps = {}) {
   const hasOnlineSubsonic = hasVisibleCap('onlineSubsonic')
 
   const remoteFlags = getRemoteFeatureFlags()
+  // 官方商店 MV / 音源包开关只影响官方目录是否列出，不关停已装插件
 
   return {
     ...catalog,
