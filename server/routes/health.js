@@ -15,6 +15,11 @@ healthRouter.get('/', async (_req, res) => {
     const { getDiscoverFeedWarmStatus } = await import('../utils/discoverFeedWarm.js')
     discoverWarm = getDiscoverFeedWarmStatus()
   } catch {}
+  let mixWarm = null
+  try {
+    const { getLibraryMixWarmStatus } = await import('../utils/libraryMixWarm.js')
+    mixWarm = getLibraryMixWarmStatus()
+  } catch {}
   res.json({
     ok: true,
     uptime: Math.floor(process.uptime()),
@@ -30,5 +35,6 @@ healthRouter.get('/', async (_req, res) => {
     },
     downloads,
     discoverWarm,
+    mixWarm,
   })
 })

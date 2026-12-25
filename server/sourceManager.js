@@ -1053,7 +1053,15 @@ export async function requestSourceWithMeta(source, action, info, options = {}) 
       }
     } catch (e) {
       lastErr = e
-      console.warn(`[音源] ${entry.id} ${action}/${source} 失败: ${e?.message || e}`)
+      const msg = String(e?.message || e || '')
+      // 音源脚本不支持的动作（如 lyric/wy）属能力缺失，不是故障：降级为 debug，避免刷屏
+      if (/action not support|not support(ed)? action|unsupported action/i.test(msg)) {
+        if (process.env.LEMON_DEBUG_SOURCE === '1') {
+          console.debug(`[音源] ${entry.id} ${action}/${source} 不支持: ${msg}`)
+        }
+      } else {
+        console.warn(`[音源] ${entry.id} ${action}/${source} 失败: ${msg}`)
+      }
     }
   }
 

@@ -13,6 +13,28 @@ let activeRequests = 0
 const requestWaitQueue = []
 
 let unauthorizedRedirecting = false
+let lastUnauthorizedLogAt = 0
+const UNAUTHORIZED_LOG_INTERVAL_MS = 30 * 1000
+
+function logRequestFailure(url, options, err, attempt) {
+  const method = String(options.method || 'GET').toUpperCase()
+  if (err?.unauthorized) {
+    // 未登录/登录过期：redirectAfterUnauthorized 已触发跳转，这里只做低频 warn，避免轮询接口刷满错误日志
+    const now = Date.now()
+    if (now - lastUnauthorizedLogAt < UNAUTHORIZED_LOG_INTERVAL_MS) return
+    lastUnauthorizedLogAt = now
+    logRuntime('warn', 'api', `${method} ${url} 未登录或登录已过期`, {
+      attempt: attempt + 1,
+      code: 'UNAUTHORIZED',
+      unauthorized: true,
+    })
+    return
+  }
+  logRuntime('error', 'api', `${method} ${url} ${err?.message || err}`, {
+    attempt: attempt + 1,
+    code: err?.code || '',
+  })
+}
 
 async function redirectAfterUnauthorized() {
   if (unauthorizedRedirecting) return
@@ -117,7 +139,10 @@ async function requestOnce(url, options = {}) {
 
     if (res.status === 401 && data.code === 'UNAUTHORIZED' && !url.startsWith('/auth/')) {
       await redirectAfterUnauthorized()
-      throw new Error(data.error || '未登录或登录已过期')
+      const authErr = new Error(data.error || '未登录或登录已过期')
+      authErr.unauthorized = true
+      authErr.code = 'UNAUTHORIZED'
+      throw authErr
     }
 
     if (!res.ok) {
@@ -171,10 +196,7 @@ async function request(url, options = {}) {
       const canRetry = attempt < retries && (e?.transient || isTransientRequestError(e))
       if (!canRetry) {
         if (!e?.aborted && !String(url).startsWith('/health') && !String(url).startsWith('/about')) {
-          logRuntime('error', 'api', `${String(options.method || 'GET').toUpperCase()} ${url} ${e?.message || e}`, {
-            attempt: attempt + 1,
-            code: e?.code || '',
-          })
+          logRequestFailure(url, options, e, attempt)
         }
         throw e
       }
@@ -606,6 +628,15 @@ export const api = {
     }),
   },
   library: {
+    /** 每日推荐 / 推荐歌单 设备侧索引（后台静默预热，开页只读盘） */
+    mixIndex: (options = {}) => {
+      const qs = options.force ? '?force=1' : ''
+      return request(`/library/mix-index${qs}`, {
+        timeout: 20000,
+        retries: 0,
+        ...options,
+      })
+    },
     tracks: (params = {}) => {
       const q = new URLSearchParams()
       for (const [k, v] of Object.entries(params || {})) {

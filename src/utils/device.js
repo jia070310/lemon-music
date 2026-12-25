@@ -83,6 +83,48 @@ export function isMobileUiContext(maxWidth = 860) {
  * effectiveType 误报成 3g，不能单凭它判定；本机/局域网访问直接视为非弱网。
  * type 为空时也绝不能只靠 effectiveType===3g（千兆 Wi‑Fi 误报极常见）。
  */
+/**
+ * 被动测速：部分浏览器（iOS Safari / iOS Chrome）没有 Network Information API，
+ * navigator.connection 恒为空，导致流量/弱网永远判不出来。
+ * 用真实播放事件的等待时长 / 缓冲增速作为弱网兜底证据，带 TTL。
+ */
+const MEASURED_SLOW_TTL_MS = 30 * 60 * 1000
+const MEASURED_GOOD_TTL_MS = 10 * 60 * 1000
+let measuredSlowUntil = 0
+let measuredGoodUntil = 0
+
+/** 开播/中途等待超过该毫秒数视为弱网证据 */
+export function noteAudioWaitMs(ms) {
+  const n = Number(ms) || 0
+  if (n >= 8000) {
+    measuredSlowUntil = Date.now() + MEASURED_SLOW_TTL_MS
+    measuredGoodUntil = 0
+  } else if (n > 0 && n <= 2500) {
+    measuredGoodUntil = Date.now() + MEASURED_GOOD_TTL_MS
+    measuredSlowUntil = 0
+  }
+}
+
+/** 缓冲推进速度过低（bytesPerSec）视为弱网证据 */
+export function noteBufferedRate(bytesPerSec) {
+  const n = Number(bytesPerSec) || 0
+  if (n > 0 && n < 48 * 1024) {
+    measuredSlowUntil = Date.now() + MEASURED_SLOW_TTL_MS
+    measuredGoodUntil = 0
+  } else if (n >= 160 * 1024) {
+    measuredGoodUntil = Date.now() + MEASURED_GOOD_TTL_MS
+    measuredSlowUntil = 0
+  }
+}
+
+export function isMeasuredSlowNetwork() {
+  return measuredSlowUntil > Date.now()
+}
+
+export function isMeasuredGoodNetwork() {
+  return measuredGoodUntil > Date.now()
+}
+
 export function isConstrainedNetwork() {
   if (typeof navigator === 'undefined') return false
   try {
@@ -92,6 +134,7 @@ export function isConstrainedNetwork() {
       if (isLoopbackHost(h) || isLikelyLanHost(h)) return false
     }
   } catch {}
+  if (isMeasuredSlowNetwork()) return true
   try {
     const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection
     if (!c) return false
@@ -119,7 +162,8 @@ export function isConstrainedNetwork() {
 
 /**
  * 是否蜂窝移动流量（用于「WiFi / 移动流量」分档试听音质）。
- * 无 Network Information API 或无法判定时视为非蜂窝（走 WiFi 偏好）。
+ * 无 Network Information API 或无法判定时视为非蜂窝（走 WiFi 偏好）；
+ * 但若被动测速判定为弱网，则按蜂窝处理，保证 iOS 上也能触发弱网转码。
  */
 export function isCellularNetwork() {
   if (typeof navigator === 'undefined') return false
@@ -129,6 +173,7 @@ export function isCellularNetwork() {
       if (isLoopbackHost(h) || isLikelyLanHost(h)) return false
     }
   } catch {}
+  if (isMeasuredSlowNetwork()) return true
   try {
     const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection
     if (!c) return false

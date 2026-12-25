@@ -397,6 +397,7 @@ import { useQualityMenuPosition } from '../utils/qualityMenu.js'
 import { playlistPickTarget, addTracksToPickingPlaylist, importPlaylistFromLoaded } from '../stores/library.js'
 import { assertActiveSourceForDownload } from '../stores/downloadGuard.js'
 import { currentUser } from '../utils/auth.js'
+import { syncMixIndexFromServer } from '../stores/libraryMix.js'
 import {
   buildCacheKey,
   cacheUserPart,
@@ -562,6 +563,24 @@ let playlistSeq = 0
 let playlistFetchAbort = null
 let recommendAbort = null
 let homeFeedAbort = null
+/** 设备侧推荐索引：定时对比服务端时间戳，有更新才覆盖本地缓存 */
+let mixIndexTimer = 0
+const MIX_INDEX_POLL_MS = 5 * 60 * 1000
+
+function startMixIndexPoll() {
+  if (mixIndexTimer) return
+  mixIndexTimer = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    syncMixIndexFromServer().catch(() => {})
+  }, MIX_INDEX_POLL_MS)
+}
+
+function stopMixIndexPoll() {
+  if (mixIndexTimer) {
+    clearInterval(mixIndexTimer)
+    mixIndexTimer = 0
+  }
+}
 
 function cancelPlaylistFetch() {
   playlistFetchAbort?.abort()
@@ -849,6 +868,12 @@ function loadHomeFeed() {
       loadNewAlbums({ signal: controller.signal })
       loadRecommend({ signal: controller.signal })
     }, 2200)
+    // 页面加载完成后静默拉取设备侧推荐索引（带时间戳缓存到本地，定时对比服务端更新）
+    runIdle(() => {
+      if (homeFeedAbort !== controller) return
+      syncMixIndexFromServer().catch(() => {})
+      startMixIndexPoll()
+    }, 2600)
   })
 }
 
@@ -1145,6 +1170,7 @@ onUnmounted(() => {
   cancelPlaylistFetch()
   cancelRecommendFetch()
   cancelHomeFeed()
+  stopMixIndexPoll()
 })
 
 function isSelected(item, i) {

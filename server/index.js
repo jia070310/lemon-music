@@ -310,6 +310,9 @@ function shutdown(signal) {
   import('./utils/discoverFeedWarm.js')
     .then(({ stopDiscoverFeedWarm }) => stopDiscoverFeedWarm())
     .catch(() => {})
+  import('./utils/libraryMixWarm.js')
+    .then(({ stopLibraryMixWarm }) => stopLibraryMixWarm())
+    .catch(() => {})
   const finish = () => {
     listenBundle.close(() => {
       if (SOCKET_PATH) {
@@ -455,6 +458,13 @@ function startBootJobs() {
       .then(({ startDiscoverFeedWarm }) => startDiscoverFeedWarm())
       .catch(() => {})
   }, 30 * 60 * 1000).unref?.()
+
+  // 7b) ~3min：每日推荐 / 推荐歌单 设备侧索引静默预热（之后每 6h 一轮，跨日自动重建）
+  setTimeout(() => {
+    import('./utils/libraryMixWarm.js')
+      .then(({ startLibraryMixWarm }) => startLibraryMixWarm())
+      .catch(() => {})
+  }, 3 * 60 * 1000).unref?.()
 
   // 8) ~35min：情绪分析补跑（最耗 CPU，最后）
   setTimeout(() => {

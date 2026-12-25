@@ -45,6 +45,7 @@ let started = false
 let running = false
 let lastRunAt = 0
 let lastError = ''
+let failStreak = 0
 let lastUpserted = 0
 let lastPruned = 0
 let lastSourceUrl = ''
@@ -158,6 +159,7 @@ export async function syncHacksFmCatalogOnce() {
     lastSourceUrl = listUrl
     lastStationCount = stations.length
     lastRunAt = Date.now()
+    failStreak = 0
     console.log(
       `[hacks-fm] sync +${lastUpserted} prune=${lastPruned} stations=${stations.length} src=${listUrl}`,
     )
@@ -169,7 +171,11 @@ export async function syncHacksFmCatalogOnce() {
     }
   } catch (e) {
     lastError = e?.message || String(e)
-    console.warn('[hacks-fm] sync failed:', lastError)
+    // 外部目录源不稳定：连续失败时只告警一次（恢复后重新计数），避免定时刷屏
+    failStreak += 1
+    if (failStreak === 1 || failStreak % 20 === 0) {
+      console.warn(`[hacks-fm] sync failed (streak=${failStreak}):`, lastError)
+    }
     throw e
   } finally {
     running = false

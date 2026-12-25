@@ -2165,6 +2165,7 @@ import {
   PLAYER_PLAY_QUALITY_WIFI_KEY,
   PLAYER_PLAY_QUALITY_MOBILE_KEY,
   PLAYER_SMOOTH_STREAM_KEY,
+  PLAYER_SMOOTH_STREAM_LOCAL_KEY,
   PLAYER_AUDIO_CACHE_ENABLED_KEY,
   PLAYER_AUDIO_CACHE_MAX_MB_KEY,
   AUDIO_CACHE_MAX_MB_OPTIONS,
@@ -4550,15 +4551,33 @@ onMounted(async () => {
     if (settings['download.lyricStyle'] !== 'word') settings['download.lyricStyle'] = 'line'
     if (!settings['download.lrcFormat']) settings['download.lrcFormat'] = 'utf8'
     if (settings[PLAYER_SMOOTH_STREAM_KEY] == null) {
-      // 与播放器一致：iOS 默认开，并写入设置避免开关状态漂移
+      // 与播放器一致：优先本机兜底（用户在弱网弹窗里点过「开启」），否则 iOS 默认开；
+      // 并写入设置避免开关状态漂移
       try {
         const { isIosLikeDevice } = await import('../utils/device.js')
-        settings[PLAYER_SMOOTH_STREAM_KEY] = isIosLikeDevice() ? 'true' : 'false'
+        let localFallback = null
+        try {
+          const v = localStorage.getItem(PLAYER_SMOOTH_STREAM_LOCAL_KEY)
+          if (v === 'true') localFallback = true
+          else if (v === 'false') localFallback = false
+        } catch {}
+        settings[PLAYER_SMOOTH_STREAM_KEY] = (localFallback != null ? localFallback : isIosLikeDevice()) ? 'true' : 'false'
       } catch {
         settings[PLAYER_SMOOTH_STREAM_KEY] = 'false'
       }
       try {
         await api.settings.update({ [PLAYER_SMOOTH_STREAM_KEY]: settings[PLAYER_SMOOTH_STREAM_KEY] })
+      } catch {}
+    } else {
+      // 服务端已有值：若本机兜底被弱网弹窗改过（登录失效时写不进服务端），以本机为准并回写服务端
+      try {
+        const v = localStorage.getItem(PLAYER_SMOOTH_STREAM_LOCAL_KEY)
+        if (v === 'true' || v === 'false') {
+          if (v !== settings[PLAYER_SMOOTH_STREAM_KEY]) {
+            settings[PLAYER_SMOOTH_STREAM_KEY] = v
+            try { await api.settings.update({ [PLAYER_SMOOTH_STREAM_KEY]: v }) } catch {}
+          }
+        }
       } catch {}
     }
     if (settings[AUDIO_CACHE_ENABLED_KEY] == null) settings[AUDIO_CACHE_ENABLED_KEY] = 'true'
@@ -5550,6 +5569,13 @@ async function toggleSmoothStreamSetting() {
   const currentlyOn = settings[PLAYER_SMOOTH_STREAM_KEY] !== 'false'
   const turningOn = currentlyOn === false
   settings[PLAYER_SMOOTH_STREAM_KEY] = turningOn ? 'true' : 'false'
+  // 先写本地兜底：即使登录失效（401）或断网，本机也能立即生效，不再出现「开了弱网转码却不转」
+  // 说明：本机兜底是「最近一次用户在界面上明确选择的值」；关掉时应清掉兜底，
+  // 否则服务端缺失时的默认值（iOS 默认开）会把用户的关闭覆盖掉。
+  try {
+    if (turningOn) localStorage.setItem(PLAYER_SMOOTH_STREAM_LOCAL_KEY, 'true')
+    else localStorage.removeItem(PLAYER_SMOOTH_STREAM_LOCAL_KEY)
+  } catch {}
   try {
     await api.settings.update({ [PLAYER_SMOOTH_STREAM_KEY]: settings[PLAYER_SMOOTH_STREAM_KEY] })
     await loadPlayerSettings()
@@ -5560,7 +5586,14 @@ async function toggleSmoothStreamSetting() {
       'success',
     )
   } catch (e) {
-    showToast(e.message, 'error')
+    // 服务端写失败（常见 401）：本地兜底仍生效，如实提示用户
+    try { await loadPlayerSettings() } catch {}
+    showToast(
+      turningOn
+        ? '已在本机开启弱网自动转码（登录已失效，暂未同步到服务端；重新登录后会同步）'
+        : '已在本机关闭弱网自动转码（登录已失效，暂未同步到服务端；重新登录后会同步）',
+      'warning',
+    )
   }
 }
 

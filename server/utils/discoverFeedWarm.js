@@ -35,6 +35,8 @@ const WARM_INITIAL_DELAY_MS = (() => {
 })()
 const FAIL_STREAK_COOL = 3
 const SOURCE_COOL_MS = 30 * 60 * 1000
+/** 与前端发现页首屏预取对齐（Discover.vue RECOMMEND_IDLE_LIMIT / 新歌新碟 42） */
+const WARM_PAGE_LIMIT = 42
 
 const warmLimiter = createLimiter(2)
 let timer = null
@@ -101,21 +103,21 @@ function buildWarmJobs(source) {
 
   for (const sort of ['new', 'hot']) {
     jobs.push({
-      key: buildDiscoverFeedKey(['recommend', source, sort, 1, 20]),
-      run: () => fetchRecommendPlaylists(source, sort, 1, 20),
+      key: buildDiscoverFeedKey(['recommend', source, sort, 1, WARM_PAGE_LIMIT]),
+      run: () => fetchRecommendPlaylists(source, sort, 1, WARM_PAGE_LIMIT),
       label: `recommend:${source}:${sort}`,
       source,
     })
   }
   jobs.push({
-    key: buildDiscoverFeedKey(['newsongs', source, songRegion, 1, 27]),
-    run: () => fetchNewSongs(source, songRegion, 1, 27),
+    key: buildDiscoverFeedKey(['newsongs', source, songRegion, 1, WARM_PAGE_LIMIT]),
+    run: () => fetchNewSongs(source, songRegion, 1, WARM_PAGE_LIMIT),
     label: `newsongs:${source}`,
     source,
   })
   jobs.push({
-    key: buildDiscoverFeedKey(['newalbums', source, albumRegion, 1, 20]),
-    run: () => fetchNewAlbums(source, albumRegion, 1, 20),
+    key: buildDiscoverFeedKey(['newalbums', source, albumRegion, 1, WARM_PAGE_LIMIT]),
+    run: () => fetchNewAlbums(source, albumRegion, 1, WARM_PAGE_LIMIT),
     label: `newalbums:${source}`,
     source,
   })

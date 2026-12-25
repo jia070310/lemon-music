@@ -507,6 +507,7 @@ import {
   dailyRefreshUi,
   recoPlaylists,
   refreshLibraryMix,
+  syncMixIndexFromServer,
   saveDailyMixPlaylist,
   loadNetworkPlaylistTracks,
   listEnabledMixPlatforms,
@@ -935,7 +936,10 @@ onMounted(() => {
     runIdle(() => { loadScanSummary() }, 1600)
   })
   const deferHeavy = () => {
-    refreshLibraryMix().catch(() => {})
+    // 先按时间戳对比服务端索引（后台已预热则直接命中本地缓存），再刷新推荐
+    syncMixIndexFromServer()
+      .catch(() => {})
+      .finally(() => { refreshLibraryMix().catch(() => {}) })
     scanLibrary(api, {
       resync: true,
       onError: (msg) => showToast(msg, 'error'),

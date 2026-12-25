@@ -11,6 +11,7 @@
  * 手机用 http://192.168.x.x 访问时 caches 不可用，必须靠内存热缓存覆盖「刚播完再切回」。
  */
 import { playUrlCacheKey } from './playUrlCache.js'
+import { isConstrainedNetwork, isCellularNetwork } from './device.js'
 
 const CACHE_NAME = 'lemon-play-audio-v1'
 const INDEX_KEY = 'lemon-play-audio-index-v1'
@@ -259,6 +260,10 @@ async function persistBlobToCacheStorage(key, blob, quality = '') {
  */
 export function scheduleStorePlayAudio(item, source, quality, url, opts = {}) {
   if (!prefs.enabled) return
+  // 弱网 / 蜂窝流量下不做二次拉取预缓存：会与正在播放的流抢带宽，导致缓冲变慢甚至停播
+  try {
+    if (isConstrainedNetwork() || isCellularNetwork()) return
+  } catch {}
   const key = buildPlayAudioCacheKey(item, source, quality)
   const rawUrl = String(url || '').trim()
   if (!key || !rawUrl) return
@@ -298,6 +303,10 @@ export function scheduleStorePlayAudio(item, source, quality, url, opts = {}) {
   const run = async () => {
     job.timer = 0
     if (scheduledStores.get(key) !== job || job.controller.signal.aborted) return finish()
+    // 定时器到期时再判一次：期间切到弱网/流量则放弃二次拉取，避免抢播放带宽
+    try {
+      if (isConstrainedNetwork() || isCellularNetwork()) return finish()
+    } catch {}
     try {
       // 仅在「尚未开始拉流」时检查；切歌后也应允许把上一首写完
       if (!opts.persistEvenIfNotPlaying && typeof opts.shouldStore === 'function' && !opts.shouldStore()) {

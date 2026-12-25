@@ -60,6 +60,8 @@ let lastError = ''
 let lastProbed = 0
 let lastOk = 0
 let lastLatencyMs = 0
+let lastProgressLogAt = 0
+const PROGRESS_LOG_INTERVAL_MS = 10 * 60 * 1000
 
 export function ensureRadioProbeTables() {
   const db = getDB()
@@ -301,7 +303,8 @@ export async function tickRadioProbeOnce() {
     }
     lastOk = ok
     lastRunAt = Date.now()
-    if (lastProbed) {
+    if (lastProbed && Date.now() - lastProgressLogAt >= PROGRESS_LOG_INTERVAL_MS) {
+      lastProgressLogAt = Date.now()
       console.log(
         `[radio-probe] +${lastProbed} ok=${ok}${lastLatencyMs ? ` last=${lastLatencyMs}ms` : ''} pending-ish`,
       )
@@ -309,7 +312,10 @@ export async function tickRadioProbeOnce() {
     return { probed: lastProbed, ok }
   } catch (e) {
     lastError = e?.message || String(e)
-    console.warn('[radio-probe] tick failed:', lastError)
+    if (Date.now() - lastProgressLogAt >= PROGRESS_LOG_INTERVAL_MS) {
+      lastProgressLogAt = Date.now()
+      console.warn('[radio-probe] tick failed:', lastError)
+    }
     return { probed: 0, ok: 0, error: lastError }
   } finally {
     running = false

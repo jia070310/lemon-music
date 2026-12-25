@@ -78,6 +78,11 @@ import {
   notifyLibraryUserDataChanged,
 } from '../utils/libraryNotify.js'
 import {
+  readOrKickLibraryMixIndex,
+  slimMixIndexForClient,
+  shanghaiMixDateKey,
+} from '../utils/libraryMixIndex.js'
+import {
   getCustomPlaylists,
   setCustomPlaylists,
   getLibraryUserData,
@@ -135,6 +140,36 @@ libraryRouter.get('/tracks', (req, res) => {
     })
   } catch (e) {
     res.status(500).json({ error: e.message })
+  }
+})
+
+/**
+ * 每日推荐 / 推荐歌单 设备侧索引（后台静默预热，开页只读盘）。
+ * - 未命中：立即返回 ready:false + building:true，后台 kick 重建（不阻塞请求）
+ * - 命中：返回精简 tracks + network（歌单推荐）与 builtAt/version，前端按时间戳对比更新本地缓存
+ */
+libraryRouter.get('/mix-index', (req, res) => {
+  try {
+    const uid = String(req.user?.id || '').trim()
+    if (!uid) {
+      return res.json({
+        ok: true,
+        ready: false,
+        building: false,
+        dateKey: shanghaiMixDateKey(),
+        builtAt: 0,
+        version: '',
+        tracks: [],
+        network: null,
+      })
+    }
+    const force = String(req.query.force || '') === '1'
+    const raw = readOrKickLibraryMixIndex(uid, { force })
+    const slim = slimMixIndexForClient(raw)
+    res.setHeader('Cache-Control', 'private, no-store')
+    res.json({ ok: true, ...(slim || raw) })
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message })
   }
 })
 

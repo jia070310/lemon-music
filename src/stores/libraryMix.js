@@ -45,6 +45,15 @@ const NET_NIGHT_RE = /轻音乐|轻柔|舒缓|放松|助眠|安眠|睡眠|治愈
 export const dailyMix = ref(emptyMix())
 export const recoPlaylists = ref([])
 export const mixLoading = ref(false)
+/** 每日推荐 / 推荐歌单 设备侧索引状态：version 时间戳用于对比服务端更新本地缓存 */
+export const mixIndexMeta = ref({
+  dateKey: '',
+  builtAt: 0,
+  version: '',
+  ready: false,
+  building: false,
+  syncedAt: 0,
+})
 /** 每日推荐「换一批」：剩余次数 / 冷却秒数 */
 export const dailyRefreshUi = ref({
   used: 0,
@@ -226,6 +235,147 @@ async function fetchExtraPool() {
     }
   } catch {}
   return extra
+}
+
+const MIX_INDEX_CACHE_BASE = 'lemon-mix-index-v1'
+const MIX_INDEX_SYNC_MIN_MS = 60 * 1000
+
+/** 每日推荐 / 推荐歌单 设备侧索引本地缓存键（按用户 + 上海日期） */
+function mixIndexCacheKey(uid = userKey(), today = dateKey()) {
+  return `${MIX_INDEX_CACHE_BASE}:${uid}:${today}`
+}
+
+/** 读取本地索引缓存（含时间戳 savedAt / builtAt / version） */
+export function readMixIndexCache(uid = userKey(), today = dateKey()) {
+  return readPersist(mixIndexCacheKey(uid, today))
+}
+
+function writeMixIndexCache(data, uid = userKey(), today = dateKey()) {
+  const payload = {
+    dateKey: data?.dateKey || today,
+    builtAt: Number(data?.builtAt) || 0,
+    version: data?.version || '',
+    ready: Boolean(data?.ready),
+    tracks: Array.isArray(data?.tracks) ? data.tracks : [],
+    network: data?.network || null,
+    savedAt: Date.now(),
+  }
+  persist(mixIndexCacheKey(uid, today), payload)
+  mixIndexMeta.value = {
+    dateKey: payload.dateKey,
+    builtAt: payload.builtAt,
+    version: payload.version,
+    ready: payload.ready,
+    building: Boolean(data?.building),
+    syncedAt: payload.savedAt,
+  }
+  return payload
+}
+
+function isMixIndexCacheFresh(cached, today) {
+  if (!cached || cached.dateKey !== today) return false
+  const savedAt = Number(cached.savedAt) || 0
+  return savedAt > 0 && Date.now() - savedAt < MIX_INDEX_SYNC_MIN_MS
+}
+
+/**
+ * 对比服务端索引与本地缓存：
+ * - 时间戳/版本一致 → 直接用本地缓存
+ * - 服务端更新 → 覆盖本地缓存
+ * - 服务端未就绪（building）→ 返回本地缓存（若有）并在稍后重试
+ */
+async function fetchMixIndexFromServer({ uid, today, force = false, options = {} } = {}) {
+  const cached = readMixIndexCache(uid, today)
+  if (!force && isMixIndexCacheFresh(cached, today)) {
+    mixIndexMeta.value = {
+      dateKey: cached.dateKey || today,
+      builtAt: Number(cached.builtAt) || 0,
+      version: cached.version || '',
+      ready: Boolean(cached.ready),
+      building: false,
+      syncedAt: Number(cached.savedAt) || 0,
+    }
+    return cached
+  }
+  try {
+    if (!api?.library?.mixIndex) return cached
+    const res = await api.library.mixIndex({ ...options, force: Boolean(force) })
+    const remote = res || {}
+    const remoteVersion = String(remote.version || '')
+    if (remote.ready) {
+      if (cached?.ready && cached.dateKey === today && String(cached.version || '') === remoteVersion && remoteVersion) {
+        // 服务端未变化：只刷新本地同步时间戳
+        const same = { ...cached, savedAt: Date.now() }
+        persist(mixIndexCacheKey(uid, today), same)
+        mixIndexMeta.value = {
+          dateKey: today,
+          builtAt: Number(cached.builtAt) || 0,
+          version: remoteVersion,
+          ready: true,
+          building: false,
+          syncedAt: same.savedAt,
+        }
+        return same
+      }
+      return writeMixIndexCache(remote, uid, today)
+    }
+    if (cached?.ready) {
+      mixIndexMeta.value = {
+        dateKey: cached.dateKey || today,
+        builtAt: Number(cached.builtAt) || 0,
+        version: cached.version || '',
+        ready: true,
+        building: Boolean(remote.building),
+        syncedAt: Number(cached.savedAt) || 0,
+      }
+      return cached
+    }
+    return null
+  } catch {
+    return cached || null
+  }
+}
+
+/**
+ * 开页加载完成后拉取设备侧索引：带时间戳缓存到本地，定时对比服务端版本后再更新本地缓存。
+ * 不阻塞首屏；失败静默回退本地缓存/旧逻辑。
+ */
+export async function syncMixIndexFromServer({ force = false, options = {} } = {}) {
+  const today = dateKey()
+  const uid = userKey()
+  const first = await fetchMixIndexFromServer({ uid, today, force, options })
+  if (!first && !force) {
+    // 服务端正在构建：2.5s 后重试一次，拿到后写本地缓存
+    setTimeout(() => {
+      fetchMixIndexFromServer({ uid, today, force: false }).catch(() => {})
+    }, 2500)
+  }
+  return first
+}
+
+function mapMixIndexLocalTrack(row) {
+  if (!row || typeof row !== 'object') return null
+  const filePath = String(row.filePath || '').trim()
+  if (!filePath) return null
+  const t = fileToLibraryTrack({
+    filePath,
+    title: row.title || '',
+    artist: row.artist || '',
+    album: row.album || '',
+    duration: row.duration || 0,
+    hasPicture: Boolean(row.hasPicture),
+    year: row.year || '',
+    genre: row.genre || '',
+    format: row.format || '',
+    sampleRate: row.sampleRate || 0,
+    bitsPerSample: row.bitsPerSample || 0,
+  })
+  return t
+}
+
+function mapMixIndexLocalTracks(cache) {
+  const rows = Array.isArray(cache?.tracks) ? cache.tracks : []
+  return rows.map(mapMixIndexLocalTrack).filter(Boolean)
 }
 
 function persist(key, value) {
@@ -970,6 +1120,24 @@ async function pickDailyNetworkPlaylists({ force = false, today, uid } = {}) {
   const platforms = await listDailyOnlinePlatforms({ force: true })
   const sig = platformsSignature(platforms)
 
+  // 0) 服务端设备侧索引优先：带时间戳对比本地缓存，未变化直接用本地
+  try {
+    const idx = await fetchMixIndexFromServer({ uid, today, force })
+    const net = idx?.network
+    if (net && String(net.platformsSig || '') === sig) {
+      if (!platforms.length) {
+        const empty = sanitizeNetPicks(net, platforms)
+        persist(storeKey, empty)
+        return empty
+      }
+      const kept = sanitizeNetPicks(net, platforms)
+      if (kept?.hot?.id || kept?.car?.id || kept?.night?.id) {
+        persist(storeKey, kept)
+        return kept
+      }
+    }
+  } catch {}
+
   if (!force) {
     const cached = readPersist(storeKey)
     if (cached && String(cached.platformsSig || '') === sig) {
@@ -1166,7 +1334,10 @@ export async function refreshLibraryMix({ force = false } = {}) {
       fetchExtraPool(),
       pickDailyNetworkPlaylists({ force, today, uid }),
     ])
-    const pool = mergePool(extra)
+    // 设备侧索引的本地曲目（后台预热结果）也并入候选池，避免开页再翻库
+    const idxCache = readMixIndexCache(uid, today)
+    const idxTracks = mapMixIndexLocalTracks(idxCache)
+    const pool = mergePool([...(extra || []), ...idxTracks])
     const week = weekKey()
     const { m, day } = todayParts()
 
