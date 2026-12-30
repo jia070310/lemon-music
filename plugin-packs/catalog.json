@@ -61,7 +61,7 @@
       // 第三方：LMPlayer TV / 车机外网扫码点歌中转插件
       "id": "community.lmplayer-jukebox",
       "name": "外网扫码点歌中转",
-      "version": "1.0.2",
+      "version": "1.1.0",
       "description": "配合 LMPlayer TV / 车机版实现公网微信扫码点歌与播控中转：纯内存房间、双路长轮询、状态快照直出与封面微缓存，不接触账号密码与音频直链。",
       "capabilities": ["jukeboxRelay"],
       "badge": "第三方功能包",
