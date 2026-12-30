@@ -36,23 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.31": {
-          "changelog": "本版重点；在线试听优先 CDN 直连，失败再回落同源代理，减轻 QQ 等平台卡顿；播放链路：安全跟跳、缩短取链缓存、直连不挂 WebAudio，避免约 1 秒静音停住；去掉音频可视化（频谱），设置与播放界面不再提供相关开关；插件商店支持多商店目录（添加 / 切换 / 编辑 / 删除；官方目录锁定）；校验只需含 `plugins` 数组；官方目录默认仅保留官方预置插件；第三方音源等可通过自行添加商店地址获取",
-          "updated_at": "2026-12-09T19:38:34+08:00",
-          "os_min_version": "1.1.3100",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.31/lemon-music-1.2.31-x86.fpk",
-              "sha256": "d823e0d496942cc51b62caa1b8a407661276c0f2b05ea8c284f860fbc913fa4f",
-              "size": 7016696
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.31/lemon-music-1.2.31-arm.fpk",
-              "sha256": "d3169b3f7fbf9e40f0e815f2bb5afbe5f1faaf73d56eb78c5dc91d29bf11c2d3",
-              "size": 7016591
-            }
-          }
-        },
         "1.2.32": {
           "changelog": "本版重点；在线音源插件升至 0.1.3：对齐落雪 QQ Desktop 搜歌（UA / 退避重试），缓解偶发空结果；酷我搜索 JSON 解析更稳；搜索历史跨平台共享；切换音源时保留列表并自动重搜，失败时提示而非卡住；插件商店：已安装插件有新版本时，侧栏与移动端「更多」显示更新提示；箭头音乐深链：用真实链接 + 顶层跳转唤起，并自动复制备用（电脑浏览器通常无法直接打开 amcfy://）；商店目录：online-sources 0.1.3 与 zip 地址同步",
           "updated_at": "2026-12-10T18:57:46+08:00",
@@ -237,6 +220,23 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43/lemon-music-1.2.43-arm.fpk",
               "sha256": "fb0b9d2b1516ed951f6046d230465e8c3c9f285fdcfd0d74cc0002e9859c30df",
               "size": 7391704
+            }
+          }
+        },
+        "1.2.43-2": {
+          "changelog": "在 1.2.43 基础上的热修版。；本版重点；**音源检测**：改为后台执行 + 前端轮询；单格/整轮时限与超时快退，避免检测拖死整站；**卡密音源导入**：保留 `key` 语义编码；拉取超时加长、少重试；激活超时对齐到 45s；导入/激活进度提示更清晰；**弱网转码连播**：本会话实测弱网后，后续本地曲优先直接 AAC，并预热下一首，减轻第二首卡在开头；**内存与缓存**：曲库/封面/发现页等缓存与空闲回收收紧，降低长跑 RSS",
+          "updated_at": "2026-12-31T01:29:48+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43-2/lemon-music-1.2.43-2-x86.fpk",
+              "sha256": "1a39d1c05f453f9541d78652b5c9356042a286e6c3a54b788d494b2849591f10",
+              "size": 7628261
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43-2/lemon-music-1.2.43-2-arm.fpk",
+              "sha256": "c23ec55dbe234d4b92181570fcd7143e85a7bd6de92f8f31935d7b44600f279d",
+              "size": 7628325
             }
           }
         }
