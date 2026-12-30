@@ -65,7 +65,7 @@
       "description": "配合 LMPlayer TV / 车机版实现公网微信扫码点歌与播控中转：纯内存房间、双路长轮询、状态快照直出与封面微缓存，不接触账号密码与音频直链。",
       "capabilities": ["jukeboxRelay"],
       "badge": "第三方功能包",
-      "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/community.lmplayer-jukebox.zip",
+      "zipUrl": "https://raw.githubusercontent.com/jia070310/lemon-music-plugin/refs/heads/main/community.lmplayer-jukebox-v1.1.0.zip",
       "homepage": "https://github.com/zyhub/LMPlayer-tvcar"
     }
   ]
