@@ -23,8 +23,8 @@ let localMutationSeq = 0
  * @type {{ db: any, versionKey: string, byFileBase: Map<string, number[]>, byNormTitle: Map<string, number[]>, paths: string[], titles: string[], artists: string[] } | null}
  */
 let matchLookupCache = null
-const AGG_CACHE_MAX_DIRS = 8
-const ALBUMS_FILTERED_CACHE_MAX = 32
+const AGG_CACHE_MAX_DIRS = 2
+const ALBUMS_FILTERED_CACHE_MAX = 8
 const artistsAggCache = new Map()
 const albumsAggCache = new Map()
 const genresAggCache = new Map()
@@ -123,10 +123,10 @@ export function prefixUpperBound(prefix) {
   }
   return null
 }
-/** 全量曲目物化缓存有效期（ms）：默认 60s，0 表示禁用常驻缓存（#61） */
+/** 全量曲目物化缓存有效期（ms）：默认 15s，0 表示禁用常驻缓存（#61）；缩短以降低空闲 RSS */
 const ALLTRACKS_MEMO_MS = (() => {
   const v = Number(process.env.LEMON_ALLTRACKS_MEMO_MS)
-  return Number.isFinite(v) && v >= 0 ? v : 60000
+  return Number.isFinite(v) && v >= 0 ? v : 15000
 })()
 const CACHE_READ_BATCH = 2000
 const COMPARE_YIELD_EVERY = 300

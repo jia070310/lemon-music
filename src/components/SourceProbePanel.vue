@@ -89,6 +89,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { isAdmin as isAdminUser } from '../utils/auth.js'
 import { showToast } from '../stores/toast.js'
+import { waitForSourceProbeIdle } from '../utils/sourceProbeWait.js'
 import AppSelect from './AppSelect.vue'
 import { buildSourceDisplayRows } from '../utils/sourceFamily.js'
 import { PLATFORM_LABELS, platformsOfSource } from '../utils/platforms.js'
@@ -203,7 +204,11 @@ const probeMetaText = computed(() => {
     parts.push(`上次 ${t}`)
   }
   if (meta.lastTotal != null) parts.push(`样本 ${meta.lastOk || 0}/${meta.lastTotal}`)
-  if (probeStatus.value?.running || probeRunning.value) parts.push('正在检测…')
+  const progress = probeStatus.value?.progress
+  if (probeStatus.value?.running || probeRunning.value) {
+    if (progress && progress.total > 0) parts.push(`正在检测 ${progress.done}/${progress.total}`)
+    else parts.push('正在检测…')
+  }
   if (meta.lastError) parts.push(meta.lastError)
   return parts.join(' · ') || '尚无监测记录'
 })
@@ -329,18 +334,24 @@ async function runSourceProbeNow() {
   probeRunning.value = true
   try {
     const res = await api.source.probeRun()
-    if (res?.skipped) showToast('已有监测任务在进行中', 'info')
-    else {
-      const ok = res?.okCount ?? res?.status?.meta?.lastOk ?? 0
-      const total = res?.total ?? res?.status?.meta?.lastTotal ?? 0
-      showToast(total ? `监测完成 ${ok}/${total}` : '监测完成', 'success')
+    applyProbeStatus(res)
+    if (res?.skipped) {
+      showToast('已有监测任务在进行中', 'info')
+      return
     }
-    if (res?.status) applyProbeStatus(res.status)
+    const status = await waitForSourceProbeIdle({
+      onTick: (st) => applyProbeStatus(st),
+    })
+    applyProbeStatus(status)
+    const ok = Number(status?.meta?.lastOk) || 0
+    const total = Number(status?.meta?.lastTotal) || 0
+    showToast(total ? `监测完成 ${ok}/${total}` : '监测完成', 'success')
     sourceList.value = await api.source.list()
     // 通知设置页等父级重载平台开关（自动关闭写在 settings，不仅是 source.list）
     emit('updated', { status: probeStatus.value, list: sourceList.value, platformsChanged: true })
   } catch (e) {
     showToast(e.message || '监测失败', 'error')
+    try { await refresh() } catch {}
   } finally {
     probeRunning.value = false
   }

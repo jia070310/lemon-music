@@ -1,5 +1,6 @@
 import { requestSource, hasActiveSource, searchPluginMedia, getActiveSources } from '../sourceManager.js'
 import { getStoredActiveSourceIds, isUserSourceDisabled } from './activeSources.js'
+import { isPlatformEnabled } from './enabledPlatforms.js'
 import {
   getLyric,
   searchMusic,
@@ -138,9 +139,12 @@ export async function fetchTrackLyric({
   }
 
   // 2) 已激活音源脚本（无插件时补全主路径）
-  if (src && hasActiveSource(allowIds)) {
+  if (src && hasActiveSource(allowIds) && isPlatformEnabled(userId, src)) {
     try {
-      const fromSource = await requestSource(src, 'lyric', { musicInfo: merged }, { allowedSourceIds: allowIds })
+      const fromSource = await requestSource(src, 'lyric', { musicInfo: merged }, {
+        allowedSourceIds: allowIds,
+        userId,
+      })
       if (fromSource?.lyric || fromSource?.ylyric) {
         return finish({
           lyric: src === 'kg' && fromSource.lyric ? fixKgLyric(fromSource.lyric) : (fromSource.lyric || ''),
@@ -160,7 +164,9 @@ export async function fetchTrackLyric({
     if (!keywords.length) return null
     const expected = lyricExpectedFromMerged(merged, task)
     const allowOther = !src || (useOtherSource && settings?.['download.isUseOtherSource'] !== 'false')
-    const fallbackSources = (allowOther ? ['wy', 'tx', 'kw', 'kg', 'mg'] : [src]).filter(isOnlineSource)
+    const fallbackSources = (allowOther ? ['wy', 'tx', 'kw', 'kg', 'mg'] : [src])
+      .filter(isOnlineSource)
+      .filter((p) => isPlatformEnabled(userId, p))
     const seen = new Set()
     for (const keyword of keywords) {
       for (const trySrc of fallbackSources) {
@@ -188,11 +194,11 @@ export async function fetchTrackLyric({
           if (isOnlineMediaBound()) {
             try { lrc = await getLyric(hitId, hitSrc, lyricLookupExtra(hit)) } catch {}
           }
-          if (!lrc?.lyric && !lrc?.ylyric && hasActiveSource(allowIds)) {
+          if (!lrc?.lyric && !lrc?.ylyric && hasActiveSource(allowIds) && isPlatformEnabled(userId, hitSrc)) {
             try {
               const fromSource = await requestSource(hitSrc, 'lyric', {
                 musicInfo: { ...hit, source: hitSrc },
-              }, { allowedSourceIds: allowIds })
+              }, { allowedSourceIds: allowIds, userId })
               if (fromSource?.lyric || fromSource?.ylyric) {
                 lrc = {
                   lyric: fromSource.lyric || '',
@@ -389,9 +395,12 @@ export async function fetchTrackCover({
     return candidates[0]
   }
 
-  if (src && hasActiveSource(allowIds)) {
+  if (src && hasActiveSource(allowIds) && isPlatformEnabled(userId, src)) {
     try {
-      const picResult = await requestSource(src, 'pic', { musicInfo: merged }, { allowedSourceIds: allowIds })
+      const picResult = await requestSource(src, 'pic', { musicInfo: merged }, {
+        allowedSourceIds: allowIds,
+        userId,
+      })
       const picUrl = typeof picResult === 'string' ? picResult : (picResult?.url || picResult?.picUrl)
       if (picUrl) {
         if (asBuffer) {
@@ -410,7 +419,9 @@ export async function fetchTrackCover({
     const keyword = [merged.name || task?.name, merged.singer || task?.singer].filter(Boolean).join(' ')
     if (!keyword) return asBuffer ? null : ''
     const allowOther = !src || useOtherSource
-    const fallbackSources = (allowOther ? [src, 'wy', 'tx', 'kw', 'kg', 'mg'] : [src]).filter(isOnlineSource)
+    const fallbackSources = (allowOther ? [src, 'wy', 'tx', 'kw', 'kg', 'mg'] : [src])
+      .filter(isOnlineSource)
+      .filter((p) => isPlatformEnabled(userId, p))
     const seen = new Set()
     for (const trySrc of fallbackSources) {
       if (!trySrc || seen.has(trySrc)) continue

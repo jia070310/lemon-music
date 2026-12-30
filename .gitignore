@@ -35,6 +35,7 @@ tmp-task-*
 tmp-verify-*
 tmp-playerbar-*
 tmp-login-*
+.tmp-v1220/
 .env
 .env.*
 !.env.example

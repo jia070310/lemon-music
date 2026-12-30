@@ -1,6 +1,6 @@
 /**
  * 周期 / 手动探针：对激活音源×平台做 search → musicUrl，记录耗时与成败。
- * 判定偏保守：多关键词 / 多候选曲 / 音质回退，减少「其它 App 能播、这里判挂」的误报。
+ * 判定偏保守，但带单格/整轮时限与超时快退，避免上游挂起时拖死整站。
  */
 import { searchMusic, AVAILABLE_SOURCES } from '../plugin/onlineMediaRegistry.js'
 import {
@@ -11,7 +11,6 @@ import {
 } from '../sourceManager.js'
 import { buildMusicInfo } from './musicInfo.js'
 import { getUnionActiveSourceIds, listUserIdsUsingSource } from './activeSources.js'
-import { getDB } from '../db.js'
 import { isValidPlatformKey, PLATFORM_LABELS, CORE_PLATFORM_ORDER } from './platformCatalog.js'
 import {
   getProbeConfig,
@@ -42,16 +41,28 @@ const PROBE_KEYWORDS = [
   'Someone Like You',
 ]
 const PROBE_QUALITY_ORDER = ['128k', '320k', 'flac', 'flac24bit']
-const PROBE_TIMEOUT_MS = 25000
-const MAX_KEYWORD_TRIES = 3
-const MAX_TRACK_TRIES = 3
-const MAX_QUALITY_TRIES = 2
-const CONCURRENCY = 2
+
+/** 单次搜索/取链上限（handler 自身约 12s；外层再收紧，避免双层硬等） */
+const PROBE_SEARCH_TIMEOUT_MS = 10_000
+const PROBE_URL_TIMEOUT_MS = 10_000
+/** 单格（音源×平台）总预算：超时后停止换词/换曲 */
+const CELL_BUDGET_MS = 18_000
+/** 整轮总预算：超时剩余格软跳过，避免拖垮 Node */
+const ROUND_BUDGET_MS = 90_000
+const MAX_KEYWORD_TRIES = 2
+const MAX_TRACK_TRIES = 2
+const MAX_QUALITY_TRIES = 1
+/** 与播放共用出站槽位（上限 3）；探针并发 1，避免挤死切歌/暂停 */
+const CONCURRENCY = 1
 
 let timer = null
 let started = false
 let running = false
 let currentIntervalMin = 60
+/** @type {{ done: number, total: number, ok: number, fail: number, reason: string } | null} */
+let liveProgress = null
+/** 当前轮截止时间（ms epoch） */
+let roundDeadlineAt = 0
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
@@ -65,6 +76,11 @@ function withTimeout(promise, ms, message) {
       timerId = setTimeout(() => reject(new Error(message || '探针超时')), ms)
     }),
   ])
+}
+
+function isTimeoutLikeError(message = '', code = '') {
+  if (code === 'PROBE_TIMEOUT' || code === 'PROBE_CELL_BUDGET' || code === 'PROBE_ROUND_BUDGET') return true
+  return /超时|timeout|deadline|ETIMEDOUT|ESOCKETTIMEDOUT|时间预算|硬超时|awaiting headers/i.test(String(message || ''))
 }
 
 function rotateKeywords() {
@@ -141,12 +157,12 @@ async function searchForProbe(platform, keyword, sourceId) {
 }
 
 function isSoftProbeError(message = '', code = '') {
-  if (code === 'PROBE_NO_SEARCH') return true
+  if (code === 'PROBE_NO_SEARCH' || code === 'PROBE_ROUND_BUDGET') return true
   const msg = String(message || '')
-  return /无搜索能力|仅取链|仅提供播放取链|不支持搜索|搜索无结果|没有可用的插件音源/i.test(msg)
+  return /无搜索能力|仅取链|仅提供播放取链|不支持搜索|搜索无结果|没有可用的插件音源|本轮监测超时|已跳过/i.test(msg)
 }
 
-async function tryMusicUrl(sourceId, platform, track, quality) {
+async function tryMusicUrl(sourceId, platform, track, quality, timeoutMs = PROBE_URL_TIMEOUT_MS) {
   const musicInfo = buildMusicInfo({
     ...track,
     source: platform,
@@ -163,33 +179,58 @@ async function tryMusicUrl(sourceId, platform, track, quality) {
       fallbackMode: 'ask',
       userId: null,
     }),
-    PROBE_TIMEOUT_MS,
+    timeoutMs,
     '取链超时',
   )
+}
+
+function remainingRoundMs() {
+  return roundDeadlineAt ? Math.max(0, roundDeadlineAt - Date.now()) : Infinity
 }
 
 async function probeOne({ sourceId, platform }) {
   const t0 = Date.now()
   let lastError = ''
   let soft = false
+
+  if (remainingRoundMs() <= 0) {
+    return recordAndMaybeDisable(sourceId, platform, {
+      ok: false,
+      ms: 0,
+      error: '本轮监测超时，已跳过',
+      soft: true,
+    })
+  }
+
+  const cellDeadline = Math.min(t0 + CELL_BUDGET_MS, roundDeadlineAt || (t0 + CELL_BUDGET_MS))
   const qualities = pickQualities(sourceId, platform)
   const keywords = rotateKeywords().slice(0, MAX_KEYWORD_TRIES)
 
   for (let ki = 0; ki < keywords.length; ki++) {
+    if (Date.now() >= cellDeadline) {
+      lastError = '单格监测超时'
+      soft = false
+      break
+    }
     const keyword = keywords[ki]
+    const searchBudget = Math.min(PROBE_SEARCH_TIMEOUT_MS, Math.max(800, cellDeadline - Date.now()))
     let search
     try {
       search = await withTimeout(
         searchForProbe(platform, keyword, sourceId),
-        PROBE_TIMEOUT_MS,
+        searchBudget,
         '搜索超时',
       )
     } catch (e) {
       lastError = e?.message || String(e) || '搜索失败'
       soft = isSoftProbeError(lastError, e?.code)
       if (e?.code === 'PROBE_NO_SEARCH') break
-      // 搜超时/瞬时错误：换词再试
-      if (ki < keywords.length - 1) await sleep(150)
+      // 超时 / 挂起：不再换词硬撑，避免堆积出站请求
+      if (isTimeoutLikeError(lastError, e?.code)) {
+        soft = false
+        break
+      }
+      if (ki < keywords.length - 1) await sleep(120)
       continue
     }
 
@@ -197,7 +238,7 @@ async function probeOne({ sourceId, platform }) {
     if (!tracks.length) {
       lastError = `搜索无结果（${keyword}）`
       soft = true
-      if (ki < keywords.length - 1) await sleep(150)
+      if (ki < keywords.length - 1) await sleep(120)
       continue
     }
 
@@ -205,16 +246,37 @@ async function probeOne({ sourceId, platform }) {
     soft = false
     for (const track of tracks) {
       for (const quality of qualities) {
+        if (Date.now() >= cellDeadline) {
+          lastError = '单格监测超时'
+          soft = false
+          return recordAndMaybeDisable(sourceId, platform, {
+            ok: false,
+            ms: Date.now() - t0,
+            error: lastError,
+            soft,
+          })
+        }
+        const urlBudget = Math.min(PROBE_URL_TIMEOUT_MS, Math.max(800, cellDeadline - Date.now()))
         try {
-          await tryMusicUrl(sourceId, platform, track, quality)
+          await tryMusicUrl(sourceId, platform, track, quality, urlBudget)
           const ms = Date.now() - t0
           return recordAndMaybeDisable(sourceId, platform, { ok: true, ms })
         } catch (e) {
           lastError = e?.message || String(e) || '取链失败'
+          // 上游超时：立刻结束本格，勿再试下一曲/音质（会占满出站槽位拖死播放）
+          if (isTimeoutLikeError(lastError, e?.code)) {
+            soft = false
+            return recordAndMaybeDisable(sourceId, platform, {
+              ok: false,
+              ms: Date.now() - t0,
+              error: lastError,
+              soft,
+            })
+          }
         }
       }
     }
-    if (ki < keywords.length - 1) await sleep(150)
+    if (ki < keywords.length - 1) await sleep(120)
   }
 
   const ms = Date.now() - t0
@@ -243,6 +305,22 @@ function recordAndMaybeDisable(sourceId, platform, result) {
   return { sourceId, platform, ...result, summary, failStreak }
 }
 
+function bumpProgress(result) {
+  if (!liveProgress) return
+  liveProgress.done += 1
+  if (result?.ok) liveProgress.ok += 1
+  else liveProgress.fail += 1
+  try {
+    setProbeMeta({
+      lastOk: liveProgress.ok,
+      lastFail: liveProgress.fail,
+      lastTotal: liveProgress.total,
+      progressDone: liveProgress.done,
+      progressTotal: liveProgress.total,
+    })
+  } catch {}
+}
+
 async function mapPool(items, limit, worker) {
   const results = []
   let i = 0
@@ -266,6 +344,8 @@ export async function runSourceProbeRound({ reason = 'schedule', sourceIds = nul
   }
   running = true
   const startedAt = new Date().toISOString()
+  roundDeadlineAt = Date.now() + ROUND_BUDGET_MS
+  liveProgress = { done: 0, total: 0, ok: 0, fail: 0, reason }
   try {
     const filterIds = Array.isArray(sourceIds)
       ? [...new Set(sourceIds.map((id) => String(id || '').trim()).filter(Boolean))]
@@ -275,14 +355,18 @@ export async function runSourceProbeRound({ reason = 'schedule', sourceIds = nul
       const allow = new Set(filterIds)
       targets = targets.filter((t) => allow.has(String(t.sourceId)))
     }
+    liveProgress.total = targets.length
     if (!targets.length) {
       setProbeMeta({
         lastRunAt: startedAt,
+        lastFinishedAt: new Date().toISOString(),
         lastReason: reason,
         lastOk: 0,
         lastFail: 0,
         lastTotal: 0,
         lastError: filterIds.length ? '指定音源无可测平台（需已激活且支持取链）' : '无激活音源可测',
+        progressDone: 0,
+        progressTotal: 0,
       })
       return {
         ok: true,
@@ -293,9 +377,27 @@ export async function runSourceProbeRound({ reason = 'schedule', sourceIds = nul
         sourceIds: filterIds,
       }
     }
-    const results = await mapPool(targets, CONCURRENCY, probeOne)
+    setProbeMeta({
+      lastRunAt: startedAt,
+      lastReason: reason,
+      lastOk: 0,
+      lastFail: 0,
+      lastTotal: targets.length,
+      lastError: '',
+      progressDone: 0,
+      progressTotal: targets.length,
+    })
+    const results = await mapPool(targets, CONCURRENCY, async (target) => {
+      const result = await probeOne(target)
+      bumpProgress(result)
+      return result
+    })
     const ok = results.filter((r) => r?.ok).length
     const fail = results.length - ok
+    const skipped = results.filter((r) => /本轮监测超时/.test(String(r?.error || ''))).length
+    const budgetNote = skipped
+      ? `（${skipped} 格因整轮时限跳过）`
+      : ''
     setProbeMeta({
       lastRunAt: startedAt,
       lastFinishedAt: new Date().toISOString(),
@@ -304,8 +406,10 @@ export async function runSourceProbeRound({ reason = 'schedule', sourceIds = nul
       lastFail: fail,
       lastTotal: results.length,
       lastError: '',
+      progressDone: results.length,
+      progressTotal: results.length,
     })
-    console.log(`[source-probe] ${reason}${filterIds.length ? ` [${filterIds.join(',')}]` : ''}: ${ok}/${results.length} 成功`)
+    console.log(`[source-probe] ${reason}${filterIds.length ? ` [${filterIds.join(',')}]` : ''}: ${ok}/${results.length} 成功${budgetNote}`)
     return {
       ok: true,
       total: results.length,
@@ -317,6 +421,7 @@ export async function runSourceProbeRound({ reason = 'schedule', sourceIds = nul
   } catch (e) {
     setProbeMeta({
       lastRunAt: startedAt,
+      lastFinishedAt: new Date().toISOString(),
       lastReason: reason,
       lastError: e?.message || String(e),
     })
@@ -324,7 +429,22 @@ export async function runSourceProbeRound({ reason = 'schedule', sourceIds = nul
     return { ok: false, error: e?.message || String(e) }
   } finally {
     running = false
+    liveProgress = null
+    roundDeadlineAt = 0
   }
+}
+
+/**
+ * 启动一轮探针并立即返回（不阻塞 HTTP）。已在跑则 skipped。
+ */
+export function startSourceProbeRound(opts = {}) {
+  if (running) {
+    return { ok: true, skipped: true, reason: 'busy', status: getSourceProbeStatus() }
+  }
+  runSourceProbeRound(opts).catch((e) => {
+    console.warn('[source-probe] background', e?.message || e)
+  })
+  return { ok: true, started: true, skipped: false, status: getSourceProbeStatus() }
 }
 
 function clearTimer() {
@@ -374,9 +494,19 @@ export function updateProbeScheduleConfig(patch = {}) {
 }
 
 export function getSourceProbeStatus() {
+  const progress = liveProgress
+    ? {
+        done: liveProgress.done,
+        total: liveProgress.total,
+        ok: liveProgress.ok,
+        fail: liveProgress.fail,
+        reason: liveProgress.reason,
+      }
+    : null
   return {
     ...getProbePublicBySource(),
     running,
+    progress,
     scheduled: started,
     intervalMin: currentIntervalMin,
     failStreakDisable: FAIL_STREAK_DISABLE,

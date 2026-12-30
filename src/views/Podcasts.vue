@@ -1,26 +1,7 @@
 <template>
   <div class="podcasts-page" @pointerdown="onPagePointerDown">
     <header class="page-head">
-      <div class="title-line">
-        <h1 class="page-title"><PodcastIcon :size="22" />播客</h1>
-        <button type="button" class="back-btn" @click="goBack">← 返回</button>
-        <button
-          v-if="pluginFlags.podcastPublicCatalog"
-          type="button"
-          class="catalog-entry"
-          title="公共目录"
-          @click="router.push('/podcasts/catalog')"
-        >公共目录</button>
-        <button
-          type="button"
-          class="fav-entry"
-          title="收藏"
-          aria-label="收藏"
-          @click="router.push('/podcasts/favorites')"
-        >
-          <span class="fav-entry-icon" aria-hidden="true" />
-        </button>
-      </div>
+      <PodcastPillNav />
       <p class="page-subtitle">订阅 RSS，节目进入播放队列，不经过音乐库扫描</p>
     </header>
 
@@ -330,8 +311,8 @@
 import { computed, nextTick, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api.js'
-import { pluginFlags } from '../stores/plugins.js'
 import ClearableInput from '../components/ClearableInput.vue'
+import PodcastPillNav from '../components/PodcastPillNav.vue'
 import ListPager from '../components/ListPager.vue'
 import PodcastFeedEditModal from '../components/PodcastFeedEditModal.vue'
 import PodcastIcon from '../components/PodcastIcon.vue'
@@ -561,11 +542,6 @@ function onFeedsPageChange(next) {
   const max = Math.max(1, Math.ceil(feeds.value.length / feedsPageSize.value))
   feedsPage.value = Math.min(max, Math.max(1, Number(next) || 1))
   closeSwipe()
-}
-
-function goBack() {
-  if (window.history.length > 1) router.back()
-  else router.push('/library')
 }
 
 function showToast(text, type = 'info') {
@@ -1355,83 +1331,6 @@ onUnmounted(() => {
   color: var(--accent);
 }
 .unread-dot { margin-left: 6px; }
-.title-line {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-.page-title {
-  margin: 0;
-  font-size: 22px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  line-height: 1.2;
-}
-.back-btn {
-  flex-shrink: 0;
-  height: 28px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 8px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 13px;
-  cursor: pointer;
-}
-.back-btn:active { opacity: 0.7; }
-.catalog-entry {
-  margin-left: auto;
-  flex-shrink: 0;
-  height: 40px;
-  padding: 0 12px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--border-light);
-  border-radius: 10px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.catalog-entry:hover {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-light));
-  color: var(--accent);
-}
-.catalog-entry:active { opacity: 0.85; }
-.fav-entry {
-  flex-shrink: 0;
-  width: 40px;
-  height: 40px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--border-light);
-  border-radius: 10px;
-  background: var(--bg-elevated);
-  padding: 0;
-  cursor: pointer;
-}
-.fav-entry-icon {
-  width: 22px;
-  height: 22px;
-  display: block;
-  pointer-events: none;
-  background: var(--accent);
-  -webkit-mask: url('/icons/podcast-favorite-star.svg') center / contain no-repeat;
-  mask: url('/icons/podcast-favorite-star.svg') center / contain no-repeat;
-}
-.fav-entry:hover {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-light));
-}
-.fav-entry:hover .fav-entry-icon {
-  filter: brightness(1.08);
-}
-.fav-entry:active { opacity: 0.85; }
 .page-subtitle {
   margin: 8px 0 0;
   color: var(--text-muted);
@@ -1624,23 +1523,8 @@ onUnmounted(() => {
     padding: 0 0 calc(12px + env(safe-area-inset-bottom, 0px));
   }
   .page-head { margin-bottom: 10px; }
-  .page-title { font-size: 18px; gap: 6px; }
   .page-subtitle {
     display: none;
-  }
-  .title-line { gap: 8px; }
-  .back-btn {
-    height: 32px;
-    padding: 0 10px;
-    font-size: 13px;
-  }
-  .fav-entry {
-    width: 38px;
-    height: 38px;
-  }
-  .fav-entry-icon {
-    width: 20px;
-    height: 20px;
   }
   .subscribe-row {
     flex-wrap: nowrap;
@@ -1660,11 +1544,6 @@ onUnmounted(() => {
   .section-label {
     margin: 14px 0 8px;
     font-size: 13px;
-  }
-  .catalog-entry {
-    height: 38px;
-    padding: 0 10px;
-    font-size: 12px;
   }
   .history-nav { display: none; }
   .history-scroller { cursor: default; }

@@ -5,6 +5,7 @@
     :class="{
       'is-page-fullscreen': pageFullscreen,
       'is-screen-fullscreen': screenFullscreen,
+      'is-fs-turned': fsTurned,
     }"
   >
     <div class="page-glow" aria-hidden="true" />
@@ -92,7 +93,7 @@
       </div>
     </header>
 
-    <!-- 全屏时保留 Tab 切换，角落只留全屏控制 -->
+    <!-- 全屏只留收音机和播放栏，角落保留退出 -->
     <div
       v-if="pageFullscreen || screenFullscreen"
       class="fs-float"
@@ -305,7 +306,16 @@
                       <button type="button" class="phys-key" title="下一台" aria-label="下一台" :disabled="!stations.length" @click="onNext">
                         <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M5.5 17.7 14.8 12 5.5 6.3v11.4zM16.5 5.5v13H18.5v-13h-2z"/></svg>
                       </button>
-                      <button type="button" class="phys-key" title="我的列表" aria-label="我的列表" @click="viewTab = 'mine'">
+                      <button
+                        ref="stationListBtn"
+                        type="button"
+                        class="phys-key"
+                        :class="{ 'list-open': showStationList }"
+                        title="电台列表"
+                        aria-label="电台列表"
+                        :aria-expanded="showStationList"
+                        @click="toggleStationList"
+                      >
                         <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h10M7 12h10M7 16h6"/></svg>
                       </button>
                     </div>
@@ -319,6 +329,72 @@
               </div>
             </div>
           </div>
+
+          <aside
+            v-if="pageFullscreen || screenFullscreen"
+            class="fs-rail"
+            aria-label="电台列表"
+          >
+            <div class="fs-rail-head">
+              <nav class="pill-nav" aria-label="列表切换">
+                <button
+                  type="button"
+                  class="pill"
+                  :class="{ active: fsRailTab === 'mine' }"
+                  @click="fsRailTab = 'mine'"
+                >我的电台</button>
+                <button
+                  v-if="pluginFlags.radioPublicCatalog"
+                  type="button"
+                  class="pill"
+                  :class="{ active: fsRailTab === 'directory' }"
+                  @click="openFsDirectory"
+                >公共目录</button>
+              </nav>
+            </div>
+            <template v-if="fsRailTab === 'mine'">
+              <div v-if="loadingStations" class="fs-rail-empty">加载中…</div>
+              <div v-else-if="!stations.length" class="fs-rail-empty">还没有收藏电台</div>
+              <div v-else class="fs-rail-body">
+                <button
+                  v-for="(st, idx) in stations"
+                  :key="'fs-rail-' + st.id"
+                  type="button"
+                  class="fs-rail-row"
+                  :class="{ playing: isPlayingStation(st) || isBufferingStation(st) }"
+                  @click="onPlay(st)"
+                >
+                  <span class="fs-rail-ch">{{ String(idx + 1).padStart(2, '0') }}</span>
+                  <span class="fs-rail-name">{{ st.name || '未命名电台' }}</span>
+                </button>
+              </div>
+            </template>
+            <template v-else>
+              <form class="fs-rail-search" @submit.prevent="onSearch">
+                <input v-model="searchQ" type="search" placeholder="搜索台名、风格或地区" enterkeyhint="search" />
+                <button type="submit" :disabled="searching">{{ searching ? '…' : '搜索' }}</button>
+              </form>
+              <div class="fs-rail-chips">
+                <button type="button" class="pill" :class="{ active: catalogScope === 'hot' }" :disabled="searching" @click="loadCatalog('hot')">热门</button>
+                <button type="button" class="pill" :class="{ active: catalogScope === 'cn' }" :disabled="searching" @click="loadCatalog('cn')">国内</button>
+                <button type="button" class="pill" :class="{ active: catalogScope === 'fm' }" :disabled="searching" @click="loadCatalog('fm')">FM</button>
+              </div>
+              <div v-if="searching" class="fs-rail-empty">正在搜索电台…</div>
+              <div v-else-if="!results.length" class="fs-rail-empty">没有找到对应的频道</div>
+              <div v-else class="fs-rail-body">
+                <button
+                  v-for="item in results"
+                  :key="item.stationuuid || item.url"
+                  type="button"
+                  class="fs-rail-row"
+                  @click="onPlayPublic(item)"
+                >
+                  <span class="fs-rail-name">{{ item.name || '未命名电台' }}</span>
+                  <span v-if="isSavedUrl(item.url)" class="fs-rail-ch">已藏</span>
+                </button>
+              </div>
+            </template>
+          </aside>
 
           <aside class="info-panel">
             <div class="info-head">
@@ -863,6 +939,60 @@
       </div>
     </div>
 
+    <div
+      v-if="showStationList"
+      class="station-list-mask"
+      @click.self="showStationList = false"
+    >
+      <div
+        class="station-list-sheet"
+        :style="stationListStyle"
+        role="dialog"
+        aria-modal="true"
+        aria-label="电台列表"
+        @click.stop
+      >
+        <div class="station-list-head">
+          <div>
+            <p class="eyebrow-sm">Station list</p>
+            <h3>电台列表</h3>
+          </div>
+          <span class="station-list-count">{{ stations.length }} 个</span>
+          <button type="button" class="icon-btn" title="关闭" aria-label="关闭列表" @click="showStationList = false">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M6 6l12 12M18 6 6 18"/>
+            </svg>
+          </button>
+        </div>
+        <div v-if="loadingStations" class="station-list-empty">加载中…</div>
+        <div v-else-if="!stations.length" class="station-list-empty">还没有收藏电台</div>
+        <div v-else class="station-list-body">
+          <button
+            v-for="(st, idx) in stations"
+            :key="st.id"
+            type="button"
+            class="station-list-row"
+            :class="{ playing: isPlayingStation(st) || isBufferingStation(st) }"
+            @click="onPlay(st)"
+          >
+            <span class="station-list-ch">{{ String(idx + 1).padStart(2, '0') }}</span>
+            <span class="station-list-cover" :style="coverGradient(st)">
+              <img v-if="st.favicon" :src="coverSrc(st.favicon)" alt="" @error="onImgError" />
+              <span v-else>CH</span>
+            </span>
+            <span class="station-list-copy">
+              <span class="station-list-name">{{ st.name || '未命名电台' }}</span>
+              <span class="station-list-meta">
+                {{ stationCategory(st) }}
+                <template v-if="isBufferingStation(st)"> · 缓冲中</template>
+                <template v-else-if="isPlayingStation(st) && !isPaused"> · 直播中</template>
+              </span>
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+
     <Teleport to="body">
       <div v-if="showAddModal" class="edit-mask" @click.self="closeAddModal">
         <form class="edit-sheet" role="dialog" aria-modal="true" aria-label="添加电台" @submit.prevent="onAddCustom">
@@ -1010,7 +1140,7 @@
 </template>
 
 <script setup>
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { pluginFlags } from '../stores/plugins.js'
@@ -1051,11 +1181,14 @@ const router = useRouter()
 
 /** @type {import('vue').Ref<'radio' | 'mine' | 'directory'>} */
 const viewTab = ref('radio')
+let tabBeforeFullscreen = ''
 const radioPageRef = ref(null)
 /** 网页内铺满视口（盖住侧栏/底栏） */
 const pageFullscreen = ref(false)
 /** 浏览器/系统全屏 API */
 const screenFullscreen = ref(false)
+/** 手机仍是竖屏时，把全屏收音机转成横屏排版 */
+const fsTurned = ref(false)
 
 const stations = ref([])
 const loadingStations = ref(true)
@@ -1064,6 +1197,10 @@ const mineSelectMode = ref(false)
 const selectedMineIds = ref(new Set())
 const mineBatchBusy = ref(false)
 const showAddModal = ref(false)
+const showStationList = ref(false)
+const fsRailTab = ref('mine')
+const stationListBtn = ref(null)
+const stationListStyle = ref({})
 const customName = ref('')
 const customUrl = ref('')
 const customCoverUrl = ref('')
@@ -1190,8 +1327,68 @@ function syncPageFullscreenClass(on) {
 }
 
 function setPageFullscreen(on) {
-  pageFullscreen.value = Boolean(on)
+  const next = Boolean(on)
+  if (next && !pageFullscreen.value) {
+    tabBeforeFullscreen = viewTab.value
+    if (viewTab.value !== 'radio') viewTab.value = 'radio'
+  }
+  if (!next && pageFullscreen.value && tabBeforeFullscreen) {
+    viewTab.value = tabBeforeFullscreen
+    tabBeforeFullscreen = ''
+  }
+  pageFullscreen.value = next
   syncPageFullscreenClass(pageFullscreen.value)
+  if (next) lockMobileLandscape()
+  else releaseMobileLandscape()
+}
+
+function isPhoneScreen() {
+  const w = window.screen?.width || window.innerWidth
+  const h = window.screen?.height || window.innerHeight
+  return Math.min(w, h) <= 900
+}
+
+function syncTurnedRadioScale() {
+  const page = radioPageRef.value
+  const device = page?.querySelector?.('.device-wrap')
+  if (!device) return
+  if (!pageFullscreen.value || !fsTurned.value) {
+    device.style.zoom = ''
+    return
+  }
+  const railMin = 128
+  device.style.zoom = '1'
+  const natH = device.offsetHeight || 1
+  const natW = device.offsetWidth || 1
+  const availH = page.clientHeight || 1
+  const availW = Math.max(160, (page.clientWidth || 1) - railMin)
+  const z = Math.min(availH / natH, availW / natW)
+  device.style.zoom = String(Math.max(0.3, Math.min(z, 2)))
+}
+
+function updateFsTurned() {
+  fsTurned.value = Boolean(
+    pageFullscreen.value
+    && isPhoneScreen()
+    && window.innerHeight > window.innerWidth,
+  )
+  nextTick(() => requestAnimationFrame(syncTurnedRadioScale))
+}
+
+async function lockMobileLandscape() {
+  if (!isPhoneScreen()) {
+    fsTurned.value = false
+    return
+  }
+  try {
+    if (screen.orientation?.lock) await screen.orientation.lock('landscape')
+  } catch {}
+  updateFsTurned()
+}
+
+function releaseMobileLandscape() {
+  fsTurned.value = false
+  try { screen.orientation?.unlock?.() } catch {}
 }
 
 function resetRadioScroll() {
@@ -1286,8 +1483,45 @@ async function exitAnyFullscreen() {
   resetRadioScroll()
 }
 
+function placeStationList() {
+  const el = stationListBtn.value
+  if (!el || typeof el.getBoundingClientRect !== 'function') return
+  const rect = el.getBoundingClientRect()
+  const gap = 8
+  const width = Math.min(360, Math.max(220, window.innerWidth - 16))
+  let left = rect.right - width
+  left = Math.max(8, Math.min(left, window.innerWidth - width - 8))
+  const bottom = Math.max(gap, window.innerHeight - rect.top + gap)
+  const maxHeight = Math.max(140, rect.top - 16)
+  stationListStyle.value = {
+    left: `${left}px`,
+    bottom: `${bottom}px`,
+    width: `${width}px`,
+    maxHeight: `${maxHeight}px`,
+  }
+}
+
+function toggleStationList() {
+  if (showStationList.value) {
+    showStationList.value = false
+    return
+  }
+  placeStationList()
+  showStationList.value = true
+}
+
+function onStationListViewport() {
+  updateFsTurned()
+  if (showStationList.value) placeStationList()
+}
+
 function onRadioFullscreenKeydown(e) {
   if (e.key !== 'Escape') return
+  if (showStationList.value) {
+    showStationList.value = false
+    e.preventDefault()
+    return
+  }
   if (!pageFullscreen.value && !screenFullscreen.value) return
   e.preventDefault()
   exitAnyFullscreen().catch(() => {})
@@ -2222,6 +2456,11 @@ async function onSavePublic(item) {
   }
 }
 
+function openFsDirectory() {
+  fsRailTab.value = 'directory'
+  if (!results.value.length && !searching.value) loadCatalog(catalogScope.value || 'hot').catch(() => {})
+}
+
 async function onPlayPublic(item) {
   if (!item?.url) return
   error.value = ''
@@ -2349,6 +2588,8 @@ onMounted(async () => {
   document.addEventListener('fullscreenchange', syncScreenFullscreenState)
   document.addEventListener('webkitfullscreenchange', syncScreenFullscreenState)
   window.addEventListener('keydown', onRadioFullscreenKeydown)
+  window.addEventListener('resize', onStationListViewport)
+  window.addEventListener('orientationchange', onStationListViewport)
   // 热门目录 + 我的电台：先本地缓存秒开，再按需静默刷新
   hydrateCatalogFromCache('hot')
   hydrateStationsFromCache()
@@ -2377,6 +2618,8 @@ onUnmounted(() => {
   document.removeEventListener('fullscreenchange', syncScreenFullscreenState)
   document.removeEventListener('webkitfullscreenchange', syncScreenFullscreenState)
   window.removeEventListener('keydown', onRadioFullscreenKeydown)
+  window.removeEventListener('resize', onStationListViewport)
+  window.removeEventListener('orientationchange', onStationListViewport)
   exitAnyFullscreen().catch(() => {})
 })
 </script>
@@ -2699,13 +2942,228 @@ html[data-theme="dark"] .signal-pill.buffering { color: #e0b35a; }
   margin: 0;
   border-radius: 18px;
 }
+.radio-page.is-page-fullscreen .rx-header,
+.radio-page:fullscreen .rx-header,
+.radio-page:-webkit-full-screen .rx-header,
 .radio-page.is-page-fullscreen .hero,
 .radio-page:fullscreen .hero,
-.radio-page:-webkit-full-screen .hero {
-  padding-top: 4px;
-  padding-bottom: 10px;
+.radio-page:-webkit-full-screen .hero,
+.radio-page.is-page-fullscreen .info-panel,
+.radio-page:fullscreen .info-panel,
+.radio-page:-webkit-full-screen .info-panel,
+.radio-page.is-page-fullscreen .home-lower,
+.radio-page:fullscreen .home-lower,
+.radio-page:-webkit-full-screen .home-lower,
+.radio-page.is-page-fullscreen .page-toast,
+.radio-page:fullscreen .page-toast,
+.radio-page:-webkit-full-screen .page-toast {
+  display: none !important;
 }
-/* 全屏精简顶栏：只留电台内 Tab，可继续切换页面 */
+.radio-page.is-page-fullscreen .rx-main,
+.radio-page:fullscreen .rx-main,
+.radio-page:-webkit-full-screen .rx-main {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: none;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.radio-page.is-page-fullscreen .receiver-grid,
+.radio-page:fullscreen .receiver-grid,
+.radio-page:-webkit-full-screen .receiver-grid {
+  display: flex;
+  flex-direction: row;
+  justify-content: center;
+  align-items: stretch;
+  position: relative;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  margin: 0;
+  gap: 12px;
+  padding: 12px 344px 12px 12px;
+  box-sizing: border-box;
+}
+.radio-page.is-page-fullscreen .device-wrap,
+.radio-page:fullscreen .device-wrap,
+.radio-page:-webkit-full-screen .device-wrap {
+  flex: 0 1 auto;
+  width: min(880px, calc(100vw - 380px));
+  height: auto;
+  align-self: center;
+  zoom: max(
+    1,
+    min(
+      calc((100vw - 380px) / 880px),
+      calc((100dvh - 148px) / 500px)
+    )
+  );
+}
+.fs-rail {
+  display: none;
+}
+.radio-page.is-page-fullscreen .fs-rail,
+.radio-page:fullscreen .fs-rail,
+.radio-page:-webkit-full-screen .fs-rail {
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  width: 320px;
+  height: auto;
+  border-radius: 22px;
+  border: 1px solid rgba(216, 201, 180, 0.22);
+  background: #241c17;
+  color: #f3ebdc;
+  overflow: hidden;
+}
+.fs-rail-head {
+  flex: 0 0 auto;
+  padding: 12px 12px 10px;
+}
+.fs-rail-head .pill-nav {
+  width: 100%;
+  box-sizing: border-box;
+}
+.fs-rail-head .pill {
+  flex: 1;
+  text-align: center;
+  padding: 8px 10px;
+}
+.fs-rail-search {
+  display: flex;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+.fs-rail-search input {
+  flex: 1;
+  min-width: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(216, 201, 180, 0.2);
+  background: rgba(22, 18, 14, 0.72);
+  color: #f3ebdc;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.fs-rail-search button {
+  border: 0;
+  border-radius: 999px;
+  padding: 8px 12px;
+  background: #3e3429;
+  color: #f8f0e3;
+  font-size: 13px;
+  cursor: pointer;
+}
+.fs-rail-chips {
+  display: flex;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+.fs-rail-chips .pill {
+  flex: 1;
+  text-align: center;
+  padding: 6px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(216, 201, 180, 0.16);
+  background: transparent;
+  color: rgba(201, 191, 173, 0.7);
+}
+.fs-rail-chips .pill.active {
+  background: linear-gradient(180deg, #c46742 0%, #a94e31 100%);
+  color: #fff7e9;
+  border-color: transparent;
+}
+.fs-rail-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px;
+}
+.fs-rail-empty {
+  padding: 18px 14px;
+  color: rgba(243, 235, 220, 0.62);
+  font-size: 13px;
+}
+.fs-rail-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 10px 8px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.fs-rail-row:hover { background: #463a33; }
+.fs-rail-row.playing {
+  background: rgba(179, 90, 53, 0.22);
+  color: #f0a58a;
+}
+.fs-rail-ch {
+  flex: 0 0 auto;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: rgba(243, 235, 220, 0.5);
+}
+.fs-rail-row.playing .fs-rail-ch { color: #f0a58a; }
+.fs-rail-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+/* 手机竖屏进全屏：系统转不了横屏时，把收音机画成横屏并铺满 */
+.radio-page.is-page-fullscreen.is-fs-turned,
+.radio-page:fullscreen.is-fs-turned,
+.radio-page:-webkit-full-screen.is-fs-turned {
+  top: 0;
+  right: auto;
+  bottom: auto;
+  left: 100vw;
+  width: 100vh;
+  width: 100dvh;
+  height: 100vw;
+  transform: rotate(90deg);
+  transform-origin: top left;
+}
+.radio-page.is-fs-turned .device-wrap {
+  width: 880px;
+  zoom: 1;
+}
+.radio-page.is-page-fullscreen .device-body,
+.radio-page:fullscreen .device-body,
+.radio-page:-webkit-full-screen .device-body {
+  grid-template-columns: minmax(120px, 0.88fr) minmax(0, 1.12fr);
+}
+.radio-page.is-page-fullscreen .speaker,
+.radio-page:fullscreen .speaker,
+.radio-page:-webkit-full-screen .speaker,
+.radio-page.is-page-fullscreen .speaker-frame,
+.radio-page:fullscreen .speaker-frame,
+.radio-page:-webkit-full-screen .speaker-frame,
+.radio-page.is-page-fullscreen .speaker-mesh,
+.radio-page:fullscreen .speaker-mesh,
+.radio-page:-webkit-full-screen .speaker-mesh {
+  min-height: 160px;
+}
+.radio-page.is-page-fullscreen .rx-dock,
+.radio-page:fullscreen .rx-dock,
+.radio-page:-webkit-full-screen .rx-dock {
+  max-width: none;
+  width: 100%;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+/* 全屏不再留顶栏；退出按钮仍在右上角 */
 .rx-header.is-fs-compact {
   flex: 0 0 auto;
   justify-content: center;
@@ -3422,6 +3880,142 @@ html[data-theme="dark"] .fs-chip.active {
     0 9px 16px -7px rgba(140, 58, 34, 0.62);
 }
 .phys-key.primary.buffering { animation: phys-buf-pulse 1.2s ease-in-out infinite; }
+.phys-key.list-open {
+  border-color: rgba(179, 90, 53, 0.7);
+  color: #f0a58a;
+  box-shadow: inset 0 0 0 1px rgba(179, 90, 53, 0.35);
+}
+
+.station-list-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 9800;
+  background: transparent;
+  backdrop-filter: none;
+}
+.station-list-sheet {
+  position: fixed;
+  z-index: 9801;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  border: 1px solid rgba(216, 201, 180, 0.22);
+  background: #241c17;
+  color: #f3ebdc;
+  box-shadow: 0 18px 40px -18px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+  transform-origin: right bottom;
+  animation: station-list-rise 0.18s ease-out;
+}
+@keyframes station-list-rise {
+  from { transform: scaleY(0.08); }
+  to { transform: scaleY(1); }
+}
+.station-list-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 16px 12px;
+  border-bottom: 1px solid rgba(216, 201, 180, 0.12);
+}
+.station-list-head h3 {
+  margin: 2px 0 0;
+  font-size: 18px;
+  letter-spacing: 0.06em;
+}
+.station-list-count {
+  margin-left: auto;
+  font-size: 12px;
+  color: rgba(243, 235, 220, 0.62);
+}
+.station-list-head .icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid rgba(216, 201, 180, 0.2);
+  background: transparent;
+  color: #f3ebdc;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.station-list-body {
+  overflow: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.station-list-empty {
+  padding: 28px 16px 32px;
+  text-align: center;
+  color: rgba(243, 235, 220, 0.66);
+  font-size: 14px;
+}
+.station-list-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  background: #3d332d;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.station-list-row:hover { background: #463a33; }
+.station-list-row.playing {
+  border-color: rgba(179, 90, 53, 0.55);
+  box-shadow: 0 0 0 1px rgba(179, 90, 53, 0.25);
+}
+.station-list-ch {
+  width: 28px;
+  flex-shrink: 0;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: rgba(243, 235, 220, 0.55);
+  font-variant-numeric: tabular-nums;
+}
+.station-list-cover {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+.station-list-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.station-list-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.station-list-name {
+  font-size: 14px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.station-list-meta {
+  font-size: 12px;
+  color: rgba(243, 235, 220, 0.58);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .phys-spin {
   width: 22px;
   height: 22px;
@@ -5040,13 +5634,68 @@ html[data-theme="dark"] .edit-foot { border-top-color: var(--rx-line); }
   .radio-page.is-page-fullscreen .rx-main,
   .radio-page:fullscreen .rx-main,
   .radio-page:-webkit-full-screen .rx-main {
-    padding: 10px 12px 8px;
+    padding: 0;
   }
   .radio-page.is-page-fullscreen .rx-dock,
   .radio-page:fullscreen .rx-dock,
-  .radio-page:-webkit-full-screen .rx-dock {
+  .radio-page:-webkit-full-screen .rx-dock,
+  .radio-page.is-page-fullscreen .device-shadow,
+  .radio-page:fullscreen .device-shadow,
+  .radio-page:-webkit-full-screen .device-shadow,
+  .radio-page.is-page-fullscreen .device-foot,
+  .radio-page:fullscreen .device-foot,
+  .radio-page:-webkit-full-screen .device-foot {
+    display: none !important;
+  }
+  .radio-page.is-page-fullscreen .receiver-grid,
+  .radio-page:fullscreen .receiver-grid,
+  .radio-page:-webkit-full-screen .receiver-grid {
+    padding-right: 244px;
+  }
+  .radio-page.is-page-fullscreen .fs-rail,
+  .radio-page:fullscreen .fs-rail,
+  .radio-page:-webkit-full-screen .fs-rail {
+    width: 220px;
+  }
+  .radio-page.is-page-fullscreen .device-wrap,
+  .radio-page:fullscreen .device-wrap,
+  .radio-page:-webkit-full-screen .device-wrap {
+    width: min(880px, calc(100vw - 250px));
+    zoom: max(
+      1,
+      min(
+        calc((100vw - 250px) / 880px),
+        calc((100dvh - 24px) / 500px)
+      )
+    );
+  }
+  .radio-page.is-fs-turned .rx-main {
+    align-items: stretch;
+    justify-content: stretch;
+  }
+  .radio-page.is-fs-turned .receiver-grid {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    padding: 0;
+    align-items: stretch;
+    justify-content: flex-start;
+  }
+  .radio-page.is-fs-turned .device-wrap {
+    flex: 0 0 auto;
+    width: 880px;
+    height: auto;
+    align-self: stretch;
+  }
+  .radio-page.is-fs-turned .fs-rail {
+    position: relative;
+    top: auto;
+    right: auto;
     bottom: auto;
-    padding: 0 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 128px;
+    height: 100%;
   }
   .clock-block,
   .brand-en,
@@ -5079,11 +5728,10 @@ html[data-theme="dark"] .edit-foot { border-top-color: var(--rx-line); }
     padding: calc(8px + env(safe-area-inset-top, 0px)) 56px 6px 12px;
     background: color-mix(in srgb, var(--rx-bg) 92%, transparent);
   }
-  .rx-header.is-fs-compact .pill-nav {
-    order: 0;
-    grid-column: auto;
-    width: 100%;
-    max-width: 420px;
+  .radio-page.is-page-fullscreen .rx-header,
+  .radio-page:fullscreen .rx-header,
+  .radio-page:-webkit-full-screen .rx-header {
+    display: none !important;
   }
   .header-meta { margin-left: 0; }
   .brand { min-width: 0; }

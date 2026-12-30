@@ -978,7 +978,7 @@
       <!-- 音源管理（仅管理员） -->
       <div v-if="activeTab === 'source' && isAdminUser" class="panel-body">
         <div class="source-settings-stack">
-          <p class="source-tip">此处维护全员默认在线音源：列表激活/停用立即对所有「允许在线源」的账号生效。播放取链按监测速度排序（快→慢），失败再试下一档；试听过多或连续失败会自动关闭该平台解析。</p>
+          <p class="source-tip">此处维护全员默认在线音源：列表激活/停用立即对所有「允许在线源」的账号生效。播放取链按监测速度排序（快→慢），最多再试 1 个健康备选；监测/取链连续失败或超时熔断的源会自动跳过并关闭该平台解析，不会整串坏源挨个试。</p>
 
           <section class="source-settings-block">
             <div class="source-settings-row source-default-row">
@@ -1274,7 +1274,7 @@
                   class="btn-sm btn-primary"
                   :disabled="currentSourcePolicy === 'disabled' || isDisplayRowBusy(row) || !!sourceBatchBusy || importingUrl || importingFiles"
                   @click.stop="activateDisplayRow(row)"
-                >{{ isDisplayRowBusy(row) ? '激活中…' : '激活' }}</button>
+                >{{ isDisplayRowBusy(row) ? activateBusyLabel : '激活' }}</button>
                 <button
                   v-else
                   type="button"
@@ -1342,7 +1342,7 @@
             v-model="importUrl"
             class="url-input url-textarea"
             rows="3"
-            placeholder="输入 .js 直链或 MusicFree plugins.json，多个用逗号或换行分隔"
+            placeholder="输入 .js 直链、卡密地址（含 ?key=）或 MusicFree plugins.json，多个用逗号或换行分隔"
           />
           <button
             class="btn-primary btn-sm"
@@ -1351,7 +1351,7 @@
           >
             {{ importingUrlLabel }}
           </button>
-          <span class="hint">多个地址可用逗号或换行分开；GitHub 失败会自动换镜像。plugins.json 会展开为其中的插件脚本</span>
+          <span class="hint">多个地址可用逗号或换行分开；GitHub 失败会自动换镜像。带 key 的卡密地址需等远端生成脚本，可能较慢；plugins.json 会展开为其中的插件脚本</span>
         </div>
 
         <div class="source-top-row source-bottom-row">
@@ -1671,7 +1671,7 @@
             <div class="setting-item">
               <div class="setting-item-info">
                 <div class="setting-item-label">弱网自动转码</div>
-                <div class="setting-item-desc">弱网下本地高码率转约 128k AAC；网络良好时多直出原文件。APE / DSD 始终转码</div>
+                <div class="setting-item-desc">首曲先播原格式测速；连续 2 秒每秒新增缓冲不足 1 秒即算弱网，转约 128k AAC。本会话确认弱网后，后续本地曲优先直接转码，减轻第二首卡住。未开启则询问。APE / DSD 始终转码</div>
               </div>
               <div class="setting-item-action">
                 <label class="toggle">
@@ -2156,6 +2156,7 @@ defineOptions({ name: 'Settings' })
 import { ref, reactive, computed, onMounted, onActivated, onUnmounted, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
+import { waitForSourceProbeIdle } from '../utils/sourceProbeWait.js'
 import {
   loadCoverStyle,
   loadPlayerSettings,
@@ -2496,20 +2497,58 @@ function stopImportElapsed() {
   importElapsedSec.value = 0
 }
 
-function formatImportWait(sec) {
-  const n = Math.max(0, Number(sec) || 0)
-  if (n < 60) return `导入中 ${n}s`
-  const m = Math.floor(n / 60)
-  const s = n % 60
-  return `导入中 ${m}:${String(s).padStart(2, '0')}`
+function looksLikeKeyImportText(text) {
+  return /[?&]key=/i.test(String(text || '')) || /\/(?:api\/)?script(?:\/lx)?(?:\?|$)/i.test(String(text || ''))
 }
 
+function formatImportWait(sec, { keyLike = false } = {}) {
+  const n = Math.max(0, Number(sec) || 0)
+  const time = n < 60
+    ? `${n}s`
+    : `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`
+  if (keyLike) {
+    if (n >= 20) return `拉取卡密源 ${time}（远端较慢）`
+    return `拉取卡密源 ${time}`
+  }
+  return `导入中 ${time}`
+}
+
+const importingKeyLike = computed(() => looksLikeKeyImportText(importUrl.value))
+
 const importingUrlLabel = computed(() => (
-  importingUrl.value ? formatImportWait(importElapsedSec.value) : '导入'
+  importingUrl.value
+    ? formatImportWait(importElapsedSec.value, { keyLike: importingKeyLike.value })
+    : '导入'
 ))
 const importingFilesLabel = computed(() => (
   importingFiles.value ? formatImportWait(importElapsedSec.value) : '选择文件'
 ))
+
+const activateElapsedSec = ref(0)
+let activateElapsedTimer = 0
+
+function startActivateElapsed() {
+  activateElapsedSec.value = 0
+  if (activateElapsedTimer) clearInterval(activateElapsedTimer)
+  activateElapsedTimer = window.setInterval(() => {
+    activateElapsedSec.value += 1
+  }, 1000)
+}
+
+function stopActivateElapsed() {
+  if (activateElapsedTimer) {
+    clearInterval(activateElapsedTimer)
+    activateElapsedTimer = 0
+  }
+  activateElapsedSec.value = 0
+}
+
+const activateBusyLabel = computed(() => {
+  const n = activateElapsedSec.value
+  if (n <= 0) return '激活中…'
+  if (n < 60) return `激活中 ${n}s`
+  return `激活中 ${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`
+})
 const checkingSourceUpdates = ref(false)
 const sourceUpdatingId = ref('')
 const sourceUpdatingAll = ref(false)
@@ -2854,6 +2893,7 @@ async function activateDisplayRow(row) {
   }
   sourceBusyId.value = row.id
   sourceBatchBusy.value = 'activate'
+  startActivateElapsed()
   try {
     const res = await api.source.activateBatch(ids)
     if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
@@ -2882,6 +2922,7 @@ async function activateDisplayRow(row) {
   } finally {
     sourceBusyId.value = ''
     sourceBatchBusy.value = ''
+    stopActivateElapsed()
   }
   refreshPlatformTabsLater()
 }
@@ -3295,6 +3336,31 @@ function goSourceProbePage() {
   router.push('/settings/source-probe')
 }
 
+function formatProbeProgressSummary(busyText, status) {
+  const progress = status?.progress
+  if (progress && progress.total > 0) {
+    return `${busyText} ${progress.done}/${progress.total}`
+  }
+  return busyText
+}
+
+async function finishSourceProbeUi({ busyText, doneText }) {
+  const status = await waitForSourceProbeIdle({
+    onTick: (st) => {
+      applySourceProbeStatus(st)
+      sourceProbeSummary.value = formatProbeProgressSummary(busyText, st)
+    },
+  })
+  applySourceProbeStatus(status)
+  const ok = Number(status?.meta?.lastOk) || 0
+  const total = Number(status?.meta?.lastTotal) || 0
+  const text = total ? `${doneText} ${ok}/${total}` : doneText
+  sourceProbeSummary.value = text
+  showToast(text, total ? 'success' : 'info')
+  applySourceList(await api.source.list())
+  await reloadEnabledPlatformsFromServer()
+}
+
 async function runSourceProbeNow() {
   if (!isAdminUser.value || sourceProbeRunning.value) return
   sourceProbeRunning.value = true
@@ -3302,22 +3368,20 @@ async function runSourceProbeNow() {
   sourceProbeSummary.value = '正在检测全部音源…'
   try {
     const res = await api.source.probeRun()
+    applySourceProbeStatus(res)
     if (res?.skipped) {
       sourceProbeSummary.value = '已有检测任务在进行中'
       showToast('已有检测任务在进行中', 'info')
-    } else {
-      const ok = res?.okCount ?? res?.status?.meta?.lastOk ?? 0
-      const total = res?.total ?? res?.status?.meta?.lastTotal ?? 0
-      sourceProbeSummary.value = total ? `检测完成 ${ok}/${total}` : '检测完成'
-      showToast(sourceProbeSummary.value, 'success')
+      return
     }
-    if (res?.status) applySourceProbeStatus(res.status)
-    else await loadSourceProbeConfig()
-    applySourceList(await api.source.list())
-    await reloadEnabledPlatformsFromServer()
+    await finishSourceProbeUi({
+      busyText: '正在检测全部音源…',
+      doneText: '检测完成',
+    })
   } catch (e) {
     sourceProbeSummary.value = ''
     showToast(e.message || '音源检测失败', 'error')
+    try { await loadSourceProbeConfig() } catch {}
   } finally {
     sourceProbeRunning.value = false
     sourceProbingRowId.value = ''
@@ -3334,28 +3398,24 @@ async function runSourceProbeOne(row) {
   }
   sourceProbeRunning.value = true
   sourceProbingRowId.value = row.id
-  sourceProbeSummary.value = `正在检测「${row.name}」…`
+  const label = row.name || '音源'
+  sourceProbeSummary.value = `正在检测「${label}」…`
   try {
     const res = await api.source.probeRun({ sourceIds: ids })
+    applySourceProbeStatus(res)
     if (res?.skipped) {
       sourceProbeSummary.value = '已有检测任务在进行中'
       showToast('已有检测任务在进行中', 'info')
-    } else {
-      const ok = res?.okCount ?? 0
-      const total = res?.total ?? 0
-      const label = row.name || '音源'
-      sourceProbeSummary.value = total
-        ? `「${label}」检测完成 ${ok}/${total}`
-        : `「${label}」无可测平台`
-      showToast(sourceProbeSummary.value, total ? 'success' : 'info')
+      return
     }
-    if (res?.status) applySourceProbeStatus(res.status)
-    else await loadSourceProbeConfig()
-    applySourceList(await api.source.list())
-    await reloadEnabledPlatformsFromServer()
+    await finishSourceProbeUi({
+      busyText: `正在检测「${label}」…`,
+      doneText: `「${label}」检测完成`,
+    })
   } catch (e) {
     sourceProbeSummary.value = ''
     showToast(e.message || '音源检测失败', 'error')
+    try { await loadSourceProbeConfig() } catch {}
   } finally {
     sourceProbeRunning.value = false
     sourceProbingRowId.value = ''
@@ -4698,6 +4758,7 @@ watch(
 onUnmounted(() => {
   stopFfmpegPoll()
   stopImportElapsed()
+  stopActivateElapsed()
   stopProbeDotsAnim()
   clearTimeout(customColorSaveTimer)
   clearTimeout(lyricColorSaveTimer)
@@ -5581,7 +5642,7 @@ async function toggleSmoothStreamSetting() {
     await loadPlayerSettings()
     showToast(
       turningOn
-        ? '已开启弱网自动转码：弱网下转 128k AAC'
+        ? '已开启弱网自动转码：弱网后本会话优先 AAC'
         : '已关闭弱网自动转码：始终直出原文件；播不动会提示并可跳下一曲',
       'success',
     )
@@ -5792,8 +5853,12 @@ async function importFromUrl() {
     showToast('请先勾选音源信任确认后再导入', 'error')
     return
   }
+  const keyLike = urls.some((u) => looksLikeKeyImportText(u))
   importingUrl.value = true
   startImportElapsed()
+  if (keyLike) {
+    showToast('正在拉取卡密音源，远端生成脚本可能需要数十秒…', 'info')
+  }
   try {
     const res = await api.source.importUrl(urls.length === 1 ? urls[0] : urls, { confirmTrusted: true })
     if (res.error) throw new Error(res.error)
@@ -6177,6 +6242,7 @@ async function activateSource(id) {
     return
   }
   sourceBusyId.value = id
+  startActivateElapsed()
   try {
     const res = await api.source.activate(id)
     if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
@@ -6196,9 +6262,15 @@ async function activateSource(id) {
     schedulePersistEnabledPlatforms()
     showToast('音源已激活', 'success')
   } catch (e) {
-    showToast(e.message || '激活失败', 'error')
+    const msg = String(e?.message || e || '')
+    if (/请求超时|超时|timeout/i.test(msg)) {
+      showToast('激活超时。落雪/卡密类脚本初始化较慢，可再点一次激活；仍失败请换非混淆源', 'error')
+    } else {
+      showToast(msg || '激活失败', 'error')
+    }
   } finally {
     sourceBusyId.value = ''
+    stopActivateElapsed()
   }
   refreshPlatformTabsLater()
 }

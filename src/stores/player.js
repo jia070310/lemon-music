@@ -80,7 +80,6 @@ import {
   isTouchMobileDevice,
   isLocalNetworkAccess,
   noteAudioWaitMs,
-  noteBufferedRate,
 } from '../utils/device.js'
 import { appConfirm } from './appDialog.js'
 
@@ -139,6 +138,8 @@ const PLAYER_DIAGNOSTIC_EVENTS = new Set([
   'audio.autoplay-blocked',
   'audio.autoplay-resumed',
   'autoplay.watch.tick',
+  'track.keepalive.start',
+  'track.keepalive.stop',
   // 以下事件一直在打 logPlayerIssue，但此前不在白名单里 → 从不上报服务端（手机端焦点/回退/自动跳过全瞎）
   'audio.focus.yield',
   'audio.focus.resume',
@@ -302,13 +303,53 @@ export async function setVisualizerStyle(_style) {
   visualizerStyle.value = 'classic'
 }
 /**
- * 弱网自动转码：开启后弱网（含公网远程访问）下本地 FLAC 等优先转 AAC。
- * 关闭时默认直出原格式；卡住可弹窗询问，不改本开关。
+ * 弱网自动转码：首曲先直出原格式，再量缓冲速度。
+ * 连续 2 秒内，每过 1 秒新增缓冲不足 1 秒音频，才算弱网。
+ * 开关开着就提示「弱网转码播放」并改 AAC；没开就询问是否开启。
+ * 本会话一旦确认弱网，后续本地曲优先直接走 AAC，避免每首又先直出再卡死。
  */
 export const smoothStreamEnabled = ref(false)
 export const PLAYER_SMOOTH_STREAM_KEY = 'player.smoothStream'
 /** 设置写不进服务端（401/断网）时的本地兜底，刷新后仍能记住用户的弱网转码选择 */
 export const PLAYER_SMOOTH_STREAM_LOCAL_KEY = 'lemon.player.smoothStream.fallback'
+/** 本会话已确认弱网：后续本地无损优先 /local-smooth（回局域网或关开关后清除） */
+let sessionWeakNetSmoothActive = false
+let sessionWeakNetSmoothNoticeShown = false
+
+function markSessionWeakNetSmooth(reason = '') {
+  if (sessionWeakNetSmoothActive) return
+  sessionWeakNetSmoothActive = true
+  try {
+    logPlayerIssue('info', 'session weak-net smooth armed', {
+      event: 'track.fallback.session-smooth',
+      reason: String(reason || ''),
+    })
+  } catch {}
+}
+
+function clearSessionWeakNetSmooth(reason = '') {
+  if (!sessionWeakNetSmoothActive && !sessionWeakNetSmoothNoticeShown) return
+  sessionWeakNetSmoothActive = false
+  sessionWeakNetSmoothNoticeShown = false
+  try {
+    logPlayerIssue('info', 'session weak-net smooth cleared', {
+      event: 'track.fallback.session-smooth-clear',
+      reason: String(reason || ''),
+    })
+  } catch {}
+}
+
+/** 当前是否应优先流畅转码（开关开 + 本会话弱网，且非局域网） */
+function shouldPreferSmoothFirstThisSession() {
+  if (!smoothStreamEnabled.value || !sessionWeakNetSmoothActive) return false
+  try {
+    if (isLocalNetworkAccess()) {
+      clearSessionWeakNetSmooth('lan')
+      return false
+    }
+  } catch {}
+  return true
+}
 function readLocalSmoothFallback() {
   try {
     const v = localStorage.getItem(PLAYER_SMOOTH_STREAM_LOCAL_KEY)
@@ -345,11 +386,92 @@ const localWanSilentSmoothKeys = new Set()
 let localStallSmoothRetryTrackKey = ''
 /** 最近一次开播卡顿/等待的实测证据，供弱网提示与开关判定复用 */
 let recentSlowEvidenceAt = 0
+/** 弱网：观察窗口内，每秒新增的可播音频不足 1 秒 */
+const BUFFER_PACE_WINDOW_MS = 2000
+const BUFFER_PACE_WEAK_RATIO = 1
+let bufferPaceOrigin = null
+let bufferPaceTimer = 0
+let bufferPaceHandled = false
+let bufferPaceIsWeak = false
+let lastBufferPaceRatio = null
+let weakPaceNotice = ''
+
+function resetBufferPaceWatch() {
+  bufferPaceOrigin = null
+  bufferPaceHandled = false
+  if (bufferPaceTimer) {
+    clearInterval(bufferPaceTimer)
+    bufferPaceTimer = 0
+  }
+}
+
+function bufferPaceRatioNow() {
+  if (!audio || !bufferPaceOrigin) return null
+  const wall = Date.now() - bufferPaceOrigin.at
+  if (wall < BUFFER_PACE_WINDOW_MS) return null
+  const gain = Math.max(0, readBufferedEndSec(audio) - bufferPaceOrigin.end)
+  return gain / (wall / 1000)
+}
+
+function armBufferPaceWatch() {
+  resetBufferPaceWatch()
+  bufferPaceIsWeak = false
+  lastBufferPaceRatio = null
+  bufferPaceOrigin = { at: Date.now(), end: readBufferedEndSec(audio) }
+  bufferPaceTimer = setInterval(() => {
+    const ratio = bufferPaceRatioNow()
+    if (ratio == null) return
+    if (bufferPaceTimer) {
+      clearInterval(bufferPaceTimer)
+      bufferPaceTimer = 0
+    }
+    lastBufferPaceRatio = ratio
+    if (ratio >= BUFFER_PACE_WEAK_RATIO) return
+    bufferPaceIsWeak = true
+    recentSlowEvidenceAt = Date.now()
+    void actOnWeakBufferPace(ratio)
+  }, 400)
+}
+
+async function actOnWeakBufferPace(ratio) {
+  if (bufferPaceHandled) return
+  const item = currentPlaying.value
+  const source = item?.source || 'local'
+  if (!item || !isLocalTrack(item, source)) return
+  const ext = fileExtOf(getTrackFilePath(item))
+  if (localTrackNeedsForcedSmooth(item, ext)) return
+  if (!LOCAL_SMOOTH_EXTS.has(ext) && !LOCAL_REPAIR_EXTS.has(ext)) return
+  bufferPaceHandled = true
+  const shown = Math.max(0, ratio).toFixed(1)
+  weakPaceNotice = `弱网转码播放（每秒只缓冲了 ${shown} 秒）`
+  const idx = currentQueueIndex.value
+  if (smoothStreamEnabled.value) {
+    markSessionWeakNetSmooth('buffer-pace')
+    scheduleSmoothWarmupNext({ force: true })
+    await playTrackAt(idx, {
+      fromHistory: true,
+      resumeTime: Math.max(0, Number(audio?.currentTime) || 0),
+      forceSmoothLocalOnce: true,
+    })
+    return
+  }
+  const choice = await maybeOfferSmoothStreamOnWeakNet(true)
+  if (choice === 'enabled') {
+    markSessionWeakNetSmooth('prompt-enabled')
+    scheduleSmoothWarmupNext({ force: true })
+    await playTrackAt(idx, {
+      fromHistory: true,
+      resumeTime: Math.max(0, Number(audio?.currentTime) || 0),
+      forceSmoothLocalOnce: true,
+    })
+  } else {
+    weakPaceNotice = ''
+  }
+}
 
 function shouldOfferWeakNetSmoothPrompt() {
   if (smoothStreamEnabled.value) return false
-  // 本机/局域网直出够用；卡顿多半是解码/设备，勿误导开转码
-  if (isLocalNetworkAccess()) return false
+  if (!bufferPaceIsWeak) return false
   if (Date.now() < weakNetSmoothPromptMutedUntil) return false
   return true
 }
@@ -373,6 +495,7 @@ function markSlowEvidenceIfNeeded(waitedMs, readyState = 0) {
 async function enableSmoothStreamForWeakNet() {
   smoothStreamEnabled.value = true
   writeLocalSmoothFallback(true)
+  markSessionWeakNetSmooth('enable-setting')
   const patch = { [PLAYER_SMOOTH_STREAM_KEY]: 'true' }
   try {
     await api.settings.update(patch)
@@ -441,13 +564,13 @@ async function maybeOfferSmoothStreamOnWeakNet(isLocalTrackNow) {
     const stalledLong = Boolean(audio && !audio.paused && rs < 3 && recentSlowEvidenceAt > 0)
     if (!stalledLong) return 'skip'
   }
-  const constrained = isConstrainedNetwork()
+  const shown = lastBufferPaceRatio == null ? '' : Math.max(0, lastBufferPaceRatio).toFixed(1)
   const ok = await appConfirm({
-    title: constrained ? '弱网播放' : '远程播放较慢',
-    message: constrained
-      ? '当前网络受限，本地高码率直出易卡顿。是否开启「弱网自动转码」？'
-      : '远程访问服务器本地高码率直出较慢。是否开启「弱网自动转码」，让后续本地曲更稳？',
-    hint: '开启后弱网下本地 FLAC 等会优先转约 128k AAC。仅影响本地文件，在线试听仍按「试听音质」。',
+    title: '弱网播放',
+    message: shown
+      ? `每秒只新增了 ${shown} 秒缓冲，原格式会断续。是否开启「弱网自动转码」？`
+      : '当前缓冲跟不上播放。是否开启「弱网自动转码」？',
+    hint: '开启后，缓冲速度不够时本地高码率会转成约 128k AAC，并提示「弱网转码播放」。在线试听仍按「试听音质」。',
     confirmText: '开启',
     cancelText: '暂不',
   })
@@ -476,13 +599,12 @@ function markCurrentPlayComboFailed() {
 }
 
 /**
- * 开启弱网自动转码后，对真正卡顿的本地曲静默回退到 AAC，一首只尝试一次。
- * 本机/局域网不走此回退：卡顿多半是解码或 NAS 首包慢，切 AAC 与「原格式」预期冲突。
+ * 开启弱网自动转码后，对真实弱网里卡住的本地曲静默回退到 AAC，一首只尝试一次。
+ * 家里 Wi-Fi 和公网地址不走此回退，继续重试原格式。
  */
 async function tryAutoSmoothRetryLocal(idx, item, source, resumeTime = 0) {
   if (!smoothStreamEnabled.value || !item) return false
-  // 仅在公网/弱网下把 stall 升级为转码；局域网带宽足够，stall 多半是解码或 NAS 首包慢
-  if (isLocalNetworkAccess() && !isConstrainedNetwork()) return false
+  if (!bufferPaceIsWeak && !sessionWeakNetSmoothActive) return false
   const ext = fileExtOf(getTrackFilePath(item))
   if (!LOCAL_REPAIR_EXTS.has(ext) || localTrackNeedsForcedSmooth(item, ext)) return false
   if (String(currentPlayQuality.value || '').toLowerCase() === 'smooth') return false
@@ -490,6 +612,12 @@ async function tryAutoSmoothRetryLocal(idx, item, source, resumeTime = 0) {
   const key = getTrackKey(item, source || item.source || 'local')
   if (!key || localStallSmoothRetryTrackKey === key) return false
   localStallSmoothRetryTrackKey = key
+  markSessionWeakNetSmooth('stall-retry')
+  scheduleSmoothWarmupNext({ force: true })
+  const shown = lastBufferPaceRatio == null ? '' : Math.max(0, lastBufferPaceRatio).toFixed(1)
+  weakPaceNotice = shown
+    ? `弱网转码播放（每秒只缓冲了 ${shown} 秒）`
+    : '弱网转码播放'
   logPlayerIssue('warn', 'local playback stalled; retrying with smooth transcode', {
     event: 'track.fallback.auto-smooth',
     key,
@@ -1265,6 +1393,9 @@ let nextUrlPrefetchInFlight = false
 let autoAdvanceInFlight = false
 /** 黑屏连播被拦后，回前台自动续播 */
 let pendingBackgroundAutoplayResume = false
+/** 独立保活 <audio>（绝不能写到主播放器；主元素挂静音片会被当成正曲解码失败） */
+let keepAliveAudioEl = null
+let backgroundKeepAliveActive = false
 /** 被动测速采样：上次 progress 时的 buffered.end 与时间 */
 let progressRateSample = null
 /** 漫游：下一曲已切上但自动播放被拦时，推迟到真正开播后再移除已播曲 */
@@ -1731,11 +1862,15 @@ function armMidStallWatch({ resetClock = false } = {}) {
     }
 
     // UI 认为在播，但元素已被 pause（弱网 waiting 后的假暂停）
-    // 来电/抢焦点等待自动续播期间，暂停是预期的，不在这里强拉 play()，避免抢微信语音焦点
+    // 其它 App / 微信占用时禁止强拉 play（对齐 v1.2.20，不抢焦点）
     if (audio.paused && !pendingFocusResume) {
-      // 系统音频会话已被通话/录音占用：不要用 play() 抢麦，直接按焦点打断让出
       if (isAudioSessionInterrupted()) {
         markFocusInterrupted()
+        midStallTimer = setTimeout(tick, 900)
+        return
+      }
+      // isPaused 已由 pause 事件标真：视为让给其它 App，勿抢回
+      if (isPaused.value) {
         midStallTimer = setTimeout(tick, 900)
         return
       }
@@ -1929,12 +2064,9 @@ function clearPendingFocusResume() {
 }
 
 function ensurePlaybackAudioSession() {
-  try {
-    // Safari / 部分 WebKit：声明为长时 playback，系统才可在微信/来电时正确抢占并归还
-    if (navigator.audioSession && typeof navigator.audioSession === 'object') {
-      navigator.audioSession.type = 'playback'
-    }
-  } catch {}
+  // 对齐私有仓 v1.2.20：不要写 navigator.audioSession.type = 'playback'。
+  // iOS 上 playback 会独占音频会话，视频 App / 微信语音发不出、听不了。
+  // 1.2.20 全程不碰 audioSession API。
 }
 
 /**
@@ -1959,7 +2091,7 @@ function isAudioSessionInterrupted() {
   return false
 }
 
-/** 绑定 audioSession 变化：被打断时立即让出并标记待续播，恢复后按原节奏轮询续播 */
+/** 绑定 audioSession 变化：仅让出，绝不自动抢回（1.2.20 无此 API） */
 let audioSessionBound = false
 function bindAudioSessionInterruption() {
   if (audioSessionBound) return
@@ -1970,11 +2102,8 @@ function bindAudioSessionInterruption() {
     s.addEventListener('statechange', () => {
       try {
         if (isAudioSessionInterrupted()) {
-          if (audio && hasMediaSrc && !isPaused.value && !dlnaCastingUdn.value && !audio.paused) {
+          if (audio && hasMediaSrc && !dlnaCastingUdn.value && (!audio.paused || !isPaused.value)) {
             markFocusInterrupted()
-          } else if (audio && hasMediaSrc && !dlnaCastingUdn.value && pendingFocusResume) {
-            // 已在等待续播：保持让出，不抢
-            try { audio.pause() } catch {}
           }
         }
       } catch {}
@@ -1992,73 +2121,65 @@ function yieldAudioFocusToInterrupter() {
   endPlaybackBuffer()
   try { audio?.pause() } catch {}
   try {
+    if (keepAliveAudioEl && !keepAliveAudioEl.paused) keepAliveAudioEl.pause()
+  } catch {}
+  backgroundKeepAliveActive = false
+  try {
     if (audioCtx && audioCtx.state !== 'closed') audioCtx.suspend()
+  } catch {}
+  // 若曾被别处写成 playback，退回 auto，把会话还给系统/其它 App
+  try {
+    if (navigator.audioSession && typeof navigator.audioSession === 'object') {
+      navigator.audioSession.type = 'auto'
+    }
   } catch {}
   try {
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'
   } catch {}
 }
 
-function scheduleFocusResumePoll(delayMs) {
+function scheduleFocusResumePoll(_delayMs) {
+  // 对齐 v1.2.20：禁止后台定时 play() 抢焦点（会打断视频 / 微信语音试听与发送）
   if (focusResumeTimer) {
     clearTimeout(focusResumeTimer)
     focusResumeTimer = null
   }
-  if (!pendingFocusResume) return
-  const token = focusResumeToken
-  const wait = Math.max(FOCUS_RESUME_MIN_MS, Math.min(FOCUS_RESUME_MAX_MS, Number(delayMs) || FOCUS_RESUME_MIN_MS))
-  focusResumeTimer = setTimeout(() => {
-    focusResumeTimer = null
-    if (token !== focusResumeToken || !pendingFocusResume) return
-    void tryResumeAfterFocusInterrupt({ reason: 'poll' }).finally(() => {
-      if (token !== focusResumeToken || !pendingFocusResume) return
-      scheduleFocusResumePoll(focusResumeBackoffMs)
-    })
-  }, wait)
 }
 
 /**
- * 系统打断（来电 / 微信语音等）：立刻让出焦点，稍后再在后台轮询续播。
- * 不要求用户回到页面；争用中会拉长间隔，避免录音未完就抢麦。
+ * 系统打断（来电 / 微信语音 / 其它视频 App）：立刻让出焦点并标暂停。
+ * 对齐私有仓 v1.2.20：不在后台轮询 play() 抢回来——否则视频播不了、微信语音发不出/听不了。
+ * 用户回到本页再点播放，或锁屏 Media Session 点播放，才续。
  */
 function markFocusInterrupted() {
-  // 曲终不是「被抢焦点」：自然播完时浏览器会先 pause 再 ended，
-  // 若此时进入焦点等待态，12s 退避会把自动连播挡死（UI 已是下一首却没声音）。
+  // 曲终不是「被抢焦点」：自然播完时浏览器会先 pause 再 ended
   if (isAtMediaEndPause(audio)) return
-  const now = Date.now()
-  // 刚尝试续播又立刻被 pause → 对方还在用音频，加大间隔
-  if (lastFocusResumeAttemptAt && now - lastFocusResumeAttemptAt < 2200) {
-    focusResumeBackoffMs = Math.min(
-      FOCUS_RESUME_MAX_MS,
-      Math.max(FOCUS_RESUME_MIN_MS * 1.5, focusResumeBackoffMs * 1.55),
-    )
-  }
-  pendingFocusResume = true
-  focusResumeToken += 1
+  // 清掉任何待续播轮询 / 连播挂起，避免打断后仍定时 play 抢视频/微信
+  clearPendingFocusResume()
+  clearPendingBackgroundAutoplayResume()
+  stopBackgroundKeepAlive()
   yieldAudioFocusToInterrupter()
   isPaused.value = true
   syncMediaSessionPlaybackState()
   syncMediaSessionPosition()
-  scheduleFocusResumePoll(focusResumeBackoffMs)
-  logPlayerIssue('info', 'audio focus yielded to interrupter', {
+  logPlayerIssue('info', 'audio focus yielded to interrupter (no auto-steal)', {
     event: 'audio.focus.yield',
-    backoffMs: focusResumeBackoffMs,
     hidden: isDocumentHidden(),
   })
 }
 
 /**
- * 打断结束后续播：可在后台进行（hidden 也试），不必打开页面。
- * 续播后短确认「稳住」才算成功，否则视为仍被微信/电话占用。
+ * 打断后续播：仅用户明确点播放（含锁屏 Media Session）时调用。
+ * 对齐 v1.2.20：禁止 hidden 后台自动抢播。
  */
 async function tryResumeAfterFocusInterrupt({ reason = '' } = {}) {
-  if (!pendingFocusResume) return false
+  const why = String(reason || '')
+  const userInitiated = /mediasession-play|user|toggle|click/i.test(why)
+  // 无 pending 时仅用户手势可开播；有遗留 pending 也必须可见或用户手势
+  if (!userInitiated && isDocumentHidden()) return false
+  if (!userInitiated && !pendingFocusResume) return false
   if (!audio || !hasMediaSrc || !currentPlaying.value || dlnaCastingUdn.value) return false
-  // 系统音频会话仍被通话/录音占用：继续让出，不抢麦（Safari 17+）
-  if (isAudioSessionInterrupted()) {
-    focusResumeBackoffMs = Math.min(FOCUS_RESUME_MAX_MS, Math.max(FOCUS_RESUME_MIN_MS, focusResumeBackoffMs * 1.2))
-    return false
-  }
+  if (isAudioSessionInterrupted()) return false
   if (!audio.paused && !isPaused.value) {
     clearPendingFocusResume()
     return true
@@ -2075,14 +2196,9 @@ async function tryResumeAfterFocusInterrupt({ reason = '' } = {}) {
       try { await ensureAudioContextRunning() } catch {}
     }
     applyAudioOutput()
-    await playAudioWithBackgroundRetry(audio)
-    if (token !== focusResumeToken || !pendingFocusResume) return false
-
-    // 等一瞬：若微信/电话仍占焦点，系统会马上再 pause
-    await new Promise((r) => setTimeout(r, FOCUS_RESUME_STICK_MS))
-    if (token !== focusResumeToken || !pendingFocusResume) return false
+    await playAudioWithBackgroundRetry(audio, { forceRetry: userInitiated })
+    if (token !== focusResumeToken) return false
     if (!audio || audio.paused || audio.error) {
-      focusResumeBackoffMs = Math.min(FOCUS_RESUME_MAX_MS, focusResumeBackoffMs * 1.35)
       endPlaybackBuffer()
       return false
     }
@@ -2107,15 +2223,13 @@ async function tryResumeAfterFocusInterrupt({ reason = '' } = {}) {
     saveQueueState()
     logPlayerIssue('info', 'resumed after audio focus interrupt', {
       event: 'audio.focus.resume',
-      reason: String(reason || ''),
+      reason: why,
       hidden: isDocumentHidden(),
     })
     return true
   } catch (e) {
     endPlaybackBuffer()
-    focusResumeBackoffMs = Math.min(FOCUS_RESUME_MAX_MS, focusResumeBackoffMs * 1.25)
     syncMediaSessionPlaybackState()
-    // 仅页面可见且策略拦截时提示；后台轮询失败保持静默
     if (
       !isDocumentHidden()
       && isAutoplayBlockedError(e)
@@ -2445,6 +2559,8 @@ function silenceOrphanHostAudioElements({ exceptEl = null } = {}) {
     const keep = exceptEl || audio
     for (const el of [...host.querySelectorAll('audio')]) {
       if (keep && el === keep) continue
+      // 独立保活元素：连播空窗时绝不能被当孤儿清掉
+      if (keepAliveAudioEl && el === keepAliveAudioEl) continue
       // 缓存里暂存的下一首复用元素：只 pause+mute，不清 src
       let cached = false
       for (const entry of mediaAudioCache.values()) {
@@ -3278,15 +3394,16 @@ function bindAudioElementEvents(el) {
         const prev = progressRateSample
         if (prev && prev.el === el && end > prev.end && now > prev.at) {
           const dt = now - prev.at
-          if (dt >= 1200) {
+          if (dt >= BUFFER_PACE_WINDOW_MS) {
             const audioSec = end - prev.end
-            // 估算已缓冲的媒体字节量：以采样间隔的进度增量 × 当前源平均码率（未知时按 256kbps）
-            const bitrate = 256 * 1024
-            const bytesPerSec = (audioSec * bitrate) / (dt / 1000)
-            if (Number.isFinite(bytesPerSec) && bytesPerSec > 0) {
-              noteBufferedRate(bytesPerSec)
-            }
+            const pace = audioSec / (dt / 1000)
             progressRateSample = { el, end, at: now }
+            if (Number.isFinite(pace) && pace >= 0 && pace < BUFFER_PACE_WEAK_RATIO) {
+              bufferPaceIsWeak = true
+              lastBufferPaceRatio = pace
+              recentSlowEvidenceAt = Date.now()
+              void actOnWeakBufferPace(pace)
+            }
           }
         } else {
           progressRateSample = { el, end, at: now }
@@ -3383,28 +3500,21 @@ function bindAudioElementEvents(el) {
       syncMediaSessionPlaybackState()
       return
     }
-    // 曲终补发的 pause：不能当成用户暂停或焦点被抢。
-    // Safari/微信 WebView 在自然播完时先补发 pause（此时 paused=true 且 currentTime==duration），
-    // 若落到下面的「手机端 pause = 焦点被打断」分支，会把 ended 之后的自动连播挡在
-    // pendingFocusResume 的 12s 退避里，表现为「UI 已切到下一首但没开始播放」。
+    // 曲终补发的 pause：交给 ended/连播，勿标成用户暂停
     if (!seekInProgress && isAtMediaEndPause(el)) {
       endPlaybackBuffer()
       clearMidStallWatch()
       return
     }
-    // 系统音频会话已被通话/录音占用（微信按住说话等）：无论此时是否在缓冲，
-    // 都先按「焦点被打断」处理并彻底让出，不要 420ms 后自动续播抢麦
-    if (!seekInProgress && suppressAudioFocusPause <= 0 && isAudioSessionInterrupted()) {
-      markFocusInterrupted()
-      return
-    }
-    // 切歌 / Seek / 重建原生输出 / 开播缓冲中的 pause：忽略
-    // Edge 常在 loadingPlay 已清空后仍补发延迟 pause，若此时当作用户暂停会卡在 00:00
+    // 切歌 / Seek / 重建原生输出 / 开播缓冲 / 连播空窗中的 pause：忽略
     if (
       suppressAudioFocusPause > 0
       || seekInProgress
       || loadingPlay.value
       || endedHandling
+      || autoAdvanceInFlight
+      || pendingBackgroundAutoplayResume
+      || backgroundKeepAliveActive
       || isBuffering.value
       || isLikelyBufferUnderrunPause(el)
     ) {
@@ -3416,21 +3526,32 @@ function bindAudioElementEvents(el) {
       }
       return
     }
-    // 微信语音 / 来电 / 其它 App 抢焦点：彻底让出，结束后后台自动续播（不必回到页面）
-    if (isMobileAudioClient() || isTouchMobileDevice() || isBackgroundPlayActive()) {
+    // —— 对齐私有仓 v1.2.20 ——
+    // 其它视频/音频 App 抢占焦点、或系统打断：只同步为暂停。
+    // 禁止 hidden 下强制 play()，否则会和视频/微信语音叠抢（1.2.20 注释原话）。
+    if (!seekInProgress && suppressAudioFocusPause <= 0 && isAudioSessionInterrupted()) {
+      // 录音/通话：彻底让出，但不再后台轮询抢回来
       markFocusInterrupted()
-    } else {
-      isPaused.value = true
-      endPlaybackBuffer()
-      clearMidStallWatch()
-      syncMediaSessionPlaybackState()
-      syncMediaSessionPosition()
+      return
     }
+    // 视频等抢走焦点：标暂停，并取消连播挂起定时器，否则会定时 play 把别人掐掉
+    clearPendingBackgroundAutoplayResume()
+    stopBackgroundKeepAlive()
+    isPaused.value = true
+    endPlaybackBuffer()
+    clearMidStallWatch()
+    syncMediaSessionPlaybackState()
+    syncMediaSessionPosition()
   })
   el.addEventListener('ended', () => {
     if (audio !== el || dlnaCastingUdn.value) return
     // 静音解锁片结束绝不能切歌 / 重播
     if (isSilentUnlockPlayback(el)) return
+    // 连播取链中上一曲自然结束：立刻独立保活，勿空窗丢锁屏、勿二次 onTrackEnded
+    if (endedHandling || autoAdvanceInFlight) {
+      void ensureBackgroundAdvanceKeepAlive()
+      return
+    }
     // 假 ended / 拖动后 Range 落点失败处理
     try {
       const endedTrackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || 'local')
@@ -3570,6 +3691,11 @@ function bindAudioElementEvents(el) {
   el.addEventListener('error', () => {
     if (audio !== el) return
     if (isSilentUnlockPlayback(el)) return
+    // 连播挂起保活中：主元素偶发 error 勿当正曲失败去换源
+    if (backgroundKeepAliveActive || pendingBackgroundAutoplayResume) {
+      void ensureBackgroundAdvanceKeepAlive()
+      return
+    }
     endPlaybackBuffer()
     // 跳进度中的失败交给 seek 恢复逻辑，避免立刻弹「链接失效」并卡死
     if (seekInProgress) return
@@ -3883,8 +4009,10 @@ const PENDING_BG_RESUME_MAX_ATTEMPTS = 4
 async function attemptPendingBackgroundResume(reason = '') {
   if (!pendingBackgroundAutoplayResume || !audio || !hasMediaSrc || dlnaCastingUdn.value) return false
   if (pendingFocusResume || isAudioSessionInterrupted()) return false
+  // 仅「连播被拦」挂起可自动续；用户/其它 App 已把 isPaused 打成 true 且非挂起意图时不抢
+  // （pendingBackgroundAutoplayResume 为真时允许：挂起态会故意 isPaused=true）
   if (!audio.paused && !isPaused.value) {
-    pendingBackgroundAutoplayResume = false
+    markBackgroundAutoplayResumed(`already-playing-${reason || 'unknown'}`)
     return true
   }
   const roamKey = pendingRoamFinishedKey
@@ -3898,8 +4026,8 @@ async function attemptPendingBackgroundResume(reason = '') {
     // 回前台/焦点恢复：允许走「静音试播再取消静音」的解锁重试，不能只试一次 play 就放弃
     await playAudioWithBackgroundRetry(audio, { forceRetry: true })
     if (!audio || !hasMediaSrc || pendingFocusResume) return false
-    pendingBackgroundAutoplayResume = false
-    pendingBackgroundResumeAttempts = 0
+    if (audio.paused) throw Object.assign(new Error('NotAllowedError'), { name: 'NotAllowedError' })
+    markBackgroundAutoplayResumed(`attempt-${reason || 'unknown'}`)
     isPaused.value = false
     playerError.value = ''
     endPlaybackBuffer()
@@ -3920,9 +4048,10 @@ async function attemptPendingBackgroundResume(reason = '') {
     saveQueueState()
     return true
   } catch (err) {
-    // 仍被拦：保持挂起，等下次回前台 / 网络恢复 / 定时器再试
+    // 仍被拦：保持挂起 + 保活，等下次回前台 / 网络恢复 / 定时器再试
     pendingBackgroundAutoplayResume = true
     isPaused.value = true
+    void ensureBackgroundAdvanceKeepAlive()
     syncMediaSessionPlaybackState()
     logPlayerIssue('warn', 'autoplay resume attempt failed', {
       event: 'audio.autoplay-blocked',
@@ -3956,6 +4085,21 @@ function clearPendingBackgroundAutoplayResume() {
   stopPendingBackgroundResumeWatch()
 }
 
+/** 主曲真正开播后收口挂起态：停独立保活，避免双 <audio> 抢焦点中途断播 */
+function markBackgroundAutoplayResumed(stage = '') {
+  pendingBackgroundAutoplayResume = false
+  pendingBackgroundResumeAttempts = 0
+  stopPendingBackgroundResumeWatch()
+  stopBackgroundKeepAlive()
+  if (stage) {
+    logPlayerIssue('info', 'autoplay resumed; keep-alive released', {
+      event: 'audio.autoplay-resumed',
+      stage,
+      hidden: isDocumentHidden(),
+    })
+  }
+}
+
 function startPendingBackgroundResumeWatch() {
   stopPendingBackgroundResumeWatch()
   let failures = 0
@@ -3980,16 +4124,14 @@ function startPendingBackgroundResumeWatch() {
       return
     }
     if (totalRounds >= MAX_TOTAL_ROUNDS) {
-      // 反复尝试仍起不来（用户一直没交互 / 系统持续拦截）：停止自动重试，
-      // 保留挂起标记，等用户点播放（togglePause）或回前台事件再唤醒。
-      pendingBackgroundAutoplayResume = false
-      isPaused.value = true
-      endPlaybackBuffer()
+      // 降频轮询：保留挂起标记，回前台 / 锁屏点播放仍可续；后台偶尔再试 play
+      void ensureBackgroundAdvanceKeepAlive()
       syncMediaSessionPlaybackState()
-      logPlayerIssue('warn', 'autoplay resume gave up after repeated attempts', {
-        event: 'audio.autoplay-blocked',
-        stage: 'give-up',
-        totalRounds,
+      void attemptPendingBackgroundResume('timer-slow').then((ok) => {
+        if (ok) return
+        if (pendingBackgroundAutoplayResume) {
+          schedule(isDocumentHidden() ? 30000 : 15000)
+        }
       })
       return
     }
@@ -4065,13 +4207,83 @@ let htmlMediaUnlockBound = false
 /** 极短静音 WAV，用于在 pointerdown 内解锁同一 <audio> 元素 */
 const SILENT_WAV_DATA_URI = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
 
-function markHtmlMediaUnlocked() {
-  htmlMediaUnlocked = true
-}
-
 function isSilentUnlockSrc(src) {
   const s = String(src || '')
   return !s || /^data:audio\/wav/i.test(s)
+}
+
+function getKeepAliveAudioEl() {
+  if (keepAliveAudioEl) return keepAliveAudioEl
+  const el = document.createElement('audio')
+  el.setAttribute('playsinline', '')
+  el.setAttribute('webkit-playsinline', '')
+  el.playsInline = true
+  el.preload = 'auto'
+  el.loop = true
+  el.volume = 0.001
+  try {
+    let host = document.getElementById('lemon-audio-host')
+    if (!host && typeof document !== 'undefined') {
+      host = document.createElement('div')
+      host.id = 'lemon-audio-host'
+      host.setAttribute('aria-hidden', 'true')
+      host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;opacity:0;pointer-events:none;z-index:-1'
+      ;(document.body || document.documentElement).appendChild(host)
+    }
+    host?.appendChild(el)
+  } catch {}
+  el.addEventListener('error', () => {
+    if (!backgroundKeepAliveActive) return
+    try {
+      el.src = SILENT_WAV_DATA_URI
+      el.load()
+      el.play().catch(() => {})
+    } catch {}
+  })
+  keepAliveAudioEl = el
+  return el
+}
+
+/** 曲终→下一曲空窗 / autoplay 挂起：独立元素撑住锁屏 Now Playing */
+async function startBackgroundKeepAlive() {
+  // 对齐 v1.2.20：禁止独立 <audio> 静音片保活。
+  // 多一个在播元素会占住 iOS 音频会话，视频/微信语音会被抢走。
+  // 连播改走「同一主元素换 src」，不再需要这套保活。
+  stopBackgroundKeepAlive()
+  return false
+}
+
+function stopBackgroundKeepAlive() {
+  const was = backgroundKeepAliveActive
+  backgroundKeepAliveActive = false
+  try {
+    if (keepAliveAudioEl) {
+      keepAliveAudioEl.pause()
+      keepAliveAudioEl.loop = false
+    }
+  } catch {}
+  try { if (audio) audio.loop = false } catch {}
+  if (was) {
+    logPlayerIssue('info', 'background keep-alive stopped', { event: 'track.keepalive.stop' })
+  }
+}
+
+async function ensureBackgroundAdvanceKeepAlive() {
+  if (dlnaCastingUdn.value) return false
+  if (
+    audio
+    && !audio.ended
+    && !audio.paused
+    && hasMediaSrc
+    && !isSilentUnlockSrc(audio.src || audio.currentSrc || '')
+  ) {
+    return false
+  }
+  return startBackgroundKeepAlive()
+}
+
+function markHtmlMediaUnlocked() {
+  htmlMediaUnlocked = true
 }
 
 /** 手势解锁用的静音 WAV，不能当成真实曲目（否则 playing/ended 会误开播） */
@@ -4282,26 +4494,9 @@ function initMediaSession() {
   if (mediaSessionInited || !('mediaSession' in navigator)) return
   mediaSessionInited = true
   try {
-    navigator.mediaSession.setActionHandler('play', () => {
-      // 系统归还音频焦点时（微信语音结束/挂断）常走这里，后台即可续播
-      if (pendingFocusResume) {
-        void tryResumeAfterFocusInterrupt({ reason: 'mediasession-play' })
-        return
-      }
-      togglePause().catch(() => {})
-    })
-    navigator.mediaSession.setActionHandler('pause', () => {
-      // 系统/锁屏暂停：视为用户意图，取消打断后续播
-      clearPendingFocusResume()
-      if (!audio) return
-      try { audio.pause() } catch {}
-      isPaused.value = true
-      endPlaybackBuffer()
-      clearMidStallWatch()
-      syncMediaSessionPlaybackState()
-      syncMediaSessionPosition()
-      saveQueueState()
-    })
+    // 对齐 v1.2.20：play/pause 只走 togglePause，系统杂讯事件勿单独 kick 抢播
+    navigator.mediaSession.setActionHandler('play', () => { togglePause().catch(() => {}) })
+    navigator.mediaSession.setActionHandler('pause', () => { togglePause().catch(() => {}) })
     navigator.mediaSession.setActionHandler('previoustrack', () => { playPrev().catch(() => {}) })
     navigator.mediaSession.setActionHandler('nexttrack', () => { playNext().catch(() => {}) })
     navigator.mediaSession.setActionHandler('seekto', (details) => {
@@ -4361,8 +4556,8 @@ function allowMediaSessionAfterUserPlay() {
 function syncMediaSessionPlaybackState() {
   if (!isBackgroundPlayActive() || !('mediaSession' in navigator)) return
   try {
-    const playing = Boolean(audio && !audio.paused && !isPaused.value && !isBuffering.value)
-    navigator.mediaSession.playbackState = playing ? 'playing' : 'paused'
+    // 对齐 v1.2.20：只跟 isPaused/isBuffering，禁止保活/挂起时谎报 playing（会占住系统音频焦点）
+    navigator.mediaSession.playbackState = (isPaused.value || isBuffering.value) ? 'paused' : 'playing'
   } catch {}
 }
 
@@ -6597,26 +6792,12 @@ export function initPlayer() {
       && !pendingFocusResume
       && !dlnaCastingUdn.value
     ) {
+      // 对齐 v1.2.20：仅在「本意仍在播」时轻 kick；失败不挂起抢播
       if (audio.paused) {
-        playAudioWithBackgroundRetry(audio)
-          .then(() => {
-            if (!audio || !hasMediaSrc || pendingFocusResume) return
-            isPaused.value = false
-            pendingBackgroundAutoplayResume = false
-            playerError.value = ''
-            endPlaybackBuffer()
-            syncMediaSessionPlaybackState()
-            syncMediaSessionPosition()
-          })
-          .catch(() => {
-            pendingBackgroundAutoplayResume = true
-            syncMediaSessionPlaybackState()
-            startPendingBackgroundResumeWatch()
-          })
-      } else {
-        syncMediaSessionPlaybackState()
-        syncMediaSessionPosition()
+        audio.play().catch(() => {})
       }
+      syncMediaSessionPlaybackState()
+      syncMediaSessionPosition()
     }
   })
   window.addEventListener('pagehide', () => {
@@ -6648,8 +6829,8 @@ export function initPlayer() {
       kickPendingBackgroundResume('online')
     }
   })
-  // 页面可见时定时兜底：某些 WebView 回前台不触发 visibilitychange，挂起的续播会一直卡住
-  startPendingBackgroundResumeWatch()
+  // 对齐 v1.2.20：不在 init 时开后台续播轮询（会定时 play 抢其它 App）
+  // 仅在真正进入 pendingBackgroundAutoplayResume 时由各失败路径自行 startPendingBackgroundResumeWatch
 
   onWS('dlna:now-playing', (data) => {
     if (!data) return
@@ -6718,6 +6899,8 @@ async function onTrackEnded() {
   // 这里必须清掉等待态，否则新曲的自动续播会被 pendingFocusResume 一直挡着。
   clearPendingFocusResume()
   clearPendingBackgroundAutoplayResume()
+  // 曲终改挂下一曲前先停独立保活，把音频会话交回主 <audio>
+  stopBackgroundKeepAlive()
   try {
     if (playMode.value === 'single') {
       if (dlnaCastingUdn.value) {
@@ -6734,6 +6917,8 @@ async function onTrackEnded() {
       }
       return
     }
+    // 先立刻连播下一曲（复用同一 <audio>）。独立保活会抢 iOS 音频会话，
+    // 只能在 play() 已被 NotAllowed 挂起后再开，不能在取链前抢先开。
     if (activeDynamicList.value === ROAM_PLAYLIST_ID) {
       await playNextRoamAuto()
       return
@@ -6810,7 +6995,12 @@ async function playNextRoamAuto() {
           // 下一曲 UI 已切上但未真正开播：先别删上一首，回前台开播后再删
           pendingRoamFinishedKey = finishedKey
           pendingBackgroundAutoplayResume = true
+          playerError.value = ''
+          clearPlayerNotice()
+          void ensureBackgroundAdvanceKeepAlive()
           startPendingBackgroundResumeWatch()
+          updateMediaSession()
+          syncMediaSessionPlaybackState()
           return
         }
         if (i === 0) showPlayerNotice('当前曲目无法播放，已跳过', 4000)
@@ -6960,7 +7150,12 @@ async function playNextAuto() {
       // 黑屏/锁屏下自动播放被拦：下一曲已切上并就绪；回前台自动续播，勿连跳
       if (e?.autoAdvanceBlocked || isAutoplayBlockedError(e)) {
         pendingBackgroundAutoplayResume = true
+        playerError.value = ''
+        clearPlayerNotice()
+        void ensureBackgroundAdvanceKeepAlive()
         startPendingBackgroundResumeWatch()
+        updateMediaSession()
+        syncMediaSessionPlaybackState()
         return
       }
       skipCount += 1
@@ -7052,6 +7247,7 @@ export async function applyPlayerSettingsFromMap(settings = {}) {
       } catch {}
     }
   }
+  if (!smoothStreamEnabled.value) clearSessionWeakNetSmooth('setting-off')
 
   if (s[PLAYER_AUDIO_CACHE_ENABLED_KEY] == null) {
     audioCacheEnabled.value = true
@@ -7129,6 +7325,7 @@ export async function loadSmoothStreamSetting() {
   // 兜底：用户在本机开启过「弱网自动转码」（localStorage）而服务端设置因登录失效写不进去时，
   // 只要本机兜底为 true 就保证生效，避免「设置了弱网转码但实际没转」
   if (localFallback === true) smoothStreamEnabled.value = true
+  if (!smoothStreamEnabled.value) clearSessionWeakNetSmooth('setting-off')
   if (isMobileAudioClient() && smoothStreamEnabled.value && visualizerEnabled.value) {
     visualizerEnabled.value = false
     try {
@@ -7268,8 +7465,9 @@ function cancelPlayUrlFetch() {
 }
 
 /** 后台预热队列下一首本地无损 → AAC，减轻切歌卡顿 */
-function scheduleSmoothWarmupNext() {
+function scheduleSmoothWarmupNext({ force = false } = {}) {
   if (!preferLocalSmoothTranscode()) return
+  if (!force && !bufferPaceIsWeak && !sessionWeakNetSmoothActive) return
   if (smoothWarmupTimer) {
     clearTimeout(smoothWarmupTimer)
     smoothWarmupTimer = 0
@@ -7293,7 +7491,7 @@ function scheduleSmoothWarmupNext() {
       smoothWarmupPath = filePath
       api.play.smoothWarmup?.(filePath).catch(() => {})
     } catch {}
-  }, 1200)
+  }, force ? 400 : 1200)
 }
 
 const LOCAL_TRACK_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -7316,7 +7514,7 @@ function fileExtOf(filePath) {
 
 /**
  * 「弱网自动转码」开关是否作用于当前本地文件。
- * 网络良好（局域网）直出原文件；APE/DSD 等浏览器无法直出仍转码。
+ * 只有真实弱网才转 AAC；公网地址、家里 Wi-Fi 直出原文件。APE/DSD 等浏览器无法直出仍转码。
  */
 function localTrackNeedsForcedSmooth(item, ext = '') {
   const e = String(ext || fileExtOf(getTrackFilePath(item)) || '').toLowerCase()
@@ -7341,14 +7539,11 @@ function shouldTranscodeLocalExt(ext, { forceDirectLocal = false, forceSmoothLoc
   }
   // 未开开关：直出原格式（APE/DSD 除外）
   if (!smoothStreamEnabled.value) return false
-  // 网络良好（局域网且未被测成弱网）：即使开了开关也优先直出原文件
-  // 但若用户已在设置开启「弱网自动转码」且实测弱网/卡顿，局域网也允许转码，避免「开了开关还不转」
-  if (isLocalNetworkAccess() && !isConstrainedNetwork() && !hasRecentSlowEvidence()) return false
-  // 弱网 / 远程访问 + 已开「弱网自动转码」：首轮就走 AAC
-  return LOCAL_SMOOTH_EXTS.has(ext)
+  // 首轮不按地址转码。缓冲速度不够时由播放中的测量再改 AAC。
+  return false
 }
 
-/** 是否优先走流畅转码（用户开关）；公网默认仍可直出原格式，卡住再回退 */
+/** 是否允许在真实弱网下走流畅转码（用户开关）；公网 Wi-Fi 仍直出原格式 */
 function preferLocalSmoothTranscode() {
   return Boolean(smoothStreamEnabled.value)
 }
@@ -7524,8 +7719,8 @@ function recoverPlaybackPipeline(trackKey, item, source, quality = getPlayQualit
   if (sourceApiId) clearCachedPlayUrl(item, source, `${quality}:smooth`, sourceApiId)
   if (trackKey) destroyMediaAudioCacheEntry(trackKey)
   hasMediaSrc = false
-  // 黑屏下重建会丢掉自动播放权限，下一曲连播必挂；优先原地复位
-  if (isDocumentHidden() && audio && !audio.error) {
+  // 黑屏 / 连播挂起：重建 <audio> 会彻底丢掉自动播放权限（v1.2.20 也不重建，只原地复位）
+  if ((isDocumentHidden() || pendingBackgroundAutoplayResume) && audio && !audio.error) {
     try {
       teardownPlaybackGraph({ closeContext: true })
       resetAudioBeforeLoad(audio)
@@ -7554,14 +7749,18 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     return true
   }
 
-  // 自动连播延迟 stash：新曲真正换源前再收上一曲元素，避免掐尾又丢缓存
+  // 自动连播：禁止 stash。stash 会把当前 audio 置 null 再 create 新元素，
+  // 新 <audio> 没有锁屏/后台自动播放权 → 下一曲 NotAllowed（续播真断点）。
+  // 前台手势切歌仍可 stash 以便秒切回上一首。
   if (pendingStashTrackKey) {
     const stashKey = pendingStashTrackKey
     pendingStashTrackKey = ''
-    try { stashMediaAudio(stashKey) } catch {}
+    if (!autoAdvanceInFlight) {
+      try { stashMediaAudio(stashKey) } catch {}
+    }
   }
 
-  // 切歌 / 刷新 / HMR 残留：先清掉其它仍在响的 <audio>
+  // 切歌 / 刷新 / HMR 残留：先清掉其它仍在响的 <audio>（勿动独立保活）
   silenceCachedAudioElements()
   silenceOrphanHostAudioElements({ exceptEl: audio })
 
@@ -7614,9 +7813,12 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
   const graphDirty = Boolean(
     (srcChanged || mustReloadSameSrc) && (isMainAudioTapped() || isMediaElementBound(audio)),
   )
-  // 黑屏/锁屏：绝不为换源重建 <audio>（会丢掉自动播放权限导致无法连播下一曲）
+  // 黑屏/锁屏/自动连播：绝不为换源重建 <audio>（会丢掉自动播放权限）
   // 仅元素已 error 时才重建；图绑定则拆 Web Audio 后在同一元素上改 src
-  const mustRecreate = Boolean(audio.error || (graphDirty && !isDocumentHidden()))
+  const mustRecreate = Boolean(
+    audio.error
+    || (graphDirty && !isDocumentHidden() && !autoAdvanceInFlight),
+  )
 
   suppressAudioFocusPause += 1
   try {
@@ -7802,16 +8004,30 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
       } else {
         markHtmlMediaUnlocked()
       }
+      // Safari 假成功：play() resolve 但仍 paused → 当自动播放拦截
+      if (
+        stillCurrentIntent()
+        && audio.paused
+        && (autoAdvanceInFlight || isDocumentHidden())
+      ) {
+        const err = new Error('浏览器拦截了自动播放，请再点一次播放')
+        err.name = 'NotAllowedError'
+        err.autoplayBlocked = true
+        throw err
+      }
     } catch (playErr) {
       if (!stillCurrentIntent()) return
       if (isAutoplayBlockedError(playErr)) {
-        // 媒体已就绪：保留缓冲态；一律挂起等待续播（可见态也挂起），
-        // 避免弹「浏览器拦截」红字后永久停住，用户看板上一直挂着报错。
+        // 媒体已就绪：挂起等待续播，勿写红字；独立保活撑锁屏
         beginPlaybackBuffer()
         isPaused.value = true
         pendingBackgroundAutoplayResume = true
-        // 确保回前台/定时续播链路在跑（否则被拦后只能等用户手势）
+        playerError.value = ''
+        clearPlayerNotice()
+        await ensureBackgroundAdvanceKeepAlive()
         startPendingBackgroundResumeWatch()
+        updateMediaSession()
+        syncMediaSessionPlaybackState()
         watchPlaybackKickstart({
           intent: playIntentToken,
           isLocal,
@@ -7831,7 +8047,9 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
       return
     }
     isPaused.value = false
-    pendingBackgroundAutoplayResume = false
+    if (pendingBackgroundAutoplayResume || backgroundKeepAliveActive) {
+      markBackgroundAutoplayResumed('start-playback')
+    }
     if (pendingRoamFinishedKey) commitRoamFinishedRemoval(pendingRoamFinishedKey)
   }
 
@@ -7907,9 +8125,9 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     })
   }
 
-  // 预热队列下一首 AAC，减轻切歌首卡
-  if (isLocal && localSmoothUrl) {
-    scheduleSmoothWarmupNext()
+  // 预热队列下一首 AAC，减轻切歌首卡（本会话弱网时即使当前仍在直出也预热）
+  if (isLocal && (localSmoothUrl || sessionWeakNetSmoothActive)) {
+    scheduleSmoothWarmupNext({ force: sessionWeakNetSmoothActive })
   }
 }
 
@@ -8010,17 +8228,8 @@ function watchPlaybackKickstart({ intent, isLocal, url, item, source }) {
           // 裸 play() 失败后这里会静默吞掉，挂起永远解不开。
           if (pendingBackgroundAutoplayResume) {
             await playAudioWithBackgroundRetry(audio, { forceRetry: true })
-            pendingBackgroundAutoplayResume = false
-            pendingBackgroundResumeAttempts = 0
-            if (pendingBackgroundResumeTimer) {
-              clearTimeout(pendingBackgroundResumeTimer)
-              pendingBackgroundResumeTimer = null
-            }
-            logPlayerIssue('info', 'autoplay resumed via kickstart retry', {
-              event: 'audio.autoplay-resumed',
-              stage: 'kickstart-retry',
-              hidden: isDocumentHidden(),
-            })
+            // 主曲已起播：必须停独立保活，否则双元素抢焦点 → 回前台后中途停
+            markBackgroundAutoplayResumed('kickstart-retry')
           } else {
             await audio.play()
           }
@@ -8050,19 +8259,8 @@ function watchPlaybackKickstart({ intent, isLocal, url, item, source }) {
         suppressAudioFocusPause += 1
         try {
           if (pendingBackgroundAutoplayResume) {
-            // 挂起态：走带静音/prime-pause 解锁的重试，成功后清挂起
             await playAudioWithBackgroundRetry(audio, { forceRetry: true })
-            pendingBackgroundAutoplayResume = false
-            pendingBackgroundResumeAttempts = 0
-            if (pendingBackgroundResumeTimer) {
-              clearTimeout(pendingBackgroundResumeTimer)
-              pendingBackgroundResumeTimer = null
-            }
-            logPlayerIssue('info', 'autoplay resumed via mobile play kick', {
-              event: 'audio.autoplay-resumed',
-              stage: 'mobile-play-kick',
-              hidden: isDocumentHidden(),
-            })
+            markBackgroundAutoplayResumed('mobile-play-kick')
           } else {
             await audio.play()
           }
@@ -8120,25 +8318,6 @@ function watchPlaybackKickstart({ intent, isLocal, url, item, source }) {
     if (waited >= 8000 && audio.readyState < 3) {
       noteAudioWaitMs(waited)
       recentSlowEvidenceAt = Date.now()
-    }
-    // 本地曲未开转码、已等 10s 仍无 canplay（明显弱网/高码率卡死）：提前弹「是否开启弱网转码」，
-    // 用户点开启后立即转 AAC 续播，不必等到 12s 超时
-    if (
-      isLocal
-      && publicWan
-      && !liveKick
-      && !smoothStreamEnabled.value
-      && !weakNetSmoothPromptTriedThisTrack
-      && waited >= 10000
-      && audio.readyState < 3
-      && !audio.error
-    ) {
-      weakNetSmoothPromptTriedThisTrack = true
-      const choice = await maybeOfferSmoothStreamOnWeakNet(true)
-      if (choice === 'enabled') {
-        const retried = await retryCurrentTrackBeforeSkip('stall')
-        if (retried) return
-      }
     }
     if (waited >= stallLimitMs) {
       // 卡住不是终点：先走当前曲自愈（本地曲会弹「是否开启弱网转码」），不直接停播/跳曲
@@ -9097,12 +9276,11 @@ export async function playTrackAt(index, {
   }
 
   if (prevIndex >= 0 && prevIndex !== index) {
-    // 自动连播也要 stash：否则刚听完的歌元素被丢弃，切回只能重新缓冲
     const prevEntry = playQueue.value[prevIndex]
     if (prevEntry?.key) {
       if (keepPlayingUntilSwap) {
-        // 连播先别 pause 掐尾；等新曲真正接管时再 stash（见 startPlaybackFromUrl 前）
-        pendingStashTrackKey = prevEntry.key
+        // 连播必须复用同一 <audio> 改 src。stash 会换新元素 → 锁屏 NotAllowed。
+        pendingStashTrackKey = ''
       } else {
         stashMediaAudio(prevEntry.key)
       }
@@ -9443,24 +9621,22 @@ export async function playTrackAt(index, {
       const forceFormatTranscode = localTrackNeedsForcedSmooth(enrichedItem || item, localExt)
       const wantLocalSmooth = preferLocalSmoothTranscode() || forceSmoothLocalOnce
       const canAlwaysRepair = LOCAL_ALWAYS_REPAIR_EXTS.has(localExt)
-      // 设置开启 / 格式强制 / M4A 类 always-repair；或无损直出解码失败时允许单次转 AAC
-      // 且：开关开启时若处于弱网/远程或实测卡顿，首轮直接走流畅转码（避免「开了开关却仍直出原文件」）
-      const wantSmoothFirst = wantLocalSmooth
-        && !forceFormatTranscode
-        && (LOCAL_SMOOTH_EXTS.has(localExt) || LOCAL_FORCE_TRANSCODE_EXTS.has(localExt))
-        && (!isLocalNetworkAccess() || isConstrainedNetwork() || hasRecentSlowEvidence())
+      // 本会话已实测弱网：后续曲首轮直接 AAC；首曲仍先直出再测速
+      const wantSmoothFirst = shouldPreferSmoothFirstThisSession()
       const canRepairThisFile = LOCAL_REPAIR_EXTS.has(localExt)
         && (wantLocalSmooth || forceFormatTranscode || canAlwaysRepair || LOCAL_SMOOTH_EXTS.has(localExt))
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         if (intent !== playIntentToken) return
-        if (attempt > 0 || audioBrokenAtStart) {
+        // 自动播放被拦后禁止 recoverPlaybackPipeline：重建 <audio> 会彻底丢掉锁屏连播权限
+        if ((attempt > 0 || audioBrokenAtStart) && !isAutoplayBlockedError(lastError)) {
           recoverPlaybackPipeline(trackKey, item, source, quality)
           if (attempt > 0) await new Promise((r) => setTimeout(r, 250 * attempt))
         }
         try {
           // 默认直出原格式；wantLocalSmooth / 失败回退时 forceSmoothLocal
           // M4A/ALAC/杜比：forceFormatTranscode / always-repair 可走转码
-          // wantSmoothFirst：开关开启 + 弱网/远程/实测卡顿，首轮就转 AAC
+          // wantSmoothFirst：本会话弱网后首轮就转 AAC
+          // 禁止按机型无条件强制 FLAC→smooth（会拖慢起播且与续播无关）
           const forceDirectLocal = !forceFormatTranscode
             && !usedDecodeSmoothRetry
             && !wantSmoothFirst
@@ -9472,7 +9648,7 @@ export async function playTrackAt(index, {
             || (forceSmoothLocalOnce && !usedSmoothFallback),
           )
           await tryPlayAtQuality(enrichedItem, source, quality, {
-            forceRefresh: attempt > 0 || audioBrokenAtStart || forceSmoothLocalOnce,
+            forceRefresh: attempt > 0 || audioBrokenAtStart || forceSmoothLocalOnce || wantSmoothFirst,
             forceDirectLocal,
             forceSmoothLocal,
           })
@@ -9496,7 +9672,21 @@ export async function playTrackAt(index, {
           updateActiveLyric(audio?.currentTime || 0)
           saveQueueState()
           updateMediaSession()
-          if ((forceSmoothLocalOnce || usedDecodeSmoothRetry) && !forceFormatTranscode) {
+          stopBackgroundKeepAlive()
+          if (!forceFormatTranscode && !forceSmoothLocal && !forceSmoothLocalOnce) {
+            armBufferPaceWatch()
+          } else if (wantSmoothFirst || forceSmoothLocalOnce) {
+            scheduleSmoothWarmupNext({ force: true })
+          }
+          if (weakPaceNotice && (forceSmoothLocalOnce || forceSmoothLocal)) {
+            showPlayerNotice(weakPaceNotice, 6000)
+            weakPaceNotice = ''
+          } else if (wantSmoothFirst && forceSmoothLocal && !forceFormatTranscode && !forceSmoothLocalOnce) {
+            if (!sessionWeakNetSmoothNoticeShown) {
+              sessionWeakNetSmoothNoticeShown = true
+              noticeUnlessQuiet('弱网会话：本机曲优先流畅转码', 4500)
+            }
+          } else if ((forceSmoothLocalOnce || usedDecodeSmoothRetry) && !forceFormatTranscode) {
             noticeUnlessQuiet(
               forceSmoothLocalOnce ? '已改用流畅转码播放' : '已按设置转码播放',
               3500,
@@ -9517,12 +9707,19 @@ export async function playTrackAt(index, {
             attempt: attempt + 1,
             err: e?.message || e,
           })
-          // 自动播放被拦：不是「链路坏了」，千万别重建 <audio>（会丢自动播放权限，
-          // 并把 hasMediaSrc 置 false，导致后续续播链路永远起不来）。
-          // 直接重试 play()（playAudioWithBackgroundRetry 内部会静音试播解锁）。
+          // 自动播放被拦：千万别重建 <audio>。连播/黑屏时立刻挂起，勿空转重试浪费窗口。
           if (isAutoplayBlockedError(e)) {
+            if (fromAutoAdvance || isDocumentHidden()) {
+              pendingBackgroundAutoplayResume = true
+              playerError.value = ''
+              clearPlayerNotice()
+              void ensureBackgroundAdvanceKeepAlive()
+              startPendingBackgroundResumeWatch()
+              updateMediaSession()
+              syncMediaSessionPlaybackState()
+              throw e
+            }
             if (attempt + 1 >= maxAttempts) throw e
-            // 原地等一拍再试：iOS 的 NotAllowedError 常常在下一拍就放行
             try { await new Promise((r) => setTimeout(r, 260 * (attempt + 1))) } catch {}
             continue
           }
@@ -9750,7 +9947,10 @@ export async function playTrackAt(index, {
         pendingBackgroundAutoplayResume = true
         playerError.value = ''
         clearPlayerNotice()
+        void ensureBackgroundAdvanceKeepAlive()
         startPendingBackgroundResumeWatch()
+        updateMediaSession()
+        syncMediaSessionPlaybackState()
         const err = new Error('浏览器拦截了自动播放，请再点一次播放')
         err.name = 'NotAllowedError'
         err.autoplayBlocked = true
@@ -10212,14 +10412,9 @@ export async function togglePause() {
     saveQueueState()
     return
   }
-  if (pendingBackgroundAutoplayResume) {
-    // 用户回到页面/点击：手势内续播挂起的下一曲（清挂起标记，走正常播放逻辑）
-    pendingBackgroundAutoplayResume = false
-    pendingBackgroundResumeAttempts = 0
-    if (pendingBackgroundResumeTimer) {
-      clearTimeout(pendingBackgroundResumeTimer)
-      pendingBackgroundResumeTimer = null
-    }
+  // 用户手势：先停独立保活，避免与主曲双播抢焦点；真正 play 失败时下面会再挂起
+  if (pendingBackgroundAutoplayResume || backgroundKeepAliveActive) {
+    markBackgroundAutoplayResumed('user-toggle')
   }
 
   if (!hasPlayableAudioSrc()) {
@@ -10253,7 +10448,9 @@ export async function togglePause() {
       }
       clearPlaybackError()
       clearPendingFocusResume()
-      pendingBackgroundAutoplayResume = false
+      if (pendingBackgroundAutoplayResume || backgroundKeepAliveActive) {
+        markBackgroundAutoplayResumed('user-play')
+      }
       if (pendingRoamFinishedKey) commitRoamFinishedRemoval(pendingRoamFinishedKey)
       // 勿只等 playing 事件：本地流/代理偶发不触发时 UI 会一直卡在缓冲（显示暂停图标却无声）
       endPlaybackBuffer()
@@ -10281,6 +10478,7 @@ export async function togglePause() {
         pendingBackgroundAutoplayResume = true
         playerError.value = ''
         clearPlayerNotice()
+        void ensureBackgroundAdvanceKeepAlive()
         startPendingBackgroundResumeWatch()
       } else {
         playerError.value = formatPlayClientError(e) || '播放失败'
@@ -10615,6 +10813,23 @@ async function recoverSeekPlayback(resumeTime, token) {
   if (!ownsOrLogCancellation()) return
   const quality = getPlayQuality()
   const trackKey = getTrackKey(playing, source)
+  // 连播挂起态禁止硬重建：否则回前台刚续上又被换元素 → NotAllowed / 中途停
+  if (pendingBackgroundAutoplayResume && audio && !audio.error) {
+    try {
+      audio.currentTime = safeResumeTime
+      currentTime.value = safeResumeTime
+      updateActiveLyric(safeResumeTime)
+      await playAudioWithBackgroundRetry(audio, { forceRetry: true })
+      if (!audio.paused) {
+        markBackgroundAutoplayResumed('seek-inplace')
+        isPaused.value = false
+        endPlaybackBuffer()
+        clearPlaybackError()
+        playerError.value = ''
+        return
+      }
+    } catch {}
+  }
   recoverPlaybackPipeline(trackKey, playing, source, quality)
 
   try {
@@ -10738,7 +10953,24 @@ export async function commitSeek(time) {
         seekableEndSec: readSeekableEndSec(audio),
         readyState: Number(audio?.readyState) || 0,
       })
-      // 手机落点偏差大：重建到目标（走同源代理 / smooth），比停在错误位置更稳
+      // 对齐私有仓 v1.2.20：落点偏差优先就地续播，勿轻易 rebuild（会丢手机自动播放权 → 中途停）
+      if (mobileSeek && !audio?.error && settledTime >= 0 && audio.readyState >= 2) {
+        currentTime.value = settledTime
+        updateActiveLyric(settledTime)
+        if (wantPlay && audio.paused) {
+          try { await audio.play() } catch {}
+        }
+        endPlaybackBuffer()
+        if (wantPlay && audio && !audio.paused && !audio.error) {
+          isPaused.value = false
+          noteMidStallProgress(audio.currentTime || settledTime)
+          armMidStallWatch({ resetClock: true })
+        } else if (wantPlay) {
+          isPaused.value = true
+          showPlayerNotice('手机浏览器未完成跳转，已保留当前播放位置', 4500)
+        }
+        return
+      }
       if (mobileSeek) {
         await recoverSeekPlayback(t, token)
         return

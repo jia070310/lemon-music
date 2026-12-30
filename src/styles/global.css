@@ -115,6 +115,13 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 
+/* 手机 WebView 上 fixed 背景会让滚动区首帧不绘制，点一下底部导航才出现 */
+@media (max-width: 768px) {
+  body {
+    background-attachment: scroll;
+  }
+}
+
 #app {
   width: 100%;
   min-height: 100vh;
@@ -132,6 +139,12 @@ html.radio-page-fullscreen,
 html.radio-page-fullscreen body {
   overflow: hidden !important;
   overscroll-behavior: none;
+}
+html.radio-page-fullscreen .sidebar,
+html.radio-page-fullscreen .mobile-topbar,
+html.radio-page-fullscreen .mobile-tabbar,
+html.radio-page-fullscreen .app-notice-stack {
+  display: none !important;
 }
 
 a { color: var(--accent); text-decoration: none; }

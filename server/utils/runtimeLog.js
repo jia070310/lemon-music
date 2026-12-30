@@ -2,7 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { getAppLogDir } from './appPaths.js'
 
-const MAX_ENTRIES = 300
+const MAX_ENTRIES = 80
 const FILE_MAX_BYTES = 1.2 * 1024 * 1024
 const TEXT_LIMIT = 1800
 const SENSITIVE_QS = /([?&](?:token|ticket|auth|authorization|password|access_token|cookie)=)[^&#]*/gi

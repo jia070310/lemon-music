@@ -1,10 +1,7 @@
 <template>
   <div class="catalog-page">
     <header class="page-head">
-      <div class="title-line">
-        <h1 class="page-title"><PodcastIcon :size="22" />公共目录</h1>
-        <button type="button" class="back-btn" @click="goBack">← 返回</button>
-      </div>
+      <PodcastPillNav />
       <p class="catalog-hint">
         来自
         <a href="https://getpodcast.xyz/" target="_blank" rel="noopener noreferrer">GetPodcast</a>
@@ -105,6 +102,7 @@ import { useRouter } from 'vue-router'
 import { api } from '../api.js'
 import ClearableInput from '../components/ClearableInput.vue'
 import PodcastIcon from '../components/PodcastIcon.vue'
+import PodcastPillNav from '../components/PodcastPillNav.vue'
 import { toPlayableCoverUrl } from '../utils/coverDisplay.js'
 
 const router = useRouter()
@@ -207,20 +205,6 @@ onMounted(() => {
 <style scoped>
 .catalog-page { padding: 4px 0 24px; }
 .page-head { margin-bottom: 14px; }
-.title-line {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.page-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
 .back-btn {
   height: 34px;
   padding: 0 12px;
@@ -365,7 +349,6 @@ onMounted(() => {
   justify-content: center;
   margin-top: 12px;
 }
-
 @media (max-width: 768px) {
   .catalog-page {
     padding: 0 0 calc(12px + env(safe-area-inset-bottom, 0px));

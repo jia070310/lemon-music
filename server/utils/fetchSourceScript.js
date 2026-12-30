@@ -1,4 +1,3 @@
-import needle from 'needle'
 import { buildGithubAccelerateUrls, rawToJsdelivrUrls } from './githubAccelerate.js'
 
 const MAX_SCRIPT_BYTES = 5 * 1024 * 1024
@@ -27,6 +26,13 @@ function encodeUrlSegment(seg) {
   }).join('@')
 }
 
+/** 卡密/动态脚本接口（?key=…），拉脚本常比静态 .js 慢 */
+export function looksLikeKeySourceUrl(input) {
+  const raw = stripUrlNoise(input)
+  if (!raw) return false
+  return /[?&]key=/i.test(raw) || /\/(?:api\/)?script(?:\/lx)?(?:\?|$)/i.test(raw)
+}
+
 /** 给路径/查询里的非 ASCII（含中文）补百分号编码，避免 new URL / HTTP 请求失败 */
 export function encodeSourceScriptUrl(input) {
   const raw = stripUrlNoise(input)
@@ -37,12 +43,17 @@ export function encodeSourceScriptUrl(input) {
   const path = (m[3] || '').split('/').map(encodeUrlSegment).join('/')
   let search = m[4] || ''
   if (search.length > 1) {
-    try {
-      const qs = new URLSearchParams(search.slice(1))
-      const encoded = qs.toString()
-      search = encoded ? `?${encoded}` : ''
-    } catch {
-      search = search.replace(/[^\x00-\x7F]/g, (ch) => encodeURIComponent(ch))
+    // 卡密 query 只编码非 ASCII，避免 URLSearchParams 把空格变 +、改写 key 语义
+    if (/[?&]key=/i.test(search)) {
+      search = search.replace(/[^\x00-\x7F]+/g, (ch) => encodeURIComponent(ch))
+    } else {
+      try {
+        const qs = new URLSearchParams(search.slice(1))
+        const encoded = qs.toString()
+        search = encoded ? `?${encoded}` : ''
+      } catch {
+        search = search.replace(/[^\x00-\x7F]+/g, (ch) => encodeURIComponent(ch))
+      }
     }
   }
   return `${origin}${path}${search}`
@@ -211,10 +222,14 @@ function isRetriableFetchError(err) {
 async function fetchOnce(url) {
   const { assertPublicHttpUrl, safeNeedleGet } = await import('./safeHttpUrl.js')
   await assertPublicHttpUrl(url)
+  // 卡密接口常需等鉴权再吐脚本，比静态 raw 更慢
+  const keyLike = looksLikeKeySourceUrl(url)
+  const openMs = keyLike ? 20000 : 12000
+  const bodyMs = keyLike ? 28000 : 18000
   const resp = await safeNeedleGet(url, {
-    open_timeout: 12000,
-    response_timeout: 18000,
-    read_timeout: 18000,
+    open_timeout: openMs,
+    response_timeout: bodyMs,
+    read_timeout: bodyMs,
     parse_response: false,
     compressed: true,
     rejectUnauthorized: true,
@@ -250,7 +265,7 @@ async function fetchWithRetry(url, retries = 1) {
   throw lastErr || new Error('下载音源脚本失败')
 }
 
-function describeFetchError(err, triedMirrors) {
+function describeFetchError(err, triedMirrors, { keyLike = false } = {}) {
   const msg = String(err?.message || err || '')
   const code = err?.statusCode || err?.code || ''
   if (/链接返回的不是音源脚本|脚本过大|内容为空/.test(msg)) return msg
@@ -260,6 +275,9 @@ function describeFetchError(err, triedMirrors) {
       : '无法解析音源地址，请检查链接或网络'
   }
   if (/ETIMEDOUT|ESOCKETTIMEDOUT|timed?\s*out|timeout/i.test(msg)) {
+    if (keyLike) {
+      return '卡密音源地址拉取超时（远端鉴权/生成脚本较慢或不可用）。请核对 key 是否有效，稍后重试，或让作者提供可下载的 .js 再本地导入'
+    }
     return triedMirrors
       ? '下载音源超时。国内访问 GitHub 常不稳定，请换 Gitee 直链或下载后本地导入'
       : '下载音源超时，请稍后重试或改用本地导入'
@@ -287,13 +305,15 @@ export async function fetchSourceScriptFromUrl(input) {
   const candidates = sourceScriptFetchCandidates(input)
   if (!candidates.length) throw new Error('请提供有效的 http(s) 音源链接')
   if (!/^https?:\/\//i.test(candidates[0])) throw new Error('仅支持 http/https 音源链接')
+  const keyLike = looksLikeKeySourceUrl(input) || candidates.some((u) => looksLikeKeySourceUrl(u))
 
   if (candidates.length === 1) {
     try {
-      return await fetchWithRetry(candidates[0], 2)
+      // 卡密源少重试：远端慢时重试只会把「一直加载」拉得更长
+      return await fetchWithRetry(candidates[0], keyLike ? 1 : 2)
     } catch (e) {
       console.warn(`[音源导入] ${candidates[0]} 失败: ${e?.message || e}`)
-      throw new Error(describeFetchError(e, false))
+      throw new Error(describeFetchError(e, false, { keyLike }))
     }
   }
 
@@ -314,7 +334,7 @@ export async function fetchSourceScriptFromUrl(input) {
           console.warn(`[音源导入] ${url} 失败: ${e?.message || e}`)
           pending -= 1
           if (!settled && pending <= 0) {
-            reject(new Error(describeFetchError(lastErr, true)))
+            reject(new Error(describeFetchError(lastErr, true, { keyLike })))
           }
         },
       )

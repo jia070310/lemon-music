@@ -18,6 +18,7 @@ import {
   buildDiscoverFeedKey,
   forceFetchDiscoverFeed,
   getDiscoverFeedCacheStats,
+  trimDiscoverFeedCache,
 } from './discoverFeedCache.js'
 
 const WARM_TIMEOUT_MS = 18000
@@ -170,6 +171,8 @@ export async function warmDiscoverFeedsOnce({ reason = 'manual' } = {}) {
     console.log(`[discover-warm] ${reason}: sources=${sources.join(',') || '-'} ok=${ok} fail=${fail} ${Date.now() - started}ms`)
     return { ok, fail, sources, ms: Date.now() - started }
   } finally {
+    // 预热数据已落盘；内存只留元数据，正文不常驻
+    try { trimDiscoverFeedCache(2) } catch {}
     running = false
   }
 }

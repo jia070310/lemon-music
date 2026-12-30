@@ -1,10 +1,7 @@
 <template>
   <div class="fav-page">
     <header class="page-head">
-      <div class="title-line">
-        <h1 class="page-title">★ 收藏</h1>
-        <button type="button" class="back-btn" @click="goBack">← 返回</button>
-      </div>
+      <PodcastPillNav />
       <p class="page-subtitle">收藏的频道与单集</p>
     </header>
 
@@ -74,6 +71,7 @@ import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api.js'
 import PodcastIcon from '../components/PodcastIcon.vue'
+import PodcastPillNav from '../components/PodcastPillNav.vue'
 import { appConfirm } from '../stores/appDialog.js'
 import { startPlayTracks } from '../stores/player.js'
 
@@ -159,18 +157,6 @@ onMounted(load)
 <style scoped>
 .fav-page { padding: 4px 0 28px; }
 .page-head { margin-bottom: 14px; }
-.title-line {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-.page-title {
-  margin: 0;
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1.2;
-}
 .back-btn {
   flex-shrink: 0;
   height: 28px;
@@ -281,7 +267,6 @@ onMounted(load)
     padding: 0 0 calc(12px + env(safe-area-inset-bottom, 0px));
   }
   .page-head { margin-bottom: 10px; }
-  .page-title { font-size: 18px; }
   .page-subtitle { font-size: 12.5px; }
   .back-btn {
     height: 32px;

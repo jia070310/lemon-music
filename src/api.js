@@ -299,7 +299,8 @@ export const api = {
     exportScript: (id) => request(`/source/${encodeURIComponent(id)}/export`),
     exportAll: () => request('/source/export-all', { timeout: 60000 }),
     remove: (id) => request(`/source/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-    activate: (id) => request(`/source/activate/${encodeURIComponent(id)}`, { method: 'POST', timeout: 25000 }),
+    // 服务端落雪类初始化约 35s；前端须更宽，避免「激活中」先超时而服务端仍在跑
+    activate: (id) => request(`/source/activate/${encodeURIComponent(id)}`, { method: 'POST', timeout: 45000 }),
     activateBatch: (ids) => request('/source/batch/activate', {
       method: 'POST',
       body: { ids },
@@ -357,10 +358,11 @@ export const api = {
     }),
     probeStatus: () => request('/source/probe'),
     probeConfig: (body) => request('/source/probe/config', { method: 'POST', body }),
+    /** 仅启动后台探针；结果靠 probeStatus 轮询，勿用长超时占连接 */
     probeRun: (body = {}) => request('/source/probe/run', {
       method: 'POST',
       body: body && typeof body === 'object' ? body : {},
-      timeout: 120000,
+      timeout: 15000,
     }),
     probeCell: (sourceId, platform) => request(`/source/probe/cell?sourceId=${encodeURIComponent(sourceId)}&platform=${encodeURIComponent(platform)}`),
     request: (source, action, info) => request('/source/request', { method: 'POST', body: { source, action, info } }),

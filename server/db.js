@@ -8,6 +8,42 @@ export function getDB() {
   return db
 }
 
+function readEnvInt(name) {
+  const raw = Number.parseInt(String(process.env[name] || ''), 10)
+  return Number.isFinite(raw) ? raw : null
+}
+
+/**
+ * 按库文件大小分级 SQLite 内存参数（可用环境变量覆盖）。
+ * 功能不变：只减少空闲常驻；大库仍给够页缓存。
+ */
+export function resolveSqliteTune(configPath) {
+  let dbBytes = 0
+  try {
+    dbBytes = fs.statSync(path.join(configPath, 'lx-music.db')).size || 0
+  } catch {}
+  const dbMB = Math.max(1, Math.round(dbBytes / 1048576))
+
+  // 负 cache_size = KiB；尽量少占闲置内存，大库再加码（不再默认 128MB）
+  // ≤16MB 库→8/16；≤64→12/24；≤256→24/48；更大→48/96
+  let cacheMb = dbMB <= 16 ? 8 : (dbMB <= 64 ? 12 : (dbMB <= 256 ? 24 : 48))
+  let mmapMb = dbMB <= 16 ? 16 : (dbMB <= 64 ? 24 : (dbMB <= 256 ? 48 : 96))
+  const envCache = readEnvInt('LEMON_SQLITE_CACHE_MB')
+  const envMmap = readEnvInt('LEMON_SQLITE_MMAP_MB')
+  if (envCache != null && envCache >= 4 && envCache <= 512) cacheMb = envCache
+  if (envMmap != null && envMmap >= 0 && envMmap <= 1024) mmapMb = envMmap
+
+  return {
+    dbMB,
+    cacheMb,
+    mmapMb,
+    cacheSizeKiB: -Math.round(cacheMb * 1024),
+    mmapBytes: Math.round(mmapMb * 1048576),
+    walAutocheckpoint: dbMB <= 32 ? 1000 : 4000,
+    tempStore: 'FILE',
+  }
+}
+
 export function initDB(configPath) {
   fs.mkdirSync(configPath, { recursive: true })
   db = new Database(path.join(configPath, 'lx-music.db'))
@@ -15,13 +51,17 @@ export function initDB(configPath) {
   db.pragma('foreign_keys = ON')
   db.pragma('journal_mode = WAL')
   db.pragma('busy_timeout = 5000')
-  // 大曲库（十万级）默认 2MB 页缓存会把随机读打满盘；WAL 下这些设置可回滚、风险低
+  // 按库文件体量分级：小库不再预留 128MB 页缓存 + 256MB mmap（飞牛实测 RSS 常被 SQLite 撑到 200MB+）
   try {
-    db.pragma('cache_size = -131072') // 约 128MB
+    const tune = resolveSqliteTune(configPath)
+    db.pragma(`cache_size = ${tune.cacheSizeKiB}`)
     db.pragma('synchronous = NORMAL')
-    db.pragma('wal_autocheckpoint = 4000') // 约 16MB 触发
-    db.pragma('mmap_size = 268435456') // 256MB
-    db.pragma('temp_store = MEMORY')
+    db.pragma(`wal_autocheckpoint = ${tune.walAutocheckpoint}`)
+    db.pragma(`mmap_size = ${tune.mmapBytes}`)
+    db.pragma(`temp_store = ${tune.tempStore}`)
+    console.log(
+      `[db] sqlite tune db=${tune.dbMB}MB cache=${tune.cacheMb}MB mmap=${tune.mmapMb}MB temp=${tune.tempStore}`,
+    )
   } catch (e) {
     console.warn('[db] pragma tune failed:', e?.message || e)
   }

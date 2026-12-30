@@ -1,6 +1,6 @@
 /** 专辑详情内存缓存（减少重复拉取大专辑） */
 const ALBUM_TTL_MS = 12 * 60 * 1000
-const MAX_ENTRIES = 40
+const MAX_ENTRIES = 8
 
 /** @type {Map<string, { data: object, expiresAt: number }>} */
 const cache = new Map()

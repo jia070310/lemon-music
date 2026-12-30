@@ -9,7 +9,8 @@ import { getAppCacheSubdir } from './appPaths.js'
 
 const MAX_ENTRIES = 800
 const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000
-const MEM_MAX = 64
+/** 封面二进制主要靠磁盘；内存只留极少量热点，避免 RSS 被图撑大 */
+const MEM_MAX = 4
 const memCover = new Map()
 
 function cacheRoot() {
@@ -50,6 +51,21 @@ function memSet(key, value) {
     const oldest = memCover.keys().next().value
     memCover.delete(oldest)
   }
+}
+
+/** 内存守卫：缩内存封面热点；磁盘缓存不变 */
+export function trimCoverMemCache(keepEntries = 4) {
+  const keep = Math.max(0, Number(keepEntries) || 0)
+  while (memCover.size > keep) {
+    const oldest = memCover.keys().next().value
+    if (!oldest) break
+    memCover.delete(oldest)
+  }
+  return memCover.size
+}
+
+export function getCoverMemCacheStats() {
+  return { size: memCover.size, maxEntries: MEM_MAX }
 }
 
 function touchAndTrim(key) {

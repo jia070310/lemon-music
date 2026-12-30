@@ -58,7 +58,7 @@ import {
 } from '../utils/enabledPlatforms.js'
 import {
   getSourceProbeStatus,
-  runSourceProbeRound,
+  startSourceProbeRound,
   updateProbeScheduleConfig,
   isSourceProbeRunning,
 } from '../utils/sourceProbeRunner.js'
@@ -903,11 +903,12 @@ sourceRouter.post('/probe/config', requireAdmin, (req, res) => {
   }
 })
 
-/** 立即跑一轮监测（管理员）；可传 sourceId / sourceIds 只测单个或若干音源；进行中则返回 busy */
+/** 立即跑一轮监测（管理员）；可传 sourceId / sourceIds 只测单个或若干音源；进行中则返回 busy。
+ *  后台执行并立刻返回，避免长连接把前端/反代拖死；客户端轮询 GET /probe。 */
 sourceRouter.post('/probe/run', requireAdmin, async (req, res) => {
   try {
     if (isSourceProbeRunning()) {
-      return res.json({ ok: true, skipped: true, reason: 'busy', ...getSourceProbeStatus() })
+      return res.json({ ok: true, skipped: true, reason: 'busy', started: false, ...getSourceProbeStatus() })
     }
     const body = req.body || {}
     const sourceIds = []
@@ -920,11 +921,17 @@ sourceRouter.post('/probe/run', requireAdmin, async (req, res) => {
     const one = String(body.sourceId || '').trim()
     if (one) sourceIds.push(one)
     const uniq = [...new Set(sourceIds)]
-    const result = await runSourceProbeRound({
+    const kick = startSourceProbeRound({
       reason: uniq.length ? 'manual-one' : 'manual',
       sourceIds: uniq.length ? uniq : null,
     })
-    res.json({ ok: true, ...result, status: getSourceProbeStatus() })
+    res.json({
+      ok: true,
+      started: Boolean(kick.started),
+      skipped: Boolean(kick.skipped),
+      reason: kick.reason || '',
+      ...getSourceProbeStatus(),
+    })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
@@ -1220,6 +1227,7 @@ sourceRouter.post('/request', async (req, res) => {
     const { source, action, info } = req.body
     const result = await requestSource(source, action, info, {
       allowedSourceIds: getStoredActiveSourceIds(req.user?.id),
+      userId: req.user?.id,
     })
     res.json({ ok: true, data: result })
   } catch (e) {

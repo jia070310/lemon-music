@@ -47,8 +47,15 @@ import {
 import { formatUserError } from './utils/userError.js'
 import { assertMusicUrl } from './utils/sourceResult.js'
 import { getSourceHealth, getSourceShortCooldown } from './utils/sourceHealth.js'
-import { getProbeScore } from './utils/sourceProbeStore.js'
-import { isSourcePlatformEnabled } from './utils/enabledPlatforms.js'
+import {
+  getProbeCell,
+  getProbeConfig,
+  getProbeScore,
+  recordProbeOutcome,
+  FAIL_STREAK_DISABLE,
+} from './utils/sourceProbeStore.js'
+import { applyPreviewAutoClose, isSourcePlatformEnabled } from './utils/enabledPlatforms.js'
+import { listUserIdsUsingSource } from './utils/activeSources.js'
 import { isValidPlatformKey } from './utils/platformCatalog.js'
 
 /** @type {Map<string, { id: string, handler: Function|null, sources: object, pendingRequests: Map }>} */
@@ -853,9 +860,194 @@ function candidatesFor(source, action, allowedSourceIds = null, userId = null) {
   })
 }
 
-const MAX_SOURCE_CONCURRENCY = 6
+/** 出站音源并发：过高时挂起队列会拖死整站 API（暂停/切歌也排队） */
+const MAX_SOURCE_CONCURRENCY = 3
 let sourceActiveRequests = 0
 const sourceWaitQueue = []
+
+/** 单次 handler 超时（秒）：旧 30s 在失败串联时极易把 Node 拖死 */
+const HANDLER_TIMEOUT_MS = {
+  musicUrl: 12_000,
+  lyric: 8_000,
+  pic: 8_000,
+}
+const DEFAULT_HANDLER_TIMEOUT_MS = 10_000
+
+/** 整次 requestSource（含多源回退）总预算，超时后立刻放弃后续候选 */
+const REQUEST_BUDGET_MS = {
+  musicUrl: 18_000,
+  lyric: 10_000,
+  pic: 10_000,
+}
+
+/** 超时熔断：连续超时后短时跳过该源+动作+平台，避免反复硬等 */
+const TIMEOUT_BREAKER_THRESHOLD = 2
+const TIMEOUT_BREAKER_TTL_MS = 5 * 60 * 1000
+const MAX_TIMEOUT_BREAKER_ENTRIES = 400
+/** @type {Map<string, { fails: number, openUntil: number, updatedAt: number }>} */
+const timeoutBreakerMap = new Map()
+
+/**
+ * 自动回退最多试几个健康源。多源串联会把整次播放拖成「不合格就切下一个」。
+ * 坏源应靠探针/熔断硬排除，而不是靠长链兜底。
+ */
+const MAX_AUTO_FALLBACK_TRIES = {
+  musicUrl: 2,
+  lyric: 2,
+  pic: 2,
+}
+const DEFAULT_MAX_AUTO_FALLBACK = 2
+
+function handlerTimeoutMs(action) {
+  return HANDLER_TIMEOUT_MS[String(action || '')] || DEFAULT_HANDLER_TIMEOUT_MS
+}
+
+function requestBudgetMs(action) {
+  return REQUEST_BUDGET_MS[String(action || '')] || 15_000
+}
+
+function timeoutBreakerKey(sourceId, action, platform) {
+  return `${String(sourceId || '')}|${String(action || '')}|${String(platform || '').toLowerCase()}`
+}
+
+function pruneTimeoutBreakerMap(now = Date.now()) {
+  for (const [k, entry] of timeoutBreakerMap.entries()) {
+    if (!entry || (entry.openUntil > 0 && now >= entry.openUntil && entry.fails <= 0)) {
+      timeoutBreakerMap.delete(k)
+    }
+  }
+  while (timeoutBreakerMap.size > MAX_TIMEOUT_BREAKER_ENTRIES) {
+    const oldest = timeoutBreakerMap.keys().next().value
+    if (!oldest) break
+    timeoutBreakerMap.delete(oldest)
+  }
+}
+
+function isTimeoutBreakerOpen(sourceId, action, platform, now = Date.now()) {
+  const key = timeoutBreakerKey(sourceId, action, platform)
+  const entry = timeoutBreakerMap.get(key)
+  if (!entry) return false
+  if (entry.openUntil > 0 && now < entry.openUntil) return true
+  if (entry.openUntil > 0 && now >= entry.openUntil) {
+    timeoutBreakerMap.delete(key)
+  }
+  return false
+}
+
+function noteHandlerTimeout(sourceId, action, platform) {
+  const now = Date.now()
+  pruneTimeoutBreakerMap(now)
+  const key = timeoutBreakerKey(sourceId, action, platform)
+  const prev = timeoutBreakerMap.get(key) || { fails: 0, openUntil: 0, updatedAt: now }
+  const fails = (prev.fails || 0) + 1
+  const openUntil = fails >= TIMEOUT_BREAKER_THRESHOLD
+    ? now + TIMEOUT_BREAKER_TTL_MS
+    : 0
+  timeoutBreakerMap.set(key, { fails, openUntil, updatedAt: now })
+  if (openUntil) {
+    console.warn(
+      `[音源] ${sourceId} ${action}/${platform || '-'} 连续超时，熔断 ${Math.round(TIMEOUT_BREAKER_TTL_MS / 60000)} 分钟`,
+    )
+  }
+}
+
+function noteHandlerSuccess(sourceId, action, platform) {
+  const key = timeoutBreakerKey(sourceId, action, platform)
+  if (timeoutBreakerMap.has(key)) timeoutBreakerMap.delete(key)
+}
+
+function isTimeoutLikeError(err) {
+  const msg = String(err?.message || err || '')
+  return /请求超时|超时|ETIMEDOUT|ESOCKETTIMEDOUT|timeout|时间预算|硬超时/i.test(msg)
+}
+
+/** 探针已判宕机 / 连续失败达自动关闭阈值 */
+function isProbeDown(sourceId, platform) {
+  try {
+    const cell = getProbeCell(sourceId, platform)
+    if (!cell || cell.sampleCount < 1) return false
+    if (cell.level === 'down') return true
+    return cell.recentOk === false && (cell.failStreak || 0) >= FAIL_STREAK_DISABLE
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 硬排除：熔断开路或探针 down 的源不再进取链回退链。
+ * 单曲版权/空链等不应走这里（那些只降权，由分数排序处理）。
+ */
+function shouldHardSkipCandidate(sourceId, action, platform, now = Date.now()) {
+  if (isTimeoutBreakerOpen(sourceId, action, platform, now)) return true
+  // 取链已熔断时，同平台歌词/封面也不再白试
+  if (action !== 'musicUrl' && isTimeoutBreakerOpen(sourceId, 'musicUrl', platform, now)) return true
+  if (isProbeDown(sourceId, platform)) return true
+  return false
+}
+
+function maxAutoFallbackTries(action) {
+  return MAX_AUTO_FALLBACK_TRIES[String(action || '')] || DEFAULT_MAX_AUTO_FALLBACK
+}
+
+/** 单曲级失败：记探针但不累加自动关闭 streak */
+function isLiveSoftFail(err) {
+  const msg = String(err?.message || err || '')
+  return /action not support|not support(ed)? action|unsupported action|未获取到URL|获取URL失败|PREVIEW_CLIP|试听|链接已失效|拒绝访问|请求过于频繁|HTTP\s*40[1349]/i.test(msg)
+}
+
+/** 超时 / 脚本挂 / DNS 等：应累加连续失败并可能自动关闭平台 */
+function isLiveHardFail(err) {
+  if (isTimeoutLikeError(err)) return true
+  const msg = String(err?.message || err || '')
+  return /音源脚本|SyntaxError|ReferenceError|TypeError|ECONNREFUSED|ENOTFOUND|getaddrinfo|DNS|证书|SSL|TLS/i.test(msg)
+}
+
+/**
+ * 把正式取链成败喂回探针窗口：连续硬失败会触发与定时检测相同的自动关闭。
+ * 仅 musicUrl 计入（歌词/封面失败不代表源整体不可用）。
+ */
+function noteLiveMusicUrlOutcome(sourceId, platform, errOrNull = null) {
+  const sid = String(sourceId || '').trim()
+  const plat = String(platform || '').trim().toLowerCase()
+  if (!sid || !plat) return
+  try {
+    if (!errOrNull) {
+      // 避免每首歌都写库：仅在已有失败 streak / down 时记成功，用于恢复健康
+      const cell = getProbeCell(sid, plat)
+      if (!cell || ((cell.failStreak || 0) <= 0 && cell.level !== 'down' && cell.level !== 'fail')) return
+      recordProbeOutcome(sid, plat, { ok: true, ms: 0 })
+      return
+    }
+    const msg = String(errOrNull?.message || errOrNull || '').slice(0, 200)
+    // 单曲版权/空链：不写入探针（否则会把好源刷成失败）
+    if (isLiveSoftFail(errOrNull)) return
+    if (!isLiveHardFail(errOrNull)) return
+    const { shouldDisable, failStreak } = recordProbeOutcome(sid, plat, {
+      ok: false,
+      ms: 0,
+      error: msg,
+      soft: false,
+    })
+    if (!(shouldDisable && getProbeConfig().autoDisable)) return
+    const label = `${plat} · 取链连续失败`
+    for (const userId of listUserIdsUsingSource(sid)) {
+      try {
+        applyPreviewAutoClose(userId, sid, plat, label)
+      } catch {}
+    }
+    console.warn(
+      `[音源] ${getSourceEntryName(sid)} ${plat} 连续硬失败 ${failStreak} 次，已自动关闭平台解析`,
+    )
+  } catch {}
+}
+
+/** 从候选中去掉坏源；锁定单源时仍允许试一次（用户显式指定）。 */
+function filterHealthyCandidates(candidates, action, platform, { preferredOnly = false } = {}) {
+  const now = Date.now()
+  if (preferredOnly && candidates.length === 1) return candidates
+  const usable = candidates.filter((entry) => !shouldHardSkipCandidate(entry.id, action, platform, now))
+  return usable
+}
 
 function acquireSourceSlot() {
   if (sourceActiveRequests < MAX_SOURCE_CONCURRENCY) {
@@ -888,6 +1080,10 @@ function isImmediateHandlerValue(result) {
 
 function invokeHandler(entry, payload) {
   const aborts = []
+  const action = payload?.action || ''
+  const platform = payload?.source || ''
+  const timeoutMs = handlerTimeoutMs(action)
+  const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
   return acquireSourceSlot()
     .then(() => runWithSourceAborts(aborts, () => new Promise((resolve, reject) => {
       let settled = false
@@ -897,12 +1093,17 @@ function invokeHandler(entry, payload) {
         clearTimeout(timer)
         if (err) {
           abortTrackedSourceRequests()
+          if (isTimeoutLikeError(err)) noteHandlerTimeout(entry.id, action, platform)
           reject(err instanceof Error ? err : new Error(String(err)))
         } else {
+          noteHandlerSuccess(entry.id, action, platform)
           resolve(data)
         }
       }
-      const timer = setTimeout(() => finish(new Error('请求超时(30s)')), 30000)
+      const timer = setTimeout(
+        () => finish(new Error(`请求超时(${timeoutSec}s)`)),
+        timeoutMs,
+      )
       const callback = (err, data) => {
         const normalized = handlerCallbackError(err)
         if (normalized) finish(normalized)
@@ -991,6 +1192,11 @@ export function scoreCandidate(sourceId, platform) {
     const cd = getSourceShortCooldown(sourceId, platform)
     if (cd?.active) score -= 1000
   } catch {}
+  // 超时熔断 / 探针 down：排序垫底（正式取链会硬排除，此处防其它排序路径误用）
+  try {
+    if (shouldHardSkipCandidate(sourceId, 'musicUrl', platform)) score -= 5000
+    else if (isTimeoutBreakerOpen(sourceId, 'lyric', platform)) score -= 2000
+  } catch {}
   // 周期探针：延迟与可用性参与智能排序
   try {
     score += getProbeScore(sourceId, platform)
@@ -1021,63 +1227,111 @@ export async function requestSourceWithMeta(source, action, info, options = {}) 
   const skipSourceIds = new Set((options.skipSourceIds || []).filter(Boolean))
 
   let candidates = resolveCandidates(source, action, allowedSourceIds, userId)
+  let preferredOnly = false
   if (preferredSourceId) {
     const preferred = candidates.find((entry) => entry.id === preferredSourceId)
-    if (preferred) candidates = [preferred]
-    else {
+    if (preferred) {
+      candidates = [preferred]
+      preferredOnly = true
+    } else {
       const entry = activeSources.get(preferredSourceId)
       const allowed = !allowedSourceIds || allowedSourceIds.includes(preferredSourceId)
       const platOk = !userId || isSourcePlatformEnabled(userId, preferredSourceId, source)
       candidates = entry?.handler && allowed && platOk ? [entry] : []
+      preferredOnly = candidates.length === 1
     }
   }
   candidates = candidates.filter((entry) => !skipSourceIds.has(entry.id))
   if (!candidates.length) throw new Error('没有可用的音源')
 
-  const primaryId = candidates[0].id
-  const tryList = fallbackMode === 'ask' ? [candidates[0]] : candidates
+  // 坏源硬排除（熔断 / 探针 down），不再作为「队尾兜底」白试
+  const beforeSkip = candidates.length
+  candidates = filterHealthyCandidates(candidates, action, source, { preferredOnly })
+  if (!candidates.length) {
+    throw new Error(
+      beforeSkip > 0
+        ? '当前平台没有可用的健康音源（超时熔断或监测失败的源已跳过）'
+        : '没有可用的音源',
+    )
+  }
 
-  let lastErr = null
-  for (const entry of tryList) {
-    try {
-      const data = await invokeHandler(entry, { source, action, info })
-      if (action === 'musicUrl') assertMusicUrl(data)
-      const switched = fallbackMode === 'auto' && entry.id !== primaryId
-      return {
-        data,
-        sourceId: entry.id,
-        sourceName: getSourceEntryName(entry.id),
-        switched,
-        fromSourceId: switched ? primaryId : null,
-        fromSourceName: switched ? getSourceEntryName(primaryId) : null,
-      }
-    } catch (e) {
-      lastErr = e
-      const msg = String(e?.message || e || '')
-      // 音源脚本不支持的动作（如 lyric/wy）属能力缺失，不是故障：降级为 debug，避免刷屏
-      if (/action not support|not support(ed)? action|unsupported action/i.test(msg)) {
-        if (process.env.LEMON_DEBUG_SOURCE === '1') {
-          console.debug(`[音源] ${entry.id} ${action}/${source} 不支持: ${msg}`)
-        }
-      } else {
-        console.warn(`[音源] ${entry.id} ${action}/${source} 失败: ${msg}`)
-      }
+  // 自动模式最多试 N 个健康源，避免「不合格就切下一个」拖垮体验
+  if (fallbackMode === 'auto' && !preferredOnly) {
+    const cap = Math.max(1, maxAutoFallbackTries(action))
+    if (candidates.length > cap) candidates = candidates.slice(0, cap)
+  }
+
+  const primaryId = candidates[0].id
+  const budgetMs = requestBudgetMs(action)
+  const budgetDeadline = Date.now() + budgetMs
+
+  const runOne = async (entry) => {
+    const data = await invokeHandler(entry, { source, action, info })
+    if (action === 'musicUrl') assertMusicUrl(data)
+    if (action === 'musicUrl') noteLiveMusicUrlOutcome(entry.id, source, null)
+    const switched = fallbackMode === 'auto' && entry.id !== primaryId
+    return {
+      data,
+      sourceId: entry.id,
+      sourceName: getSourceEntryName(entry.id),
+      switched,
+      fromSourceId: switched ? primaryId : null,
+      fromSourceName: switched ? getSourceEntryName(primaryId) : null,
     }
   }
 
-  if (fallbackMode === 'ask' && candidates.length > 1) {
-    const reason = formatUserError(lastErr, '音源请求失败')
-    const failedName = getSourceEntryName(primaryId)
-    const err = new Error(`音源「${failedName}」${actionLabel(action)}失败`)
-    err.code = 'SOURCE_FALLBACK_REQUIRED'
-    err.failedSourceId = primaryId
-    err.failedSourceName = failedName
-    err.reason = reason
-    err.alternatives = candidates.slice(1).map((entry) => ({
-      id: entry.id,
-      name: getSourceEntryName(entry.id),
-    }))
-    throw err
+  const logFail = (entry, e) => {
+    const msg = String(e?.message || e || '')
+    const label = getSourceEntryName(entry.id)
+    const tag = label && label !== entry.id ? `${label}(${entry.id})` : entry.id
+    if (/action not support|not support(ed)? action|unsupported action/i.test(msg)) {
+      if (process.env.LEMON_DEBUG_SOURCE === '1') {
+        console.debug(`[音源] ${tag} ${action}/${source} 不支持: ${msg}`)
+      }
+      return
+    }
+    console.warn(`[音源] ${tag} ${action}/${source} 失败: ${msg}`)
+  }
+
+  let lastErr = null
+  const tryList = fallbackMode === 'ask' ? candidates.slice(0, 1) : candidates
+
+  for (const entry of tryList) {
+    if (budgetDeadline - Date.now() <= 400) {
+      lastErr = lastErr || new Error(`音源总耗时超限(${Math.round(budgetMs / 1000)}s)，已停止继续回退`)
+      break
+    }
+    try {
+      return await runOne(entry)
+    } catch (e) {
+      lastErr = e
+      logFail(entry, e)
+      if (action === 'musicUrl') noteLiveMusicUrlOutcome(entry.id, source, e)
+    }
+  }
+
+  // ask 模式：从「仍健康」的候选里提供备选，坏源不进弹窗
+  if (fallbackMode === 'ask') {
+    const alts = filterHealthyCandidates(
+      resolveCandidates(source, action, allowedSourceIds, userId)
+        .filter((entry) => entry.id !== primaryId && !skipSourceIds.has(entry.id)),
+      action,
+      source,
+    )
+    if (alts.length) {
+      const reason = formatUserError(lastErr, '音源请求失败')
+      const failedName = getSourceEntryName(primaryId)
+      const err = new Error(`音源「${failedName}」${actionLabel(action)}失败`)
+      err.code = 'SOURCE_FALLBACK_REQUIRED'
+      err.failedSourceId = primaryId
+      err.failedSourceName = failedName
+      err.reason = reason
+      err.alternatives = alts.slice(0, 8).map((entry) => ({
+        id: entry.id,
+        name: getSourceEntryName(entry.id),
+      }))
+      throw err
+    }
   }
 
   throw lastErr || new Error('音源请求失败')

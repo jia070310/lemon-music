@@ -1,6 +1,6 @@
 /**
- * 发现页 Feed 缓存：内存 + 磁盘落盘。
- * - 新鲜命中：直接返回
+ * 发现页 Feed 缓存：磁盘为主，内存只留时效元数据（不含 JSON 正文）。
+ * - 新鲜命中：读盘返回
  * - 过期但仍有盘：立刻返回旧数据，并后台刷新（SWR）
  * - 无缓存：拉取后落盘
  */
@@ -11,9 +11,10 @@ import { getAppCacheSubdir } from './appPaths.js'
 
 const FRESH_TTL_MS = 15 * 60 * 1000
 const STALE_TTL_MS = 24 * 60 * 60 * 1000
-const MAX_ENTRIES = 120
+/** 内存只记 key 的新鲜/过期时间；正文一律在磁盘 */
+const MAX_ENTRIES = 8
 
-/** @type {Map<string, { data: object, freshUntil: number, staleUntil: number }>} */
+/** @type {Map<string, { freshUntil: number, staleUntil: number }>} */
 const cache = new Map()
 /** @type {Map<string, Promise<{ data: object, cached: boolean, stale: boolean }>>} */
 const inflight = new Map()
@@ -48,6 +49,14 @@ function trimToMax() {
   }
 }
 
+function rememberMeta(key, freshUntil, staleUntil) {
+  cache.set(key, {
+    freshUntil: Number(freshUntil) || 0,
+    staleUntil: Number(staleUntil) || 0,
+  })
+  trimToMax()
+}
+
 function readDiskEntry(key) {
   try {
     const { file } = fileForKey(key)
@@ -80,15 +89,19 @@ function writeDiskEntry(key, entry) {
   } catch {}
 }
 
-function loadIntoMemory(key) {
+/** 读盘拿正文，内存只同步元数据 */
+function loadEntry(key) {
   const disk = readDiskEntry(key)
-  if (!disk) return null
+  if (!disk) {
+    cache.delete(key)
+    return null
+  }
   if (Date.now() > disk.staleUntil) {
+    cache.delete(key)
     try { fs.unlinkSync(fileForKey(key).file) } catch {}
     return null
   }
-  cache.set(key, disk)
-  trimToMax()
+  rememberMeta(key, disk.freshUntil, disk.staleUntil)
   return disk
 }
 
@@ -97,8 +110,9 @@ export function buildDiscoverFeedKey(parts = []) {
 }
 
 export function getFreshDiscoverFeed(key) {
-  let entry = cache.get(key)
-  if (!entry) entry = loadIntoMemory(key)
+  const meta = cache.get(key)
+  if (meta && Date.now() > meta.freshUntil) return null
+  const entry = loadEntry(key)
   if (!entry) return null
   if (Date.now() > entry.freshUntil) return null
   touchOrder(key)
@@ -107,14 +121,11 @@ export function getFreshDiscoverFeed(key) {
 
 /** 新鲜窗口已过、仍在 stale 窗口内的数据 */
 export function getStaleDiscoverFeed(key) {
-  let entry = cache.get(key)
-  if (!entry) entry = loadIntoMemory(key)
+  const entry = loadEntry(key)
   if (!entry) return null
-  if (Date.now() > entry.staleUntil) {
-    cache.delete(key)
-    try { fs.unlinkSync(fileForKey(key).file) } catch {}
-    return null
-  }
+  const now = Date.now()
+  if (now > entry.staleUntil) return null
+  if (now <= entry.freshUntil) return null
   touchOrder(key)
   return entry.data
 }
@@ -130,9 +141,9 @@ export function setDiscoverFeed(key, data, {
     freshUntil: now + freshTtlMs,
     staleUntil: now + Math.max(freshTtlMs, staleTtlMs),
   }
-  cache.set(key, entry)
-  trimToMax()
   writeDiskEntry(key, entry)
+  // 内存不持有 data，避免 Feed JSON 常驻 RSS
+  rememberMeta(key, entry.freshUntil, entry.staleUntil)
 }
 
 function scheduleBackgroundRefresh(key, fetcher) {
@@ -204,6 +215,17 @@ export async function forceFetchDiscoverFeed(key, fetcher) {
   return result.data
 }
 
+/** 内存守卫：只保留最近 keep 条元数据 */
+export function trimDiscoverFeedCache(keepEntries = 4) {
+  const keep = Math.max(0, Number(keepEntries) || 0)
+  while (cache.size > keep) {
+    const oldest = cache.keys().next().value
+    if (!oldest) break
+    cache.delete(oldest)
+  }
+  return cache.size
+}
+
 export function getDiscoverFeedCacheStats() {
   let diskFiles = 0
   try {
@@ -222,5 +244,6 @@ export function getDiscoverFeedCacheStats() {
     freshTtlMs: FRESH_TTL_MS,
     staleTtlMs: STALE_TTL_MS,
     root: cacheRoot(),
+    memoryHoldsData: false,
   }
 }

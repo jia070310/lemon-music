@@ -339,13 +339,12 @@
       }"
     >
       <div v-if="isRouteLoading" class="route-loading-bar" aria-hidden="true" />
-      <div class="route-view-host">
-        <router-view v-slot="{ Component }">
+      <div class="route-view-host" :class="{ 'is-holding-skeleton': showRouteSkeleton }">
+        <router-view :key="routeViewKey" v-slot="{ Component }">
           <keep-alive :include="MAIN_TAB_NAMES">
             <component :is="Component" />
           </keep-alive>
         </router-view>
-        <!-- 仅覆盖层骨架；不要再把真实页面 opacity 藏掉，否则骨架异常时右侧会永久空白 -->
         <PageSkeleton v-if="showRouteSkeleton" class="route-skeleton" :page="pendingRoutePage" />
       </div>
     </main>
@@ -999,6 +998,41 @@ const downloadNavTitle = computed(() => (
     : '下载'
 ))
 const showRouteSkeleton = computed(() => showRouteSkeletonOverlay.value)
+const routeViewKey = ref(0)
+
+function kickMobileFirstPaint() {
+  if (!window.matchMedia('(max-width: 768px)').matches) return
+  const main = document.querySelector('main.content')
+  if (!main) return
+  const top = main.scrollTop
+  main.scrollTop = top + 1
+  requestAnimationFrame(() => { main.scrollTop = top })
+}
+
+async function ensureShellRoutePainted() {
+  await nextTick()
+  try { await router.isReady() } catch {}
+  const current = router.currentRoute.value
+  if (!current.matched.length || current.path === '/') {
+    router.replace('/library').catch(() => {})
+    await nextTick()
+    kickMobileFirstPaint()
+    return
+  }
+  await new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve))
+  })
+  const host = document.querySelector('.route-view-host')
+  const painted = !!host && [...host.children].some((el) => !el.classList.contains('route-skeleton'))
+  if (!painted) routeViewKey.value += 1
+  await nextTick()
+  kickMobileFirstPaint()
+}
+
+watch(showAppShell, (on) => {
+  if (on) ensureShellRoutePainted()
+}, { immediate: true })
+
 const showMobileMore = ref(false)
 const mobileMoreRef = ref(null)
 const showDesktopThirdParty = ref(false)
@@ -2447,14 +2481,16 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
   animation: route-bar-slide 0.9s ease-in-out infinite;
   pointer-events: none;
 }
+.route-view-host.is-holding-skeleton > :not(.route-skeleton) {
+  visibility: hidden;
+}
 .route-skeleton {
   position: absolute;
   inset: 0;
   z-index: 40;
   overflow: auto;
-  /* 半透明：即便骨架没收掉，下层真实页面仍可见，避免「整站空白」 */
-  background: color-mix(in srgb, var(--bg, var(--bg-page, #1f1a14)) 78%, transparent);
-  pointer-events: none;
+  background: var(--bg, #1c1814);
+  pointer-events: auto;
 }
 @keyframes route-bar-slide {
   0% { transform: translateX(-100%); opacity: 0.4; }
@@ -2657,7 +2693,6 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     height: calc(52px + env(safe-area-inset-top, 0px));
     padding: env(safe-area-inset-top, 0px) 12px 0 14px;
     background: var(--bg-nav);
-    backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--border-light);
   }
   .mobile-brand {
@@ -2773,8 +2808,6 @@ html:not([data-theme="light"]) .nav-item.pending svg:not(.mood-map-icon) { color
     height: calc(var(--mobile-nav-height) + env(safe-area-inset-bottom, 0px));
     padding: 0 4px env(safe-area-inset-bottom, 0px);
     background: var(--bg-nav);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
     border-top: 1px solid var(--border);
     box-shadow: 0 -8px 24px -18px rgba(50, 37, 25, 0.4), var(--panel-inset);
     justify-content: space-around;

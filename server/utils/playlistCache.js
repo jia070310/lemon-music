@@ -1,6 +1,6 @@
 /** 歌单解析结果内存缓存 */
 const PLAYLIST_TTL_MS = 10 * 60 * 1000
-const MAX_ENTRIES = 24
+const MAX_ENTRIES = 6
 
 /** @type {Map<string, { data: object, expiresAt: number }>} */
 const cache = new Map()

@@ -1,9 +1,27 @@
 import { ref } from 'vue'
+import { getToken } from '../utils/auth.js'
 
 export const isRouteLoading = ref(false)
-/** 全屏骨架：仅冷启动/首次进入某页时展示，已访问过的主 Tab 不再挡内容 */
-export const showRouteSkeletonOverlay = ref(false)
-export const pendingRoutePage = ref('default')
+
+function currentAppPath() {
+  if (typeof location === 'undefined') return '/'
+  let path = location.pathname || '/'
+  const marker = '/app/lemon-music'
+  const at = path.indexOf(marker)
+  if (at >= 0) path = path.slice(at + marker.length) || '/'
+  if (!path.startsWith('/')) path = `/${path}`
+  return path.split('?')[0] || '/'
+}
+
+function bootWithSkeleton() {
+  const path = currentAppPath()
+  if (path.startsWith('/login') || path.startsWith('/auth') || path.startsWith('/change-account')) return false
+  try { return Boolean(getToken()) } catch { return false }
+}
+
+/** 全屏骨架：冷启动第一帧就盖住，避免先闪文字再被骨架盖上 */
+export const showRouteSkeletonOverlay = ref(bootWithSkeleton())
+export const pendingRoutePage = ref('library')
 
 /** 防止骨架一直不关（触控预加载后未真正跳转、导航中断等） */
 let safetyTimer = null
@@ -104,6 +122,11 @@ function resolvePage(to) {
     return 'default'
   }
   return ROUTE_PAGE_MAP[to.name] || 'default'
+}
+
+if (showRouteSkeletonOverlay.value) {
+  const path = currentAppPath()
+  pendingRoutePage.value = resolvePage(path === '/' ? '/library' : path)
 }
 
 /** 强制收起导航骨架/进度（路由已落地或点击被取消时用） */

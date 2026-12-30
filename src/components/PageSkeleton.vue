@@ -2,12 +2,17 @@
   <div class="page-skeleton" :class="`page-skeleton--${page}`" aria-hidden="true">
     <template v-if="page === 'library'">
       <div class="sk-row sk-search-bar" />
-      <div class="sk-row sk-tabs" />
-      <div class="sk-section-title" />
+      <p class="sk-label">每日推荐</p>
+      <div class="sk-block large" />
+      <p class="sk-label">推荐歌单</p>
       <div class="sk-h-scroll">
         <div v-for="i in 4" :key="i" class="sk-card-h" />
       </div>
-      <div class="sk-section-title" />
+      <p class="sk-label">歌单</p>
+      <div class="sk-h-scroll">
+        <div v-for="i in 4" :key="`pl-${i}`" class="sk-card-h" />
+      </div>
+      <p class="sk-label">歌曲</p>
       <div v-for="i in 6" :key="`row-${i}`" class="sk-list-row" />
     </template>
 
@@ -38,7 +43,7 @@
     </template>
 
     <template v-else-if="page === 'discover'">
-      <div class="sk-title" />
+      <p class="sk-label">发现</p>
       <div class="sk-subtitle" />
       <div class="sk-card">
         <div class="sk-row sk-search-bar" />
@@ -61,7 +66,7 @@
     </template>
 
     <template v-else-if="page === 'radio' || page === 'podcasts' || page === 'mv'">
-      <div class="sk-title" />
+      <p class="sk-label">{{ page === 'radio' ? '柠檬电台' : (page === 'podcasts' ? '柠檬播客' : 'MV') }}</p>
       <div class="sk-subtitle" />
       <div class="sk-block large" />
       <div class="sk-section-title" />
@@ -100,12 +105,14 @@ defineProps({
 <style scoped>
 .page-skeleton {
   padding: 4px 0 20px;
-  animation: sk-fade-in 0.15s ease;
 }
 
-@keyframes sk-fade-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
+.sk-label {
+  margin: 8px 0 12px;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: var(--text, #f3ebdc);
 }
 
 .sk-title,

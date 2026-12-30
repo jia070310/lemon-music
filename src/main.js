@@ -44,9 +44,10 @@ installPluginRouteGuard()
       )
       return
     }
-    if (path === '/' || path === '') {
+    // 手机端打开的是应用根地址（有无结尾斜杠都算）。先落到音乐库，避免首屏路由是空的。
+    if (path === '/' || path === '' || path === prefix || path === `${prefix}/`) {
       window.location.replace(
-        `${window.location.origin}${rawBase.endsWith('/') ? rawBase : `${rawBase}/`}library${window.location.search || ''}${window.location.hash || ''}`,
+        `${window.location.origin}${prefix}/library${window.location.search || ''}${window.location.hash || ''}`,
       )
     }
   } catch {}

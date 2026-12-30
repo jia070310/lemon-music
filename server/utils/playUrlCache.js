@@ -1,6 +1,6 @@
 /** 试听链接内存缓存（平台 CDN 链接通常很快失效，不宜缓存太久） */
 const PLAY_URL_TTL_MS = 5 * 60 * 1000
-const MAX_ENTRIES = 120
+const MAX_ENTRIES = 24
 
 /**
  * @typedef {{ id: string, name: string, switched: boolean, fromId: string|null, fromName: string|null }} CachedSourceInfo

@@ -2501,6 +2501,8 @@ async function onQueuePlayClick(index) {
   .player-bar {
     left: 0;
     bottom: calc(var(--mobile-nav-height) + env(safe-area-inset-bottom, 0px));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   .player-bar .ctrl-tag {

@@ -49,6 +49,8 @@ const PLAYER_DIAGNOSTIC_EVENTS = new Set([
   'audio.autoplay-blocked',
   'audio.autoplay-resumed',
   'autoplay.watch.tick',
+  'track.keepalive.start',
+  'track.keepalive.stop',
   'audio.focus.yield',
   'audio.focus.resume',
   'audio.error.autoskip',
