@@ -22,6 +22,11 @@ load_paths() {
   local env_downloads="${wizard_downloads_path:-}"
   local env_config="${wizard_config_path:-}"
 
+  # 飞牛某些版本会把向导值序列化成 "[object Object]" 之类的字符串，只认绝对路径
+  case "${env_music}" in /*) ;; *) env_music="" ;; esac
+  case "${env_downloads}" in /*) ;; *) env_downloads="" ;; esac
+  case "${env_config}" in /*) ;; *) env_config="" ;; esac
+
   wizard_music_path=""
   wizard_downloads_path=""
   wizard_config_path=""
@@ -86,28 +91,50 @@ parse_accessible_paths() {
   if echo "${raw}" | grep -q '^\['; then
     # 兼容 [" /path "] 与 [{ "path": "/path" }]；优先用 node 解析
     if command -v node >/dev/null 2>&1; then
+      # 飞牛不同版本传的 TRIM_DATA_ACCESSIBLE_PATHS 结构不同（字符串数组 / 对象数组 / 嵌套对象）；
+      # 只接受以 / 开头的绝对路径，避免把对象 String() 成 "[object Object]" 当目录用。
       auth_music="$(PATH_JSON="${raw}" node -e '
         try {
-          const a = JSON.parse(process.env.PATH_JSON || "[]");
-          const pick = (x) => {
-            if (!x) return "";
-            if (typeof x === "string") return x.trim();
-            if (typeof x === "object") return String(x.path || x.host || x.filePath || x.dirPath || "").trim();
+          const isAbs = (s) => typeof s === "string" && s.trim().startsWith("/");
+          const pick = (x, depth) => {
+            if (!x || (depth || 0) > 6) return "";
+            if (typeof x === "string") return isAbs(x) ? x.trim() : "";
+            if (Array.isArray(x)) {
+              for (const it of x) { const r = pick(it, (depth || 0) + 1); if (r) return r; }
+              return "";
+            }
+            if (typeof x === "object") {
+              for (const k of ["path", "host", "filePath", "dirPath", "absolutePath", "fullPath", "realPath", "dir", "value"]) {
+                const r = pick(x[k], (depth || 0) + 1); if (r) return r;
+              }
+              for (const v of Object.values(x)) { const r = pick(v, (depth || 0) + 1); if (r) return r; }
+            }
             return "";
           };
+          const a = JSON.parse(process.env.PATH_JSON || "[]");
           const list = Array.isArray(a) ? a : [a];
           process.stdout.write(pick(list[0]) || "");
         } catch { process.stdout.write(""); }
       ' 2>/dev/null || true)"
       auth_downloads="$(PATH_JSON="${raw}" node -e '
         try {
-          const a = JSON.parse(process.env.PATH_JSON || "[]");
-          const pick = (x) => {
-            if (!x) return "";
-            if (typeof x === "string") return x.trim();
-            if (typeof x === "object") return String(x.path || x.host || x.filePath || x.dirPath || "").trim();
+          const isAbs = (s) => typeof s === "string" && s.trim().startsWith("/");
+          const pick = (x, depth) => {
+            if (!x || (depth || 0) > 6) return "";
+            if (typeof x === "string") return isAbs(x) ? x.trim() : "";
+            if (Array.isArray(x)) {
+              for (const it of x) { const r = pick(it, (depth || 0) + 1); if (r) return r; }
+              return "";
+            }
+            if (typeof x === "object") {
+              for (const k of ["path", "host", "filePath", "dirPath", "absolutePath", "fullPath", "realPath", "dir", "value"]) {
+                const r = pick(x[k], (depth || 0) + 1); if (r) return r;
+              }
+              for (const v of Object.values(x)) { const r = pick(v, (depth || 0) + 1); if (r) return r; }
+            }
             return "";
           };
+          const a = JSON.parse(process.env.PATH_JSON || "[]");
           const list = Array.isArray(a) ? a : [a];
           process.stdout.write(pick(list[1]) || pick(list[0]) || "");
         } catch { process.stdout.write(""); }
@@ -126,6 +153,8 @@ parse_accessible_paths() {
     fi
   fi
 
+  case "${auth_music}" in /*) ;; *) auth_music="" ;; esac
+  case "${auth_downloads}" in /*) ;; *) auth_downloads="" ;; esac
   if [ -z "${auth_downloads}" ]; then
     auth_downloads="${auth_music}"
   fi
@@ -140,6 +169,9 @@ resolve_paths() {
 
   local music="${wizard_music_path}"
   local downloads="${wizard_downloads_path}"
+  # paths.conf 可能已被旧版本污染成 "[object Object]"；非绝对路径一律视为未配置
+  case "${music}" in /*) ;; *) music="" ;; esac
+  case "${downloads}" in /*) ;; *) downloads="" ;; esac
   local auth_music=""
   local auth_downloads=""
   local default_music default_downloads
@@ -213,6 +245,7 @@ ensure_pkg_user_acl() {
 
   for path in "$@"; do
     [ -n "${path}" ] || continue
+    case "${path}" in /*) ;; *) continue ;; esac
     [ -e "${path}" ] || continue
 
     if [ -n "${trimacl_bin}" ]; then
@@ -222,9 +255,12 @@ ensure_pkg_user_acl() {
       else
         log_config "trimacl fail u:${pkg_uid} ${path}"
       fi
-      # 父目录遍历（self）
+      # 父目录遍历（self）；限制次数并检测 dirname 不再变化，避免相对路径导致死循环
       parent="$(dirname "${path}")"
+      local _acl_guard=0 _acl_next=""
       while [ -n "${parent}" ] && [ "${parent}" != "/" ]; do
+        _acl_guard=$((_acl_guard + 1))
+        [ "${_acl_guard}" -gt 12 ] && break
         case "${parent}" in
           /vol*|/share*|/mnt*)
             "${trimacl_bin}" -m "a:u:${pkg_uid}:x:s" "${parent}" >/dev/null 2>&1 || true
@@ -234,7 +270,9 @@ ensure_pkg_user_acl() {
         if [ "${parent}" != "/vol1" ] && [ "${parent}" != "/vol2" ]; then
           "${trimacl_bin}" -m "a:u:${pkg_uid}:rx:s" "${parent}" >/dev/null 2>&1 || true
         fi
-        parent="$(dirname "${parent}")"
+        _acl_next="$(dirname "${parent}")"
+        [ "${_acl_next}" = "${parent}" ] && break
+        parent="${_acl_next}"
         # 最多爬到卷根
         case "${parent}" in
           /vol1|/vol2|/share|/mnt) break ;;
@@ -280,5 +318,19 @@ apply_saved_paths() {
   ensure_pkg_user_acl "${RESOLVED_MUSIC}" "${RESOLVED_DOWNLOADS}"
   touch "${config}/.user-paths-configured" 2>/dev/null || true
   log_config "saved music=${RESOLVED_MUSIC} downloads=${RESOLVED_DOWNLOADS} config=${config}"
+  return 0
+}
+
+
+# 旧版本把飞牛返回的对象误转成 "[object Object]"，mkdir -p 可能留下同名垃圾目录（相对当前目录）
+# 这里只清理固定名字的 "[object Object]" 目录，不碰任何正常目录。
+cleanup_bogus_object_dir() {
+  local d
+  for d in "/[object Object]" "${TRIM_PKGVAR}/[object Object]" "${TRIM_PKGETC}/[object Object]" "${TRIM_APPDEST}/[object Object]"; do
+    [ -n "${d}" ] || continue
+    [ -d "${d}" ] || continue
+    rm -rf "${d}" 2>/dev/null || true
+    log_config "cleanup bogus dir ${d}" 2>/dev/null || true
+  done
   return 0
 }

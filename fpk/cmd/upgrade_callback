@@ -11,6 +11,7 @@ update_install_ui() { [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "$1" > "${TRIM_TEM
 fail_install() { update_install_ui "$1"; log_line "FAIL: $1"; exit 1; }
 
 init_log
+cleanup_bogus_object_dir 2>/dev/null || true
 log_line "升级回调开始（原生）"
 update_install_ui "升级中：停止旧进程…"
 

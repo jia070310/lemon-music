@@ -120,6 +120,7 @@ is_gateway_socket_up() {
 
 start_service() {
   local root node_bin
+  cleanup_bogus_object_dir 2>/dev/null || true
   save_accessible_paths 2>/dev/null || true
   write_app_env
   load_app_env

@@ -4,6 +4,7 @@
 . "$(dirname "$0")/runtime.sh"
 . "$(dirname "$0")/desktop_fix.sh"
 
+cleanup_bogus_object_dir 2>/dev/null || true
 log_config "config_callback start music=${wizard_music_path:-} downloads=${wizard_downloads_path:-} accessible=${TRIM_DATA_ACCESSIBLE_PATHS:-}"
 
 save_accessible_paths
