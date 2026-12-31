@@ -31,6 +31,7 @@ function loadLocalEnvFile() {
 loadLocalEnvFile()
 
 import { initDB, getDB } from './db.js'
+import { scheduleConfigSelfHeal } from './utils/configSelfHeal.js'
 import { migrateFilePaths } from './utils/filePaths.js'
 import { apiRouter } from './routes/index.js'
 import { subsonicRouter } from './routes/subsonic.js'
@@ -335,6 +336,9 @@ function shutdown(signal) {
 }
 
 function startBootJobs() {
+  // 0) 配置目录自愈：旧版卸载/恢复脚本可能把 config 递归套成 config/config/...（几十 GB），
+  //    启动后延迟后台清理，避免拖慢安装/升级且不再继续复制；无嵌套时只是几次 stat，无开销
+  try { scheduleConfigSelfHeal(20000) } catch {}
   // 启动重活错峰：避免同一分钟内音源元数据 + 库指纹 walk + discover-warm 叠满单核
   // 0) 插件商店 + 1) 已激活音源并发加载；两者均完成后再放行下载队列与歌单循序调度器（带超时兜底）
   const pluginsBootPromise = new Promise((resolve) => {

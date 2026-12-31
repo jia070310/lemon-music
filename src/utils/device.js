@@ -88,7 +88,7 @@ export function isMobileUiContext(maxWidth = 860) {
  * navigator.connection 恒为空，导致流量/弱网永远判不出来。
  * 用真实播放事件的等待时长 / 缓冲增速作为弱网兜底证据，带 TTL。
  */
-const MEASURED_SLOW_TTL_MS = 30 * 60 * 1000
+const MEASURED_SLOW_TTL_MS = 10 * 60 * 1000
 const MEASURED_GOOD_TTL_MS = 10 * 60 * 1000
 let measuredSlowUntil = 0
 let measuredGoodUntil = 0
@@ -142,15 +142,21 @@ export function isConstrainedNetwork() {
     const type = String(c.type || '').toLowerCase()
     // 有线 / Wi‑Fi 下 effectiveType 误报极常见，不按弱网处理
     if (type === 'ethernet' || type === 'wifi' || type === 'wimax') return false
-    if (type === 'cellular') return true
     const downlink = Number(c.downlink)
+    const eff = String(c.effectiveType || '').toLowerCase()
+    // 蜂窝不等于弱网：4G/5G 下行常几十~几百 Mbps，不能只凭 type=cellular 判弱
+    if (type === 'cellular') {
+      if (eff === 'slow-2g' || eff === '2g') return true
+      if (eff === '3g') return !(Number.isFinite(downlink) && downlink >= 3)
+      if (Number.isFinite(downlink) && downlink > 0) return downlink < 1.2
+      return eff !== '4g' && eff !== '5g'
+    }
     // downlink 单位 Mbps；桌面宽带估算值通常远高于此（阈值放宽，避免千兆误报）
     if (Number.isFinite(downlink) && downlink >= 1.5) return false
     const rtt = Number(c.rtt)
     if (Number.isFinite(rtt) && rtt > 0 && rtt <= 150) {
       if (!Number.isFinite(downlink) || downlink >= 0.7) return false
     }
-    const eff = String(c.effectiveType || '').toLowerCase()
     // type 未知：桌面/Wi‑Fi 常只报 effectiveType=3g，忽略 3g；仅认明显的 2g
     if (!type || type === 'unknown' || type === 'other') {
       return eff === 'slow-2g' || eff === '2g'

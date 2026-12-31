@@ -505,6 +505,50 @@
             </div>
           </section>
 
+          <section v-if="isAdminUser" class="paths-section paths-section-block">
+            <header class="paths-zone-head">
+              <div>
+                <h4 class="paths-section-title">存储整理</h4>
+                <p class="paths-zone-desc">旧版卸载/恢复脚本异常会在配置目录里递归套出多份副本（config/config/...），白占磁盘并拖慢安装、升级。可在此检测并一键清理，不影响顶层配置、数据库与歌曲。</p>
+              </div>
+            </header>
+            <div class="paths-inner">
+              <div class="summary-row">
+                <span class="summary-key">配置目录冗余</span>
+                <span class="summary-val">
+                  <template v-if="storageNesting.found">
+                    发现 {{ storageNesting.levels }} 层冗余副本<template v-if="storageNesting.bytes">，约 {{ formatCacheBytes(storageNesting.bytes) }}</template>{{ storageNesting.partial ? '（统计中…）' : '' }}
+                  </template>
+                  <template v-else-if="storageReport">未发现，目录结构正常</template>
+                  <template v-else>{{ storageHealthLoading ? '检测中…' : '未检测' }}</template>
+                </span>
+              </div>
+              <div v-if="storageCleanupText" class="summary-row">
+                <span class="summary-key">上次清理</span>
+                <span class="summary-val">{{ storageCleanupText }}</span>
+              </div>
+              <div class="ffmpeg-actions">
+                <button
+                  type="button"
+                  class="btn-primary btn-sm"
+                  :disabled="storageCleaning || storageHealthLoading || !storageNesting.found"
+                  @click="runConfigCleanup"
+                >
+                  {{ storageCleaning ? '清理中…' : '立即清理' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost btn-sm"
+                  :disabled="storageHealthLoading || storageCleaning"
+                  @click="loadStorageHealth"
+                >
+                  {{ storageHealthLoading ? '检测中…' : '重新检测' }}
+                </button>
+              </div>
+              <p class="summary-tip">应用启动后也会自动检测并在后台清理一次；只有旧版遗留的机器才会出现这种冗余副本。</p>
+            </div>
+          </section>
+
           <section class="paths-section paths-section-block">
             <header class="paths-zone-head">
               <div>
@@ -1350,6 +1394,13 @@
             :disabled="importingUrl || !sourceImportTrusted"
           >
             {{ importingUrlLabel }}
+          </button>
+          <button
+            v-if="importingUrl"
+            class="btn-ghost btn-sm"
+            @click="cancelImportUrl"
+          >
+            取消
           </button>
           <span class="hint">多个地址可用逗号或换行分开；GitHub 失败会自动换镜像。带 key 的卡密地址需等远端生成脚本，可能较慢；plugins.json 会展开为其中的插件脚本</span>
         </div>
@@ -2514,6 +2565,13 @@ function formatImportWait(sec, { keyLike = false } = {}) {
 }
 
 const importingKeyLike = computed(() => looksLikeKeyImportText(importUrl.value))
+
+let importUrlAbort = null
+function cancelImportUrl() {
+  if (!importUrlAbort) return
+  try { importUrlAbort.abort() } catch {}
+  importUrlAbort = null
+}
 
 const importingUrlLabel = computed(() => (
   importingUrl.value
@@ -4725,7 +4783,10 @@ onMounted(async () => {
     persistEnabledPlatforms().catch(() => {})
   }
   await loadPaths()
-  if (isAdminUser.value) loadFfmpegStatus()
+  if (isAdminUser.value) {
+    loadFfmpegStatus()
+    loadStorageHealth()
+  }
   if (activeTab.value === 'source') loadSourceProbeConfig()
   document.addEventListener('click', onSourcePlatformDocClick)
   document.addEventListener('keydown', onSourcePlatformKeydown)
@@ -4748,6 +4809,8 @@ watch(
     if (tab === 'source') {
       refreshSourceListQuiet()
       loadSourceProbeConfig()
+    } else if (tab === 'paths' && isAdminUser.value) {
+      loadStorageHealth()
     } else if (tab === 'account' && isAdminUser.value) {
       loadManagedUsers()
       if (!sourceList.value.length) refreshSourceListQuiet()
@@ -4965,6 +5028,59 @@ async function applyListenIpv6(enabled) {
     // 静默失败；开关状态保持不变
   } finally {
     listenHostSaving.value = false
+  }
+}
+
+const storageReport = ref(null)
+const storageHealthLoading = ref(false)
+const storageCleaning = ref(false)
+const storageNesting = computed(() => storageReport.value?.nesting || {
+  found: false, levels: 0, bytes: null, files: null, partial: false, measuring: false,
+})
+const storageCleanupText = computed(() => {
+  const lc = storageReport.value?.lastCleanup
+  if (!lc) return ''
+  const when = lc.at ? new Date(lc.at).toLocaleString() : ''
+  if (lc.removed) {
+    return `${when} 已清理 ${formatCacheBytes(Number(lc.bytes) || 0)}${lc.reason === 'auto' ? '（自动）' : ''}`
+  }
+  if (lc.ok === false) return `${when} 清理失败：${lc.error || lc.message || '未知错误'}`
+  return ''
+})
+
+async function loadStorageHealth() {
+  if (!isAdminUser.value) return
+  storageHealthLoading.value = true
+  try {
+    const res = await api.paths.storageHealth()
+    storageReport.value = res?.data || null
+  } catch {
+    // 忽略：不影响设置页其它功能
+  } finally {
+    storageHealthLoading.value = false
+  }
+}
+
+async function runConfigCleanup() {
+  if (storageCleaning.value) return
+  storageCleaning.value = true
+  try {
+    const res = await api.paths.cleanupConfigNesting()
+    const data = res?.data || {}
+    if (data.busy) {
+      showToast('正在清理中，请稍候', 'info')
+    } else if (data.ok && data.removed) {
+      showToast(`已清理配置目录冗余副本，释放 ${formatCacheBytes(Number(data.bytes) || 0)}`, 'success')
+    } else if (data.ok) {
+      showToast('未发现需要清理的冗余副本', 'info')
+    } else {
+      showToast(data.message || data.error || '清理失败', 'error')
+    }
+    await loadStorageHealth()
+  } catch (e) {
+    showToast(e?.message || '清理失败', 'error')
+  } finally {
+    storageCleaning.value = false
   }
 }
 
@@ -5854,13 +5970,18 @@ async function importFromUrl() {
     return
   }
   const keyLike = urls.some((u) => looksLikeKeyImportText(u))
+  const controller = new AbortController()
+  importUrlAbort = controller
   importingUrl.value = true
   startImportElapsed()
   if (keyLike) {
     showToast('正在拉取卡密音源，远端生成脚本可能需要数十秒…', 'info')
   }
   try {
-    const res = await api.source.importUrl(urls.length === 1 ? urls[0] : urls, { confirmTrusted: true })
+    const res = await api.source.importUrl(urls.length === 1 ? urls[0] : urls, {
+      confirmTrusted: true,
+      signal: controller.signal,
+    })
     if (res.error) throw new Error(res.error)
     if (res.batch) {
       const fail = res.failed || 0
@@ -5874,12 +5995,15 @@ async function importFromUrl() {
       showToast(`导入成功: ${res.name}（需点「激活」后才能搜索/播放）`, 'success')
     }
     importUrl.value = ''
-    try {
-      applySourceList(await api.source.list())
-    } catch {}
+    // 列表刷新放后台：导入成功立即结束「导入中」状态，不再被列表请求堵住
+    api.source.list()
+      .then((list) => { try { applySourceList(list) } catch {} })
+      .catch(() => {})
   } catch (err) {
-    showToast(err.message || '导入失败', 'error')
+    if (err?.aborted || controller.signal.aborted) showToast('已取消导入', 'info')
+    else showToast(err.message || '导入失败', 'error')
   } finally {
+    if (importUrlAbort === controller) importUrlAbort = null
     importingUrl.value = false
     stopImportElapsed()
   }

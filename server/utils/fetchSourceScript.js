@@ -219,13 +219,22 @@ function isRetriableFetchError(err) {
   return /ETIMEDOUT|ESOCKETTIMEDOUT|timed?\s*out|timeout|ECONNRESET|EPIPE|socket hang|EAI_AGAIN/i.test(msg)
 }
 
-async function fetchOnce(url) {
+function makeImportAbortError() {
+  const err = new Error('导入已取消')
+  err.code = 'IMPORT_ABORTED'
+  return err
+}
+
+async function fetchOnce(url, { signal } = {}) {
+  if (signal?.aborted) throw makeImportAbortError()
   const { assertPublicHttpUrl, safeNeedleGet } = await import('./safeHttpUrl.js')
   await assertPublicHttpUrl(url)
-  // 卡密接口常需等鉴权再吐脚本，比静态 raw 更慢
+  if (signal?.aborted) throw makeImportAbortError()
+  // 卡密接口常需等鉴权再吐脚本：给足响应时间但不再叠加重试（此前最坏 96s 一直在转圈）
   const keyLike = looksLikeKeySourceUrl(url)
-  const openMs = keyLike ? 20000 : 12000
-  const bodyMs = keyLike ? 28000 : 18000
+  const openMs = 10000
+  // 卡密接口需等远端鉴权生成脚本：给 20s 响应窗口但不重试；静态脚本 14s
+  const bodyMs = keyLike ? 20000 : 14000
   const resp = await safeNeedleGet(url, {
     open_timeout: openMs,
     response_timeout: bodyMs,
@@ -234,7 +243,7 @@ async function fetchOnce(url) {
     compressed: true,
     rejectUnauthorized: true,
     headers: FETCH_HEADERS,
-  })
+  }, { signal })
   const code = Number(resp.statusCode || 0)
   if (code !== 200) {
     const err = new Error(`HTTP_${code}`)
@@ -251,15 +260,18 @@ async function fetchOnce(url) {
   return script
 }
 
-async function fetchWithRetry(url, retries = 1) {
+async function fetchWithRetry(url, retries = 1, { signal } = {}) {
   let lastErr = null
   for (let i = 0; i <= retries; i++) {
+    if (signal?.aborted) throw makeImportAbortError()
     try {
-      return await fetchOnce(url)
+      return await fetchOnce(url, { signal })
     } catch (e) {
       lastErr = e
+      if (e?.code === 'IMPORT_ABORTED') throw e
       if (!isRetriableFetchError(e) || i === retries) throw e
       await sleep(350 * (i + 1) + Math.floor(Math.random() * 250))
+      if (signal?.aborted) throw makeImportAbortError()
     }
   }
   throw lastErr || new Error('下载音源脚本失败')
@@ -301,7 +313,8 @@ function describeFetchError(err, triedMirrors, { keyLike = false } = {}) {
 }
 
 /** 拉取音源脚本：规范化链接；多候选时竞速，避免串行镜像各自卡满超时 */
-export async function fetchSourceScriptFromUrl(input) {
+export async function fetchSourceScriptFromUrl(input, { signal } = {}) {
+  if (signal?.aborted) throw makeImportAbortError()
   const candidates = sourceScriptFetchCandidates(input)
   if (!candidates.length) throw new Error('请提供有效的 http(s) 音源链接')
   if (!/^https?:\/\//i.test(candidates[0])) throw new Error('仅支持 http/https 音源链接')
@@ -309,9 +322,10 @@ export async function fetchSourceScriptFromUrl(input) {
 
   if (candidates.length === 1) {
     try {
-      // 卡密源少重试：远端慢时重试只会把「一直加载」拉得更长
-      return await fetchWithRetry(candidates[0], keyLike ? 1 : 2)
+      // 卡密源 0 重试：远端挂起时重试只会把「一直加载」翻倍拉长；普通源最多 1 次
+      return await fetchWithRetry(candidates[0], keyLike ? 0 : 1, { signal })
     } catch (e) {
+      if (e?.code === 'IMPORT_ABORTED' || signal?.aborted) throw makeImportAbortError()
       console.warn(`[音源导入] ${candidates[0]} 失败: ${e?.message || e}`)
       throw new Error(describeFetchError(e, false, { keyLike }))
     }
@@ -321,19 +335,32 @@ export async function fetchSourceScriptFromUrl(input) {
     let pending = candidates.length
     let settled = false
     let lastErr = null
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      reject(makeImportAbortError())
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort)
+    }
     for (const url of candidates) {
-      // 多镜像竞速时各候选少重试，避免放大限流
-      fetchWithRetry(url, 1).then(
+      // 多镜像竞速时各候选不重试，避免放大限流
+      fetchWithRetry(url, 0, { signal }).then(
         (script) => {
           if (settled) return
           settled = true
+          cleanup()
           resolve(script)
         },
         (e) => {
+          if (e?.code === 'IMPORT_ABORTED' || signal?.aborted) return
           lastErr = e
           console.warn(`[音源导入] ${url} 失败: ${e?.message || e}`)
           pending -= 1
           if (!settled && pending <= 0) {
+            settled = true
+            cleanup()
             reject(new Error(describeFetchError(lastErr, true, { keyLike })))
           }
         },

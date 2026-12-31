@@ -212,6 +212,17 @@ async function reloadTracksFromCache(api) {
 }
 
 /** 按服务端分页拉取曲目，写入 libraryTracks（当前页工作集） */
+/** 首页歌曲行展示相关字段签名：用于「数据没变就不重新赋值」 */
+function libTrackSig(t) {
+  if (!t) return ''
+  return [
+    t.key || '', t.name || '', t.singer || '', t.album || '',
+    t.picUrl || t.img || '', t.format || '', Number(t.duration) || 0,
+    Number(t.sampleRate) || 0, Number(t.bitsPerSample) || 0,
+    t.genre || '', t.year || '', Number(t.mtime) || 0, t.hasPicture ? 1 : 0,
+  ].join('|')
+}
+
 export async function fetchLibraryTracksPage(api, {
   page = 1,
   limit = 50,
@@ -229,7 +240,12 @@ export async function fetchLibraryTracksPage(api, {
   const res = await api.library.tracks({ page, limit, q, sort, artist, album, albumArtist, genre })
   const items = (res.data || []).map(fileToLibraryTrack)
   const total = Number(res.total) || 0
-  if (replace) libraryTracks.value = items
+  if (replace) {
+    // 与当前列表一致时保留旧数组引用：静默刷新/回首页对账不再触发整页重渲染
+    const cur = libraryTracks.value || []
+    const same = cur.length === items.length && cur.every((t, i) => libTrackSig(t) === libTrackSig(items[i]))
+    if (!same) libraryTracks.value = items
+  }
   // 侧栏角标跟随当前可见列表：进歌手/专辑显示栏目数量；回首页再恢复全库总数
   if (syncNavBadge) applyLibraryTrackCount(total)
   return {

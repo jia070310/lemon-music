@@ -53,6 +53,10 @@ if [ -z "${downloads_path}" ]; then
 fi
 
 mkdir -p "${config_path}" "${music_path}" "${downloads_path}" 2>/dev/null || true
+# 清掉历史版本遗留的配置目录嵌套副本（旧卸载/恢复脚本 bug），避免继续占盘并拖慢下次安装
+if declare -F cleanup_nested_config_in >/dev/null 2>&1; then
+  cleanup_nested_config_in "${config_path}" || true
+fi
 save_paths "${music_path}" "${downloads_path}" "${config_path}"
 ensure_pkg_user_acl "${music_path}" "${downloads_path}"
 

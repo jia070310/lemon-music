@@ -76,6 +76,122 @@ function emptyMix() {
   }
 }
 
+/* ===== 首页推荐快照：打开音乐库首帧即完整，避免「空推荐 → 逐块冒出」 ===== */
+const MIX_HOME_SNAPSHOT_BASE = 'lemon-mix-home-v1'
+const MIX_HOME_TRACK_LIMIT = 120
+let lastMixHomeSig = ''
+
+function mixHomeSnapshotKey(uid = userKey(), today = dateKey()) {
+  return `${MIX_HOME_SNAPSHOT_BASE}:${uid}:${today}`
+}
+
+function mixTrackSig(t) {
+  return String(t?.key || t?.localPath || t?.filePath || t?.songId || t?.songmid || t?.hash || '')
+}
+
+function dailyMixSig(d) {
+  const m = d || {}
+  return JSON.stringify([
+    m.dateKey || '', m.dateLabel || '', Number(m.count) || 0,
+    m.durationText || '', m.themeText || '', m.savedId || '', Number(m.refreshUsed) || 0,
+    (m.tracks || []).map(mixTrackSig),
+  ])
+}
+
+function recoMixSig(list) {
+  const cards = Array.isArray(list) ? list : []
+  return JSON.stringify(cards.map((c) => [
+    c?.id || '', c?.name || '', c?.subtitle || '', c?.tone || '', c?.icon || '',
+    Boolean(c?.locked), c?.network?.id || '', c?.network?.name || '', c?.network?.total || 0,
+    (c?.tracks || []).length, (c?.tracks || []).map(mixTrackSig),
+  ]))
+}
+
+function mixHomeSig(daily, reco) {
+  return `${dailyMixSig(daily)}::${recoMixSig(reco)}`
+}
+
+export function saveMixHomeSnapshot() {
+  try {
+    const daily = dailyMix.value || {}
+    const cards = Array.isArray(recoPlaylists.value) ? recoPlaylists.value : []
+    if (!cards.length && !daily.count) return
+    const payload = {
+      dateKey: daily.dateKey || dateKey(),
+      daily: {
+        dateKey: daily.dateKey || '',
+        title: daily.title || '每日推荐',
+        dateLabel: daily.dateLabel || '',
+        count: Number(daily.count) || 0,
+        durationText: daily.durationText || '',
+        themeText: daily.themeText || '',
+        savedId: daily.savedId || '',
+        refreshUsed: Number(daily.refreshUsed) || 0,
+        tracks: (daily.tracks || []).map(slimDailyTrack).filter(Boolean),
+      },
+      reco: cards.map((c) => ({
+        id: c.id,
+        name: c.name || '',
+        subtitle: c.subtitle || '',
+        tone: c.tone || '',
+        icon: c.icon || '',
+        locked: Boolean(c.locked),
+        network: c.network || null,
+        tracks: (c.tracks || []).slice(0, MIX_HOME_TRACK_LIMIT).map(slimDailyTrack).filter(Boolean),
+      })),
+      savedAt: Date.now(),
+    }
+    localStorage.setItem(mixHomeSnapshotKey(), JSON.stringify(payload))
+    lastMixHomeSig = mixHomeSig(daily, cards)
+  } catch {}
+}
+
+/** 打开音乐库时同步还原上次的推荐（限当日），首帧即完整 */
+export function hydrateMixHomeSnapshot() {
+  try {
+    const raw = localStorage.getItem(mixHomeSnapshotKey())
+    if (!raw) return false
+    const data = JSON.parse(raw)
+    if (!data || data.dateKey !== dateKey()) return false
+    const restoreTrack = (s) => {
+      const src = s?.source || (isLocalLikeTrack(s) ? 'local' : '')
+      return cleanTrackItem({ ...s, source: src })
+    }
+    const daily = data.daily || {}
+    const dailyTracks = (daily.tracks || []).map(restoreTrack).filter((t) => t && t.name)
+    if (!dailyMix.value?.count && dailyTracks.length) {
+      dailyMix.value = {
+        dateKey: daily.dateKey || dateKey(),
+        title: daily.title || '每日推荐',
+        dateLabel: daily.dateLabel || '',
+        tracks: dailyTracks,
+        count: Number(daily.count) || dailyTracks.length,
+        durationText: daily.durationText || '',
+        themeText: daily.themeText || '',
+        savedId: daily.savedId || '',
+        refreshUsed: Number(daily.refreshUsed) || 0,
+      }
+    }
+    const cards = Array.isArray(data.reco) ? data.reco : []
+    if (!recoPlaylists.value?.length && cards.length) {
+      recoPlaylists.value = cards.map((c) => ({
+        id: c.id,
+        name: c.name || '',
+        subtitle: c.subtitle || '',
+        tone: c.tone || '',
+        icon: c.icon || '',
+        locked: Boolean(c.locked),
+        network: c.network || null,
+        tracks: (c.tracks || []).map(restoreTrack).filter((t) => t && t.name),
+      }))
+    }
+    lastMixHomeSig = mixHomeSig(dailyMix.value, recoPlaylists.value)
+    return Array.isArray(recoPlaylists.value) && recoPlaylists.value.length > 0
+  } catch {
+    return false
+  }
+}
+
 function userKey() {
   return currentUser.value?.id || 'local'
 }
@@ -937,6 +1053,7 @@ export async function regenerateDailyMix() {
       savedId: savedPl?.id || '',
       refreshUsed: nextUsed,
     }
+    saveMixHomeSnapshot()
     return {
       ok: true,
       remaining: Math.max(0, DAILY_REFRESH_MAX - nextUsed),
@@ -1356,7 +1473,7 @@ export async function refreshLibraryMix({ force = false } = {}) {
       persistDailyTracks(dailyStoreKey, tracks, { refresh: refreshMeta.used, mixedHalf: true })
     }
     const savedPl = customPlaylists.value.find(p => p.id === `mix_daily_${today}`)
-    dailyMix.value = {
+    const nextDaily = {
       dateKey: today,
       title: '每日推荐',
       dateLabel: `${m}月 ${day} 日`,
@@ -1367,6 +1484,8 @@ export async function refreshLibraryMix({ force = false } = {}) {
       savedId: savedPl?.id || '',
       refreshUsed: refreshMeta.used,
     }
+    // 结果与当前一致时保留旧引用：每次打开首页的静默对齐不再触发整块重渲染
+    if (dailyMixSig(nextDaily) !== dailyMixSig(dailyMix.value)) dailyMix.value = nextDaily
 
     // v3：主题池内一半口味一半新歌
     const hotKey = `lemon-mix-hot-v3:${uid}:${week}`
@@ -1396,7 +1515,7 @@ export async function refreshLibraryMix({ force = false } = {}) {
     const netCar = netPicks?.car || null
     const netNight = netPicks?.night || null
 
-    recoPlaylists.value = [
+    const nextReco = [
       {
         id: 'mix-hot',
         name: '华语热歌榜',
@@ -1436,6 +1555,10 @@ export async function refreshLibraryMix({ force = false } = {}) {
         network: netCar,
       },
     ]
+    if (recoMixSig(nextReco) !== recoMixSig(recoPlaylists.value)) recoPlaylists.value = nextReco
+
+    const sig = mixHomeSig(dailyMix.value, recoPlaylists.value)
+    if (sig !== lastMixHomeSig) saveMixHomeSnapshot()
   } finally {
     mixLoading.value = false
   }
@@ -1453,5 +1576,6 @@ export function saveDailyMixPlaylist() {
   if (!pl) return null
   addTracksToPlaylist(pl.id, mix.tracks)
   dailyMix.value = { ...mix, savedId: pl.id }
+  saveMixHomeSnapshot()
   return pl
 }

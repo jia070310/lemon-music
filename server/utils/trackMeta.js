@@ -111,8 +111,10 @@ export async function fetchTrackLyric({
   preferWords = false,
   userId = null,
   allowedSourceIds = null,
+  signal = null,
 } = {}) {
   if (isUserSourceDisabled(userId)) return null
+  if (signal?.aborted) return null
   const merged = { ...musicInfo, ...meta, ...task, source: source || musicInfo.source || meta.source }
   const src = isOnlineSource(merged.source || source) ? (merged.source || source) : ''
   const id = pickLyricSongId(src, songId || merged.songId || merged.songmid || merged.hash || merged.copyrightId, merged)
@@ -144,6 +146,7 @@ export async function fetchTrackLyric({
       const fromSource = await requestSource(src, 'lyric', { musicInfo: merged }, {
         allowedSourceIds: allowIds,
         userId,
+        signal,
       })
       if (fromSource?.lyric || fromSource?.ylyric) {
         return finish({
@@ -169,7 +172,9 @@ export async function fetchTrackLyric({
       .filter((p) => isPlatformEnabled(userId, p))
     const seen = new Set()
     for (const keyword of keywords) {
+      if (signal?.aborted) return null
       for (const trySrc of fallbackSources) {
+        if (signal?.aborted) return null
         if (!trySrc || seen.has(`${keyword}:${trySrc}`)) continue
         seen.add(`${keyword}:${trySrc}`)
         let list = []
@@ -198,7 +203,7 @@ export async function fetchTrackLyric({
             try {
               const fromSource = await requestSource(hitSrc, 'lyric', {
                 musicInfo: { ...hit, source: hitSrc },
-              }, { allowedSourceIds: allowIds, userId })
+              }, { allowedSourceIds: allowIds, userId, signal })
               if (fromSource?.lyric || fromSource?.ylyric) {
                 lrc = {
                   lyric: fromSource.lyric || '',
@@ -315,8 +320,10 @@ export async function fetchTrackCover({
   useOtherSource = true,
   userId = null,
   allowedSourceIds = null,
+  signal = null,
 } = {}) {
   if (isUserSourceDisabled(userId)) return asBuffer ? null : ''
+  if (signal?.aborted) return asBuffer ? null : ''
   const merged = { ...musicInfo, ...meta, ...task, source: source || musicInfo.source || meta.source }
   if (merged.coverFallback) {
     merged.picUrl = ''
@@ -400,6 +407,7 @@ export async function fetchTrackCover({
       const picResult = await requestSource(src, 'pic', { musicInfo: merged }, {
         allowedSourceIds: allowIds,
         userId,
+        signal,
       })
       const picUrl = typeof picResult === 'string' ? picResult : (picResult?.url || picResult?.picUrl)
       if (picUrl) {
@@ -424,6 +432,7 @@ export async function fetchTrackCover({
       .filter((p) => isPlatformEnabled(userId, p))
     const seen = new Set()
     for (const trySrc of fallbackSources) {
+      if (signal?.aborted) return asBuffer ? null : ''
       if (!trySrc || seen.has(trySrc)) continue
       seen.add(trySrc)
       let list = []

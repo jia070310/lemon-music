@@ -18,7 +18,7 @@
       </button>
       <button type="button" class="btn-primary btn-sm" @click="openCreatePlaylist">创建歌单</button>
     </div>
-    <div v-if="scanSummary || showScanStatus" class="library-scan-summary">
+    <div v-if="homeReady" class="library-scan-summary" :class="{ 'is-blank': !scanSummary && !showScanStatus }">
       <span v-if="scanSummary" class="library-scan-summary-main">
         {{ scanSummary }}
         <router-link to="/settings" class="library-scan-link">管理目录</router-link>
@@ -31,7 +31,9 @@
       >{{ scanStatusHint }}</span>
     </div>
 
-    <section class="daily-mix">
+    <PageSkeleton v-if="!homeReady" page="library" />
+
+    <section v-if="homeReady" class="daily-mix">
       <div class="daily-mix-copy">
         <div class="daily-mix-kicker">Daily Mix</div>
         <h2 class="daily-mix-title">
@@ -78,11 +80,11 @@
       </div>
     </section>
 
-    <section class="reco-section">
+    <section class="reco-section" v-if="homeReady">
       <div class="section-head">
         <h2>推荐歌单</h2>
       </div>
-      <div class="reco-grid">
+      <div v-if="recoPlaylists.length" class="reco-grid">
         <button
           v-for="card in recoPlaylists"
           :key="card.id"
@@ -114,9 +116,13 @@
           </span>
         </button>
       </div>
+      <!-- 推荐还在算/首次无快照：占位骨架撑住高度，卡片到位时不顶动下方内容 -->
+      <div v-else class="reco-grid" aria-hidden="true">
+        <div v-for="n in 3" :key="`reco-sk-${n}`" class="reco-card reco-card-skeleton" />
+      </div>
     </section>
 
-    <section class="playlist-row-wrap">
+    <section class="playlist-row-wrap" v-if="homeReady">
       <div class="section-head">
         <h2>歌单</h2>
         <div class="section-head-actions">
@@ -179,7 +185,7 @@
       </div>
     </section>
 
-    <section class="genre-section" v-if="visibleGenres.length">
+    <section class="genre-section" v-if="homeReady && visibleGenres.length">
       <div class="section-head">
         <h2>音乐风格</h2>
         <div class="section-head-actions">
@@ -213,7 +219,7 @@
       </div>
     </section>
 
-    <section class="artist-section" v-if="visibleArtists.length">
+    <section class="artist-section" v-if="homeReady && visibleArtists.length">
       <div class="section-head">
         <h2>歌手</h2>
         <div class="section-head-actions">
@@ -247,7 +253,7 @@
       </div>
     </section>
 
-    <section class="album-section" v-if="sortedDisplayAlbums.length">
+    <section class="album-section" v-if="homeReady && sortedDisplayAlbums.length">
       <div class="section-head">
         <h2>最近添加专辑</h2>
         <div class="section-head-actions">
@@ -285,7 +291,7 @@
       </div>
     </section>
 
-    <section class="song-section">
+    <section class="song-section" v-if="homeReady">
       <div class="section-head">
         <h2>歌曲</h2>
         <div class="section-head-actions">
@@ -470,6 +476,7 @@ import { useListPageSize } from '../composables/useListPageSize.js'
 import CreatePlaylistModal from '../components/CreatePlaylistModal.vue'
 import PickPlaylistModal from '../components/PickPlaylistModal.vue'
 import ConfirmModal from '../components/ConfirmModal.vue'
+import PageSkeleton from '../components/PageSkeleton.vue'
 import AppSelect from '../components/AppSelect.vue'
 import SearchInput from '../components/SearchInput.vue'
 import { SEARCH_HISTORY_KEYS } from '../composables/useSearchHistory.js'
@@ -516,6 +523,7 @@ import {
   peekDailyRefreshGate,
   markDailyRefreshWarned,
   DAILY_REFRESH_COOLDOWN_SEC,
+  hydrateMixHomeSnapshot,
 } from '../stores/libraryMix.js'
 
 const dailyMixShort = computed(() => {
@@ -804,8 +812,8 @@ async function loadBrowsePreviews({ hydrateFirst = false } = {}) {
     try { applyBrowseCache(hydrateLibraryBrowseSnapshot()) } catch {}
   }
   try {
-    // 轻量栏目先回填；歌单卡（by-paths）放到后半段，避免抢首屏
-    const [artistsRes, albumsRes, genresRes] = await Promise.all([
+    // 4 个栏目并行拉取（原来歌单卡要等前三者回来才发），少一次串行等待
+    const [artistsRes, albumsRes, genresRes, cardsRes] = await Promise.all([
       fetchLibraryArtists(api, { page: 1, limit: artistPreviewLimit, sort: 'count' }),
       fetchLibraryAlbums(api, {
         page: 1,
@@ -813,28 +821,36 @@ async function loadBrowsePreviews({ hydrateFirst = false } = {}) {
         sort: albumSort.value === 'name' ? 'name' : (albumSort.value === 'artist' ? 'artist' : 'recent'),
       }),
       fetchLibraryGenres(api, { page: 1, limit: genrePreviewLimit, sort: 'count' }),
+      loadPlaylistCardsFromServer(api).catch(() => null),
     ])
-    previewArtists.value = artistsRes.items
-    previewAlbums.value = albumsRes.items
-    previewGenres.value = genresRes.items
-    saveLibraryBrowseSnapshot({
-      artists: previewArtists.value,
-      albums: previewAlbums.value,
-      genres: previewGenres.value,
-      playlistCards: playlistCards.value,
-    })
-    const cards = await loadPlaylistCardsFromServer(api).catch(() => buildPlaylistCards([]))
-    playlistCards.value = cards
-    saveLibraryBrowseSnapshot({
-      artists: previewArtists.value,
-      albums: previewAlbums.value,
-      genres: previewGenres.value,
-      playlistCards: playlistCards.value,
-    })
+    // 与当前展示一致就不赋值：快照 → 接口结果不再触发整块重渲染
+    let changed = false
+    if (listSig(previewArtists.value, artistSig) !== listSig(artistsRes.items, artistSig)) {
+      previewArtists.value = artistsRes.items
+      changed = true
+    }
+    if (listSig(previewAlbums.value, albumSig) !== listSig(albumsRes.items, albumSig)) {
+      previewAlbums.value = albumsRes.items
+      changed = true
+    }
+    if (listSig(previewGenres.value, genreSig) !== listSig(genresRes.items, genreSig)) {
+      previewGenres.value = genresRes.items
+      changed = true
+    }
+    if (Array.isArray(cardsRes) && listSig(playlistCards.value, playlistCardSig) !== listSig(cardsRes, playlistCardSig)) {
+      playlistCards.value = cardsRes
+      changed = true
+    }
+    if (changed) {
+      saveLibraryBrowseSnapshot({
+        artists: previewArtists.value,
+        albums: previewAlbums.value,
+        genres: previewGenres.value,
+        playlistCards: playlistCards.value,
+      })
+    }
   } catch {
-    if (!previewArtists.value.length) previewArtists.value = []
-    if (!previewAlbums.value.length) previewAlbums.value = []
-    if (!previewGenres.value.length) previewGenres.value = []
+    // 拉取失败保留已有快照，不清空区块（离线/弱网时首页仍保持完整）
   }
 }
 watch(playlistCardsRevision, () => {
@@ -878,27 +894,27 @@ watch(page, () => {
 })
 
 async function loadScanSummary() {
+  let next = ''
   try {
     const res = await api.paths.stats()
     const d = res.data
-    if (!d?.musicDirs) {
-      scanSummary.value = ''
-      return
+    if (d?.musicDirs) {
+      if (!d.totalTracks) {
+        next = `已配置 ${d.musicDirs} 个音乐库目录，暂未发现音频文件`
+      } else {
+        const dirHint = (d.dirs || [])
+          .filter(x => x.readable && x.count > 0)
+          .map(x => `${shortPath(x.path)} ${x.count} 首`)
+          .join('；')
+        next = dirHint
+          ? `扫描 ${d.musicDirs} 个目录，共 ${d.totalTracks} 首：${dirHint}`
+          : `扫描 ${d.musicDirs} 个目录，共 ${d.totalTracks} 首歌曲`
+      }
     }
-    if (!d.totalTracks) {
-      scanSummary.value = `已配置 ${d.musicDirs} 个音乐库目录，暂未发现音频文件`
-      return
-    }
-    const dirHint = (d.dirs || [])
-      .filter(x => x.readable && x.count > 0)
-      .map(x => `${shortPath(x.path)} ${x.count} 首`)
-      .join('；')
-    scanSummary.value = dirHint
-      ? `扫描 ${d.musicDirs} 个目录，共 ${d.totalTracks} 首：${dirHint}`
-      : `扫描 ${d.musicDirs} 个目录，共 ${d.totalTracks} 首歌曲`
   } catch {
-    scanSummary.value = ''
+    next = scanSummary.value // 失败保留已有文案
   }
+  if (scanSummary.value !== next) scanSummary.value = next
 }
 
 function shortPath(p) {
@@ -906,6 +922,46 @@ function shortPath(p) {
   if (s.length <= 36) return s
   return '…' + s.slice(-34)
 }
+
+/* ===== 首屏稳定性：快照同步还原 + 等值短路 + 内联骨架 ===== */
+const artistSig = (a) => `${a?.id || ''}|${a?.name || ''}|${a?.trackCount || 0}|${a?.cover || ''}`
+const albumSig = (a) => `${a?.id || ''}|${a?.name || ''}|${a?.artist || ''}|${a?.cover || ''}|${a?.format || ''}`
+const genreSig = (g) => `${g?.id || ''}|${g?.name || ''}|${g?.trackCount || 0}`
+const playlistCardSig = (c) => [
+  c?.id || '', c?.name || '', Number(c?.count) || 0, c?.coverUrl || '',
+  Array.isArray(c?.coverUrls) ? c.coverUrls.join(',') : '', c?.coverStyle || '',
+  c?.icon || '', c?.hidden ? 1 : 0, c?.isSmart ? 1 : 0,
+].join('|')
+function listSig(list, fn) {
+  return Array.isArray(list) ? list.map(fn).join('~') : ''
+}
+
+// 在首次 render 之前同步还原首页快照：第一帧就是完整首页，不再「空白 → 半成品 → 完整」
+let bootHadSnapshot = false
+let bootHadBrowse = false
+let bootHadMix = false
+try {
+  bootHadSnapshot = hydrateLibrarySnapshot({ allowSession: false })
+} catch {}
+try {
+  bootHadBrowse = applyBrowseCache(hydrateLibraryBrowseSnapshot())
+} catch {}
+try {
+  bootHadMix = hydrateMixHomeSnapshot()
+} catch {}
+const homeBootReady = ref(bootHadSnapshot || bootHadBrowse || bootHadMix)
+const homeBootTimedOut = ref(false)
+let homeBootTimer = 0
+const homeHasData = computed(() => Boolean(
+  libraryTracks.value.length
+  || playlistCards.value.length
+  || previewAlbums.value.length
+  || previewGenres.value.length
+  || previewArtists.value.length
+  || recoPlaylists.value.length
+  || dailyMix.value?.count
+))
+const homeReady = computed(() => homeBootReady.value || homeBootTimedOut.value || homeHasData.value)
 
 onMounted(() => {
   narrowMq = window.matchMedia('(max-width: 768px)')
@@ -922,10 +978,13 @@ onMounted(() => {
   updatePlaylistCols()
   updateAlbumCols()
   loadLibrarySongColumns(api).catch(() => {})
-  // 先轻量 snapshot 秒开；session 大列表放到绘制后，避免开页卡框架
-  const hadSnapshot = hydrateLibrarySnapshot({ allowSession: false })
-  let hadBrowse = false
-  try { hadBrowse = applyBrowseCache(hydrateLibraryBrowseSnapshot()) } catch {}
+  // 快照已在 setup 同步还原；这里只做首屏绘制后的后台同步
+  const hadSnapshot = bootHadSnapshot
+  const hadBrowse = bootHadBrowse
+  if (!hadSnapshot && !hadBrowse && !bootHadMix) {
+    // 首次打开无任何快照：最多等 4s 骨架，避免请求慢/离线时一直卡骨架
+    homeBootTimer = window.setTimeout(() => { homeBootTimedOut.value = true }, 4000)
+  }
   loadSongPage({ allowLocal: true })
   runAfterPaint(() => {
     if (!libraryTracks.value.length) {
@@ -954,8 +1013,8 @@ onMounted(() => {
       },
     }).catch(() => {})
   }
-  // 有缓存：多等一会再轻量 sync；无缓存：稍早点拉服务端，但仍不挡首屏
-  const deferMs = (hadSnapshot || hadBrowse) ? 6000 : 2500
+  // 已渲染完整快照：很快做一次「静默对账」（内容不变则不重渲染），避免 6s 后页面自己变一下
+  const deferMs = (hadSnapshot || hadBrowse || bootHadMix) ? 900 : 400
   runIdle(deferHeavy, deferMs)
 })
 
@@ -970,10 +1029,18 @@ onActivated(() => {
       if (n > 0) songTotal.value = n
     }).catch(() => {})
   }
-  loadSongPage({ allowLocal: true })
+  if (!libraryTracks.value.length || !libraryIndexFresh.value) {
+    loadSongPage({ allowLocal: true })
+  } else if (libraryTrackTotal.value && songTotal.value !== libraryTrackTotal.value) {
+    songTotal.value = libraryTrackTotal.value
+  }
 })
 
 onUnmounted(() => {
+  if (homeBootTimer) {
+    clearTimeout(homeBootTimer)
+    homeBootTimer = 0
+  }
   narrowMq?.removeEventListener('change', updateNarrow)
   playlistGridRo?.disconnect()
   playlistGridRo = null
@@ -1344,10 +1411,15 @@ function showToast(text, type = 'info') {
   justify-content: space-between;
   gap: 16px;
   margin: 0 0 18px;
+  min-height: 20px; /* 预留占位：统计文案晚到时不再把下方整页顶下去 */
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.6;
   min-width: 0;
+}
+.library-scan-summary.is-blank {
+  visibility: hidden;
+  margin-bottom: 18px;
 }
 .library-scan-summary-main {
   flex: 1;
@@ -1515,6 +1587,17 @@ function showToast(text, type = 'info') {
 }
 .reco-card:hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--border-light)); }
 .reco-card.locked { opacity: 0.78; }
+.reco-card-skeleton {
+  pointer-events: none;
+  border-style: dashed;
+  background: var(--bg-elevated);
+  opacity: 0.55;
+  animation: reco-skeleton-pulse 1.2s ease-in-out infinite;
+}
+@keyframes reco-skeleton-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 0.65; }
+}
 .reco-icon {
   display: flex;
   align-items: center;
@@ -2060,6 +2143,7 @@ function showToast(text, type = 'info') {
     gap: 8px;
     border-radius: 14px;
   }
+  .reco-card-skeleton { min-height: 104px; }
   .reco-icon {
     width: 34px;
     height: 34px;

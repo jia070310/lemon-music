@@ -80,9 +80,17 @@ export function clearAuthSession() {
 export async function initAuth() {
   sessionValidated.value = false
   try {
-    const res = await fetch(withBase('/api/auth/status'), { credentials: 'include' })
-    const data = await res.json().catch(() => ({}))
-    setupRequired.value = Boolean(data.setupRequired)
+    const token0 = getToken()
+    // status 与 me 并行发：打开首页少等一个串行 RTT
+    const statusReq = fetch(withBase('/api/auth/status'), { credentials: 'include' })
+      .then((r) => r.json().catch(() => ({})))
+      .catch(() => ({}))
+    const meReq = fetch(withBase('/api/auth/me'), {
+      credentials: 'include',
+      headers: token0 ? { Authorization: `Bearer ${token0}` } : {},
+    }).catch(() => null)
+    const [data, meRes] = await Promise.all([statusReq, meReq])
+    setupRequired.value = Boolean(data?.setupRequired)
 
     // 无用户时需重新初始化：清除浏览器里残留的旧登录态
     if (setupRequired.value) {
@@ -91,12 +99,10 @@ export async function initAuth() {
     }
 
     // localStorage 或 Cookie 任一有会话即可（飞牛手机端常清掉 localStorage）
-    const meRes = await fetch(withBase('/api/auth/me'), {
-      credentials: 'include',
-      headers: getToken() ? { Authorization: `Bearer ${getToken()}` } : {},
-    })
-    if (meRes.ok) {
-      const meData = await meRes.json()
+    if (!meRes) {
+      // 网络异常：保留本地 token，交给后续重试 / 路由守卫处理
+    } else if (meRes.ok) {
+      const meData = await meRes.json().catch(() => ({}))
       if (meData.token) {
         setAuthSession(meData.token, meData.user)
       } else if (meData.user) {

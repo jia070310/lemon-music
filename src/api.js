@@ -5,12 +5,41 @@ import { withBase, withoutBase } from './utils/appBase.js'
 
 const BASE = withBase('/api')
 const DEFAULT_TIMEOUT = 30000
-const MAX_CONCURRENT_REQUESTS = 6
-/** 后端 --watch 重启窗口常见：空响应 / 断连；GET 自动重试几次 */
-const DEFAULT_GET_RETRIES = 4
+/** 后端 --watch 重启窗口常见：空响应 / 断连；GET 自动重试几次（太多会把慢请求放大成队列占满） */
+const DEFAULT_GET_RETRIES = 2
 
-let activeRequests = 0
-const requestWaitQueue = []
+/**
+ * 请求分通道：
+ * - main：交互、页面数据、设置、播控（6 并发）；
+ * - bg：长耗时音源/搜索/歌词/导入等（4 并发）。
+ * 慢的音源请求不再占满主通道，避免页面整体卡死。
+ */
+const LANE_LIMITS = { main: 6, bg: 4 }
+const laneStates = {
+  main: { active: 0, queue: [] },
+  bg: { active: 0, queue: [] },
+}
+const HEAVY_URL_RE = /^\/(?:play\/(?:url|lyric|cover|smooth-warmup)|search(?:\?|\/|$)|playlist(?:\?|\/|$)|discover(?:\?|\/|$)|source\/(?:request|probe|import|activate|update|check-updates|batch|health)|radio\/(?:resolve|search|index)|paths\/stats|download\/|podcasts\/(?:refresh|refresh-all))/
+
+function resolveLane(url, options = {}) {
+  if (options.lane === 'main' || options.lane === 'bg') return options.lane
+  const u = String(url || '')
+  return HEAVY_URL_RE.test(u) ? 'bg' : 'main'
+}
+
+function resolvePriority(options = {}) {
+  const p = options.priority
+  if (typeof p === 'number' && Number.isFinite(p)) return p
+  if (p === 'high') return -1
+  if (p === 'low') return 1
+  return 0
+}
+
+function makeAbortError() {
+  const err = new Error('请求已取消')
+  err.aborted = true
+  return err
+}
 
 let unauthorizedRedirecting = false
 let lastUnauthorizedLogAt = 0
@@ -56,20 +85,40 @@ async function redirectAfterUnauthorized() {
   }
 }
 
-function acquireRequestSlot() {
-  if (activeRequests < MAX_CONCURRENT_REQUESTS) {
-    activeRequests++
+function acquireRequestSlot(laneName, { signal, priority = 0 } = {}) {
+  const name = laneStates[laneName] ? laneName : 'main'
+  const lane = laneStates[name]
+  if (signal?.aborted) return Promise.reject(makeAbortError())
+  if (lane.active < LANE_LIMITS[name]) {
+    lane.active++
     return Promise.resolve()
   }
-  return new Promise((resolve) => { requestWaitQueue.push(resolve) })
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, priority, signal, onAbort: null }
+    if (signal) {
+      waiter.onAbort = () => {
+        const idx = lane.queue.indexOf(waiter)
+        if (idx >= 0) lane.queue.splice(idx, 1)
+        reject(makeAbortError())
+      }
+      signal.addEventListener('abort', waiter.onAbort, { once: true })
+    }
+    // 优先级数值小者先出队（high=-1，low=1），同级按到达顺序
+    let at = lane.queue.length
+    while (at > 0 && lane.queue[at - 1].priority > waiter.priority) at--
+    lane.queue.splice(at, 0, waiter)
+  })
 }
 
-function releaseRequestSlot() {
-  activeRequests = Math.max(0, activeRequests - 1)
-  const next = requestWaitQueue.shift()
+function releaseRequestSlot(laneName) {
+  const name = laneStates[laneName] ? laneName : 'main'
+  const lane = laneStates[name]
+  lane.active = Math.max(0, lane.active - 1)
+  const next = lane.queue.shift()
   if (next) {
-    activeRequests++
-    next()
+    if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort)
+    lane.active++
+    next.resolve()
   }
 }
 
@@ -93,7 +142,8 @@ function resolveRetryCount(url, options) {
 }
 
 async function requestOnce(url, options = {}) {
-  await acquireRequestSlot()
+  const laneName = resolveLane(url, options)
+  await acquireRequestSlot(laneName, { signal: options.signal, priority: resolvePriority(options) })
   const controller = new AbortController()
   const timeoutMs = options.timeout || DEFAULT_TIMEOUT
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
@@ -107,7 +157,7 @@ async function requestOnce(url, options = {}) {
   const token = getToken()
 
   try {
-    const { signal: _signal, timeout: _timeout, retries: _retries, body, ...rest } = options
+    const { signal: _signal, timeout: _timeout, retries: _retries, lane: _lane, priority: _priority, body, ...rest } = options
     const res = await fetch(BASE + url, {
       credentials: 'include',
       headers: {
@@ -180,7 +230,7 @@ async function requestOnce(url, options = {}) {
     throw err
   } finally {
     clearTimeout(timeout)
-    releaseRequestSlot()
+    releaseRequestSlot(laneName)
   }
 }
 
@@ -275,13 +325,14 @@ export const api = {
       if (!res.ok) throw new Error(formatUserError(data.error || '导入失败', '导入失败'))
       return data
     },
-    importUrl: (urlOrUrls, { confirmTrusted = false } = {}) => request('/source/import-url', {
+    importUrl: (urlOrUrls, { confirmTrusted = false, signal } = {}) => request('/source/import-url', {
       method: 'POST',
       body: {
         ...(Array.isArray(urlOrUrls) ? { urls: urlOrUrls } : { url: urlOrUrls }),
         confirmTrusted: Boolean(confirmTrusted),
       },
       timeout: 180000,
+      signal,
     }),
     checkUpdates: (id) => request('/source/check-updates', {
       method: 'POST',
@@ -585,15 +636,16 @@ export const api = {
         ? payload
         : { songId: payload, source: options.source, name: options.name, singer: options.singer, quality: options.quality, localPath: options.localPath }
       const { source, name, singer, quality, localPath, ...reqOptions } = options
-      return request('/play/url', { method: 'POST', body, retries: 2, ...reqOptions })
+      return request('/play/url', { method: 'POST', body, retries: 1, priority: 'high', ...reqOptions })
     },
-    getLyric: (songIdOrPayload, source, lyric) =>
+    getLyric: (songIdOrPayload, source, lyric, { signal } = {}) =>
       request('/play/lyric', {
         method: 'POST',
         body: typeof songIdOrPayload === 'object'
           ? songIdOrPayload
           : { songId: songIdOrPayload, source, lyric },
         timeout: 45000,
+        signal,
       }),
     getCover: (payload) =>
       request('/play/cover', {
@@ -610,6 +662,8 @@ export const api = {
   paths: {
     list: () => request('/paths'),
     stats: () => request('/paths/stats', { timeout: 120000 }),
+    storageHealth: () => request('/paths/storage-health'),
+    cleanupConfigNesting: () => request('/paths/storage-cleanup', { method: 'POST', timeout: 180000 }),
     add: (dirPath, fromPicker, scope) => request('/paths', {
       method: 'POST',
       body: { dirPath, fromPicker, ...(scope ? { scope } : {}) },

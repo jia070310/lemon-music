@@ -63,6 +63,8 @@ let currentIntervalMin = 60
 let liveProgress = null
 /** 当前轮截止时间（ms epoch） */
 let roundDeadlineAt = 0
+/** 只有定时轮（schedule）的连续失败才累计用于自动关闭平台解析；手动/启动/单测不触发 */
+let currentRoundCountsForAutoDisable = false
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
@@ -168,8 +170,15 @@ async function tryMusicUrl(sourceId, platform, track, quality, timeoutMs = PROBE
     source: platform,
     quality,
   })
-  await withTimeout(
-    requestSourceWithMeta(platform, 'musicUrl', {
+  // 探针超时也要真正取消内层音源请求，避免探针超时后还占着出站槽位与播放抢资源
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, Math.max(1, Number(timeoutMs) || 1))
+  try {
+    await requestSourceWithMeta(platform, 'musicUrl', {
       type: quality,
       quality,
       musicInfo,
@@ -178,10 +187,14 @@ async function tryMusicUrl(sourceId, platform, track, quality, timeoutMs = PROBE
       allowedSourceIds: [sourceId],
       fallbackMode: 'ask',
       userId: null,
-    }),
-    timeoutMs,
-    '取链超时',
-  )
+      signal: controller.signal,
+    })
+  } catch (e) {
+    if (timedOut) throw new Error('取链超时')
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function remainingRoundMs() {
@@ -223,13 +236,12 @@ async function probeOne({ sourceId, platform }) {
       )
     } catch (e) {
       lastError = e?.message || String(e) || '搜索失败'
-      soft = isSoftProbeError(lastError, e?.code)
+      // 搜索这层失败（上游限流/2001/超时/无结果）不能证明该源「取链」不可用：
+      // 一律按软失败记观察，不累加连续失败；只有搜到候选后取链失败才算硬失败
+      soft = true
       if (e?.code === 'PROBE_NO_SEARCH') break
       // 超时 / 挂起：不再换词硬撑，避免堆积出站请求
-      if (isTimeoutLikeError(lastError, e?.code)) {
-        soft = false
-        break
-      }
+      if (isTimeoutLikeError(lastError, e?.code)) break
       if (ki < keywords.length - 1) await sleep(120)
       continue
     }
@@ -289,9 +301,11 @@ async function probeOne({ sourceId, platform }) {
 }
 
 function recordAndMaybeDisable(sourceId, platform, result) {
-  const { shouldDisable, summary, failStreak } = recordProbeOutcome(sourceId, platform, result)
+  // 手动 / 启动 / 单测轮次只作展示参考，不累加连续失败、不参与自动关闭与排序惩罚
+  const effective = currentRoundCountsForAutoDisable ? result : { ...result, soft: true }
+  const { shouldDisable, summary, failStreak } = recordProbeOutcome(sourceId, platform, effective)
   const cfg = getProbeConfig()
-  if (shouldDisable && cfg.autoDisable) {
+  if (shouldDisable && cfg.autoDisable && currentRoundCountsForAutoDisable) {
     const label = `${platform} · 监测连续失败`
     for (const userId of listUsersWithSource(sourceId)) {
       try {
@@ -345,6 +359,7 @@ export async function runSourceProbeRound({ reason = 'schedule', sourceIds = nul
   running = true
   const startedAt = new Date().toISOString()
   roundDeadlineAt = Date.now() + ROUND_BUDGET_MS
+  currentRoundCountsForAutoDisable = reason === 'schedule'
   liveProgress = { done: 0, total: 0, ok: 0, fail: 0, reason }
   try {
     const filterIds = Array.isArray(sourceIds)

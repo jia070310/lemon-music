@@ -223,7 +223,7 @@ start_service() {
 
   # 短暂等待：统一网关 Socket 或端口就绪
   local i=0
-  while [ "${i}" -lt 20 ]; do
+  while [ "${i}" -lt 40 ]; do
     if is_gateway_socket_up || is_port_up "${listen_port}"; then
       ensure_desktop_entry || true
       (

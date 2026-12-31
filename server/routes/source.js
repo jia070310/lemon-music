@@ -151,8 +151,8 @@ async function reloadSourceIfActive(id, script) {
   return true
 }
 
-async function fetchScriptFromUrl(url) {
-  return fetchSourceScriptFromUrl(url)
+async function fetchScriptFromUrl(url, options = {}) {
+  return fetchSourceScriptFromUrl(url, options)
 }
 
 function repairUnnamedSourceNames() {
@@ -363,11 +363,12 @@ function asImportJob(item) {
   }
 }
 
-async function collectImportScripts(urls, depth = 0) {
+async function collectImportScripts(urls, { depth = 0, signal = null, budgetMs = 90000 } = {}) {
   const results = []
   const errors = []
   const seen = new Set()
   const queue = (urls || []).map(asImportJob)
+  const deadline = Date.now() + Math.max(5000, Number(budgetMs) || 90000)
   while (queue.length) {
     const job = queue.shift()
     const url = job?.url
@@ -377,8 +378,16 @@ async function collectImportScripts(urls, depth = 0) {
       errors.push({ url, error: '订阅列表超过 40 条，已截断' })
       break
     }
+    if (signal?.aborted) {
+      errors.push({ url, error: '导入已取消' })
+      break
+    }
+    if (Date.now() >= deadline) {
+      errors.push({ url, error: '导入总时长超限，剩余链接已跳过，请稍后分批重试' })
+      break
+    }
     try {
-      const script = await fetchScriptFromUrl(url)
+      const script = await fetchScriptFromUrl(url, { signal })
       const nested = depth < 2 ? tryParsePluginManifest(script, url) : null
       if (nested?.length) {
         queue.push(...nested.map(asImportJob))
@@ -394,6 +403,10 @@ async function collectImportScripts(urls, depth = 0) {
         url,
       })
     } catch (e) {
+      if (e?.code === 'IMPORT_ABORTED' || signal?.aborted) {
+        errors.push({ url, error: '导入已取消' })
+        break
+      }
       errors.push({ url, error: e.message })
     }
   }
@@ -401,12 +414,24 @@ async function collectImportScripts(urls, depth = 0) {
 }
 
 sourceRouter.post('/import-url', requireAdmin, async (req, res) => {
+  const controller = new AbortController()
+  let clientGone = false
+  const onClose = () => {
+    if (!res.writableEnded) {
+      clientGone = true
+      controller.abort()
+    }
+  }
+  res.on('close', onClose)
   try {
     assertSourceImportTrusted(req)
     const urls = splitSourceUrls(req.body?.urls ?? req.body?.url)
     if (!urls.length) return res.status(400).json({ error: '请提供音源链接（多个可用逗号或换行分隔）' })
 
-    const { results, errors } = await collectImportScripts(urls)
+    // 整批设总预算：链接再多也不会把请求拖到前端超时后仍在后台跑
+    const budgetMs = Math.min(120000, Math.max(30000, urls.length * 32000))
+    const { results, errors } = await collectImportScripts(urls, { signal: controller.signal, budgetMs })
+    if (clientGone) return
     if (!results.length) {
       return res.status(500).json({
         error: errors[0]?.error || '全部导入失败',
@@ -427,8 +452,11 @@ sourceRouter.post('/import-url', requireAdmin, async (req, res) => {
       name: results[0].name,
     })
   } catch (e) {
+    if (clientGone) return
     const status = Number(e.status) || 500
     res.status(status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+  } finally {
+    res.off?.('close', onClose)
   }
 })
 

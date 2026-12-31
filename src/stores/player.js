@@ -104,7 +104,7 @@ function logPlayerIssue(level, message, extra = {}) {
       'sourceDurationSec', 'browserDurationSec', 'currentTimeSec', 'displayDurationSec',
       'trackDurationSec', 'mediaExtentSec', 'seekTargetSec', 'actualSec', 'expectedSec',
       'verifiedDurationSec', 'resumeAt', 'resumeSec', 'durationSec', 'elapsedMs',
-      'readyState', 'networkState', 'bufferedEndSec', 'attempt',
+      'readyState', 'networkState', 'bufferedEndSec', 'attempt', 'paceRatio',
     ]
     for (const key of textKeys) if (snapshot[key]) diagnostic[key] = String(snapshot[key]).slice(0, 160)
     for (const key of numberKeys) {
@@ -148,6 +148,9 @@ const PLAYER_DIAGNOSTIC_EVENTS = new Set([
   'track.fallback.retry',
   'track.fallback.silent-smooth',
   'track.startup.early-progress-preserved',
+  'track.fallback.session-smooth',
+  'track.fallback.session-smooth-clear',
+  'track.weak-pace.detected',
 ])
 
 export const currentPlaying = ref(null)
@@ -386,19 +389,31 @@ const localWanSilentSmoothKeys = new Set()
 let localStallSmoothRetryTrackKey = ''
 /** 最近一次开播卡顿/等待的实测证据，供弱网提示与开关判定复用 */
 let recentSlowEvidenceAt = 0
-/** 弱网：观察窗口内，每秒新增的可播音频不足 1 秒 */
-const BUFFER_PACE_WINDOW_MS = 2000
-const BUFFER_PACE_WEAK_RATIO = 1
+/** 弱网：观察窗口内，每秒新增的可播音频不足 0.6 秒（连续两个窗口才判定） */
+const BUFFER_PACE_WINDOW_MS = 4000
+const BUFFER_PACE_WEAK_RATIO = 0.6
+const BUFFER_PACE_WEAK_STREAK = 2
+/**
+ * 缓冲已领先播放这么多秒 → 网络明显跟得上，不再按「窗口增量」判弱。
+ * 局域网/NAS 整轨往往秒载完，之后 buffered 不再增长（增量为 0），
+ * 若只看增量会把正常播放误判成弱网并触发转码。
+ */
+const BUFFER_PACE_SAFE_LEAD_SEC = 15
+/** 领先超过该值（或整轨已缓完）：直接认定网络健康并结束本轮观察 */
+const BUFFER_PACE_HEALTHY_STOP_LEAD_SEC = 30
 let bufferPaceOrigin = null
 let bufferPaceTimer = 0
 let bufferPaceHandled = false
 let bufferPaceIsWeak = false
+let bufferPaceWeakStreak = 0
+let bufferPaceArmedAt = 0
 let lastBufferPaceRatio = null
 let weakPaceNotice = ''
 
 function resetBufferPaceWatch() {
   bufferPaceOrigin = null
   bufferPaceHandled = false
+  bufferPaceWeakStreak = 0
   if (bufferPaceTimer) {
     clearInterval(bufferPaceTimer)
     bufferPaceTimer = 0
@@ -413,24 +428,99 @@ function bufferPaceRatioNow() {
   return gain / (wall / 1000)
 }
 
+/** 缓冲领先播放的秒数（bufferedEnd - currentTime） */
+function bufferPaceLeadSec() {
+  if (!audio) return 0
+  const end = readBufferedEndSec(audio)
+  const t = Number(audio.currentTime) || 0
+  return Math.max(0, end - t)
+}
+
+/** 整轨已缓冲完（buffered 覆盖到音频末尾附近） */
+function bufferPaceBufferedComplete() {
+  if (!audio) return false
+  const end = readBufferedEndSec(audio)
+  const dur = Number(audio.duration)
+  return Number.isFinite(dur) && dur > 8 && end >= dur - 1
+}
+
+/** 缓冲领先是否已达「网络没问题」的门槛（整轨缓完也算） */
+function bufferPaceHealthyNow() {
+  return bufferPaceBufferedComplete() || bufferPaceLeadSec() >= BUFFER_PACE_SAFE_LEAD_SEC
+}
+
+/** 首次真正收到数据后才建立测速起点：避免把 DNS/TLS、封面占连接、首字节等待算成“带宽不够” */
+function noteBufferPaceActivity() {
+  if (!bufferPaceTimer || bufferPaceOrigin) return
+  const end = readBufferedEndSec(audio)
+  if (end > 0.05) bufferPaceOrigin = { at: Date.now(), end }
+}
+
+/** 连续两个窗口都偏慢才判弱网；单次抖动只记样本 */
+function registerBufferPaceSample(ratio) {
+  // 仅在测速窗口armed期间生效，避免播放很久后才被迟到的样本误判
+  if (!bufferPaceTimer || bufferPaceHandled || !Number.isFinite(ratio)) return
+  lastBufferPaceRatio = ratio
+  // 缓冲已领先/整轨已载完：增量为 0 不代表网慢（局域网整轨秒载就是这种），直接清连败
+  if (bufferPaceHealthyNow()) {
+    bufferPaceWeakStreak = 0
+    return
+  }
+  if (ratio >= BUFFER_PACE_WEAK_RATIO) {
+    bufferPaceWeakStreak = 0
+    return
+  }
+  bufferPaceWeakStreak += 1
+  if (bufferPaceWeakStreak < BUFFER_PACE_WEAK_STREAK) return
+  if (bufferPaceTimer) {
+    clearInterval(bufferPaceTimer)
+    bufferPaceTimer = 0
+  }
+  bufferPaceIsWeak = true
+  recentSlowEvidenceAt = Date.now()
+  void actOnWeakBufferPace(ratio)
+}
+
 function armBufferPaceWatch() {
   resetBufferPaceWatch()
   bufferPaceIsWeak = false
   lastBufferPaceRatio = null
-  bufferPaceOrigin = { at: Date.now(), end: readBufferedEndSec(audio) }
+  bufferPaceArmedAt = Date.now()
+  const initialEnd = readBufferedEndSec(audio)
+  bufferPaceOrigin = initialEnd > 0.05 ? { at: Date.now(), end: initialEnd } : null
+  let goodStreak = 0
   bufferPaceTimer = setInterval(() => {
+    if (!audio) return
+    if (!bufferPaceOrigin) {
+      // 一直没有数据：交给开播看门狗处理，不在这里判弱网
+      if (Date.now() - bufferPaceArmedAt >= 15000) resetBufferPaceWatch()
+      return
+    }
     const ratio = bufferPaceRatioNow()
     if (ratio == null) return
-    if (bufferPaceTimer) {
-      clearInterval(bufferPaceTimer)
-      bufferPaceTimer = 0
+    bufferPaceOrigin = { at: Date.now(), end: readBufferedEndSec(audio) }
+    // 缓冲领先充足 / 整轨已缓完（局域网整轨秒载很常见）：按健康计并尽快收工，绝不再因“增量为 0”判弱
+    if (bufferPaceHealthyNow()) {
+      bufferPaceWeakStreak = 0
+      goodStreak += 1
+      if (bufferPaceBufferedComplete() || bufferPaceLeadSec() >= BUFFER_PACE_HEALTHY_STOP_LEAD_SEC || goodStreak >= 3) {
+        clearInterval(bufferPaceTimer)
+        bufferPaceTimer = 0
+      }
+      return
     }
-    lastBufferPaceRatio = ratio
-    if (ratio >= BUFFER_PACE_WEAK_RATIO) return
-    bufferPaceIsWeak = true
-    recentSlowEvidenceAt = Date.now()
-    void actOnWeakBufferPace(ratio)
-  }, 400)
+    if (ratio >= BUFFER_PACE_WEAK_RATIO) {
+      bufferPaceWeakStreak = 0
+      goodStreak += 1
+      if (goodStreak >= 3) {
+        clearInterval(bufferPaceTimer)
+        bufferPaceTimer = 0
+      }
+      return
+    }
+    goodStreak = 0
+    registerBufferPaceSample(ratio)
+  }, 500)
 }
 
 async function actOnWeakBufferPace(ratio) {
@@ -441,9 +531,23 @@ async function actOnWeakBufferPace(ratio) {
   const ext = fileExtOf(getTrackFilePath(item))
   if (localTrackNeedsForcedSmooth(item, ext)) return
   if (!LOCAL_SMOOTH_EXTS.has(ext) && !LOCAL_REPAIR_EXTS.has(ext)) return
+  // 判定时刻兜底：缓冲其实领先充足或整轨已缓完 → 网络好得很，不转码（撤销弱网标记）
+  if (bufferPaceHealthyNow()) {
+    bufferPaceIsWeak = false
+    bufferPaceHandled = false
+    bufferPaceWeakStreak = 0
+    weakPaceNotice = ''
+    return
+  }
   bufferPaceHandled = true
   const shown = Math.max(0, ratio).toFixed(1)
   weakPaceNotice = `弱网转码播放（每秒只缓冲了 ${shown} 秒）`
+  logPlayerIssue('info', `weak buffer pace ${shown}x`, {
+    event: 'track.weak-pace.detected',
+    paceRatio: Number(ratio) || 0,
+    bufferedEndSec: readBufferedEndSec(audio),
+    readyState: Number(audio?.readyState) || 0,
+  })
   const idx = currentQueueIndex.value
   if (smoothStreamEnabled.value) {
     markSessionWeakNetSmooth('buffer-pace')
@@ -486,26 +590,21 @@ function hasRecentSlowEvidence() {
 
 /** 在等待超过阈值且确实没就绪时记录一次慢网证据（被动测速 + 本地证据时间） */
 function markSlowEvidenceIfNeeded(waitedMs, readyState = 0) {
-  if ((Number(waitedMs) || 0) >= 8000 && (Number(readyState) || 0) < 3) {
+  if ((Number(waitedMs) || 0) >= 12000 && (Number(readyState) || 0) < 3) {
     noteAudioWaitMs(waitedMs)
     recentSlowEvidenceAt = Date.now()
   }
 }
 
 async function enableSmoothStreamForWeakNet() {
+  // 弱网弹窗触发的自动转码只作用于当前设备（localStorage），不再写服务端设置：
+  // 一次起播慢不应让所有设备从此永久转成 128k AAC
   smoothStreamEnabled.value = true
   writeLocalSmoothFallback(true)
   markSessionWeakNetSmooth('enable-setting')
-  const patch = { [PLAYER_SMOOTH_STREAM_KEY]: 'true' }
-  try {
-    await api.settings.update(patch)
-  } catch (e) {
-    // 设置写不进服务端（常见于登录失效 401）：本地兜底已生效，不阻断当前播放
-    logPlayerIssue('warn', 'smooth stream setting sync failed; kept local fallback', {
-      event: 'track.fallback.auto-smooth',
-      err: e?.message || String(e),
-    })
-  }
+  logPlayerIssue('info', 'weak-net smooth enabled on this device only', {
+    event: 'track.fallback.auto-smooth',
+  })
   try {
     await applyBackgroundPlayMode()
   } catch {}
@@ -558,12 +657,8 @@ async function maybeOfferSmoothStreamOnWeakNet(isLocalTrackNow) {
   if (!isLocalTrackNow) return 'skip'
   if (!shouldOfferWeakNetSmoothPrompt()) return 'skip'
   // 只有真正卡过（被动测速/本次等待证据）或明确弱网才提示，避免正常播放被弹窗打扰
-  if (!hasRecentSlowEvidence() && !isConstrainedNetwork()) {
-    // 开播 8~10s 仍没就绪也算卡过：补记一次证据，保证「当前网络不稳定，是否开启转码播放」能弹出来
-    const rs = Number(audio?.readyState) || 0
-    const stalledLong = Boolean(audio && !audio.paused && rs < 3 && recentSlowEvidenceAt > 0)
-    if (!stalledLong) return 'skip'
-  }
+  // 必须有过实际卡顿证据（缓冲推进慢 / 起播长时间无进展）；蜂窝本身不等于弱网，不再单凭网络类型弹窗
+  if (!hasRecentSlowEvidence()) return 'skip'
   const shown = lastBufferPaceRatio == null ? '' : Math.max(0, lastBufferPaceRatio).toFixed(1)
   const ok = await appConfirm({
     title: '弱网播放',
@@ -2317,6 +2412,8 @@ function sessionStorageKey() {
 }
 let volumeBeforeMute = 0.8
 let lyricFetchToken = 0
+/** 切歌时取消上一条歌词请求，避免 3 次串行重试把请求通道占满 */
+let lyricFetchAbort = null
 let coverFetchToken = 0
 let localMetaFetchToken = 0
 const coverNetworkTried = new Set()
@@ -3393,17 +3490,13 @@ function bindAudioElementEvents(el) {
         const now = Date.now()
         const prev = progressRateSample
         if (prev && prev.el === el && end > prev.end && now > prev.at) {
+          noteBufferPaceActivity()
           const dt = now - prev.at
           if (dt >= BUFFER_PACE_WINDOW_MS) {
             const audioSec = end - prev.end
             const pace = audioSec / (dt / 1000)
             progressRateSample = { el, end, at: now }
-            if (Number.isFinite(pace) && pace >= 0 && pace < BUFFER_PACE_WEAK_RATIO) {
-              bufferPaceIsWeak = true
-              lastBufferPaceRatio = pace
-              recentSlowEvidenceAt = Date.now()
-              void actOnWeakBufferPace(pace)
-            }
+            if (Number.isFinite(pace) && pace >= 0) registerBufferPaceSample(pace)
           }
         } else {
           progressRateSample = { el, end, at: now }
@@ -6624,6 +6717,243 @@ function maybeAdvanceNearEnd() {
   syncDurationFromAudio()
 }
 
+/* ================= 下一首整轨预加载（内存 Blob） =================
+ * 播放中后台把「下一首」整轨拉进内存（本地曲走同源流，在线曲走 CDN/代理），
+ * 切歌/自动连播时直接从内存起播：不依赖切歌瞬间的网络，蜂窝抖动/断流也不会把下一首卡住或停播。
+ * 在线曲：等当前曲缓冲稳定后再预取（不与当前曲抢带宽），2G/极慢网与 saveData 跳过。
+ */
+const NEXT_TRACK_PREFETCH_MAX_BYTES = 72 * 1024 * 1024
+const NEXT_TRACK_PREFETCH_ONLINE_MAX_BYTES = 32 * 1024 * 1024
+const NEXT_TRACK_PREFETCH_TTL_MS = 20 * 60 * 1000
+/** 跨域整轨拉取被 CORS 拒绝的 CDN host（本会话不再重试） */
+const onlinePrefetchBlockedHosts = new Set()
+let nextPrefetchTimer = 0
+let nextPrefetchAbort = null
+let nextPrefetchInFlightKey = ''
+/** @type {{ key: string, kind: 'local' | 'online', quality: string, sourceApiId: string, url: string, blobUrl: string, bytes: number, at: number } | null} */
+let nextPrefetchReady = null
+const consumedPrefetchBlobs = []
+
+function revokePrefetchBlob(url) {
+  try { if (url) URL.revokeObjectURL(url) } catch {}
+}
+
+function prefetchHostOf(url) {
+  try {
+    return new URL(String(url || ''), window.location.href).host || ''
+  } catch {
+    return ''
+  }
+}
+
+function markOnlinePrefetchHostBlocked(url) {
+  const host = prefetchHostOf(url)
+  if (!host) return
+  if (onlinePrefetchBlockedHosts.size >= 40) onlinePrefetchBlockedHosts.clear()
+  onlinePrefetchBlockedHosts.add(host)
+}
+
+function gcConsumedPrefetchBlobs() {
+  const now = Date.now()
+  for (let i = consumedPrefetchBlobs.length - 1; i >= 0; i--) {
+    const e = consumedPrefetchBlobs[i]
+    const inUse = Boolean(audio && audio.src === e.url)
+    if (!inUse && now - e.at > 45000) {
+      revokePrefetchBlob(e.url)
+      consumedPrefetchBlobs.splice(i, 1)
+    }
+  }
+  while (consumedPrefetchBlobs.length > 4) {
+    const old = consumedPrefetchBlobs.shift()
+    if (!audio || audio.src !== old.url) revokePrefetchBlob(old.url)
+  }
+}
+
+function cancelNextTrackPrefetch({ keepKey = '' } = {}) {
+  if (nextPrefetchTimer) {
+    clearTimeout(nextPrefetchTimer)
+    nextPrefetchTimer = 0
+  }
+  if (nextPrefetchInFlightKey && nextPrefetchInFlightKey !== keepKey) {
+    try { nextPrefetchAbort?.abort() } catch {}
+    nextPrefetchInFlightKey = ''
+  }
+  if (nextPrefetchReady && nextPrefetchReady.key !== keepKey) {
+    revokePrefetchBlob(nextPrefetchReady.blobUrl)
+    nextPrefetchReady = null
+  }
+  gcConsumedPrefetchBlobs()
+}
+
+/** 取走与当前曲目匹配的预加载结果；不匹配/过期则丢弃 */
+function takePreloadedNextTrack(trackKey, url) {
+  const ready = nextPrefetchReady
+  if (!ready) return null
+  const fresh = Date.now() - ready.at <= NEXT_TRACK_PREFETCH_TTL_MS
+  // 在线曲以整轨 Blob 为准：CDN 链接过期/换签名不影响命中，只认曲目键
+  const match = ready.key === trackKey && (ready.kind === 'online' || !url || urlsMatch(ready.url, url))
+  if (!fresh || !match) {
+    if (ready.key === trackKey || !fresh) {
+      revokePrefetchBlob(ready.blobUrl)
+      nextPrefetchReady = null
+    }
+    return null
+  }
+  nextPrefetchReady = null
+  consumedPrefetchBlobs.push({ url: ready.blobUrl, at: Date.now() })
+  gcConsumedPrefetchBlobs()
+  logRuntime('info', 'player', 'next track prefetch hit', {
+    key: trackKey,
+    kind: ready.kind,
+    bytes: ready.bytes,
+    waitedMs: Date.now() - ready.at,
+  })
+  return ready
+}
+
+function scheduleNextTrackPrefetch(delayMs = 2000) {
+  if (nextPrefetchTimer) clearTimeout(nextPrefetchTimer)
+  nextPrefetchTimer = setTimeout(() => {
+    nextPrefetchTimer = 0
+    void runNextTrackPrefetch()
+  }, Math.max(0, Number(delayMs) || 0))
+}
+
+async function runNextTrackPrefetch() {
+  if (nextPrefetchReady || nextPrefetchInFlightKey) return
+  if (dlnaCastingUdn.value) return
+  if (isPaused.value || endedHandling || loadingPlay.value) return
+  if (playMode.value === 'single' || playMode.value === 'random') return
+  try {
+    if (navigator.connection?.saveData) return
+  } catch {}
+  const nextIdx = resolveNextIndex(true)
+  if (nextIdx < 0 || nextIdx === currentQueueIndex.value) return
+  const nextEntry = playQueue.value[nextIdx]
+  const nextItem = nextEntry?.item
+  if (!nextItem) return
+  const nextSource = nextEntry.source || nextItem.source || ''
+  const nextKey = getTrackKey(nextItem, nextSource)
+  if (nextPrefetchReady?.key === nextKey) return
+  const nextLocal = isLocalTrack(nextItem, nextSource)
+  let rawUrl = ''
+  let quality = getPlayQuality()
+  if (nextLocal) {
+    // 本会话已判定弱网/转码优先时，下一首本地曲会走 /local-smooth，不预取原文件
+    if (smoothStreamEnabled.value && shouldPreferSmoothFirstThisSession()) return
+    const filePath = getTrackFilePath(nextItem)
+    const ext = fileExtOf(filePath)
+    if (!filePath || !ext || LOCAL_FORCE_TRANSCODE_EXTS.has(ext)) return
+    rawUrl = buildLocalStreamUrl(nextItem, { smooth: false })
+    if (!rawUrl) return
+  } else {
+    // 电台（直播流）/ 播客不是点播整曲，不预取
+    if (isRadioItem(nextItem, nextSource) || isPodcastItem(nextItem, nextSource)) return
+    if (queueSource.value === 'radio' || queueSource.value === 'podcast') return
+    // 2G / 极慢网整轨预取只会和当前曲抢带宽，交给「临近曲终提前取链」兜底
+    try {
+      const conn = navigator.connection
+      const eff = String(conn?.effectiveType || '').toLowerCase()
+      if (eff === 'slow-2g' || eff === '2g') return
+      const dl = Number(conn?.downlink)
+      if (eff === '3g' && Number.isFinite(dl) && dl > 0 && dl < 1.5) return
+    } catch {}
+    // 当前曲缓冲还不稳时先让路：等缓冲领先 ≥ 6s 再预取，避免抢带宽把当前曲拖卡
+    const curT = Number(audio?.currentTime) || 0
+    const bufAhead = readBufferedEndSec(audio) - curT
+    if (curT < 8 || bufAhead < 6) {
+      scheduleNextTrackPrefetch(6000)
+      return
+    }
+    quality = resolveTrackPlayQuality(nextItem, getPlayQuality())
+  }
+  const ac = new AbortController()
+  nextPrefetchAbort = ac
+  nextPrefetchInFlightKey = nextKey
+  const startedAt = Date.now()
+  const maxBytes = nextLocal ? NEXT_TRACK_PREFETCH_MAX_BYTES : NEXT_TRACK_PREFETCH_ONLINE_MAX_BYTES
+  let resolvedSourceApiId = ''
+  let fetchUrl = rawUrl
+  try {
+    if (!nextLocal) {
+      const intentAtStart = playIntentToken
+      const url = await resolvePlayUrl(nextItem, nextSource, quality, {
+        signal: ac.signal,
+        intent: intentAtStart,
+        // 后台预取绝不弹「换源询问」，失败就安静放弃
+        nonInteractive: true,
+        onResolvedMeta: (meta) => { resolvedSourceApiId = meta.sourceApiId || '' },
+      })
+      if (ac.signal.aborted || intentAtStart !== playIntentToken) return
+      if (!url || isHlsPlayUrl(url)) return
+      if (onlinePrefetchBlockedHosts.has(prefetchHostOf(url))) return
+      fetchUrl = url
+    }
+    const res = await fetch(withStreamAuth(fetchUrl), nextLocal
+      ? { credentials: 'include', signal: ac.signal, cache: 'no-store' }
+      : { mode: 'cors', credentials: 'same-origin', signal: ac.signal, cache: 'no-store' })
+    if (!res.ok) return
+    const total = Number(res.headers.get('content-length')) || 0
+    if (total > maxBytes) return
+    const mime = String(res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream'
+    /** @type {Uint8Array[]} */
+    const chunks = []
+    let bytes = 0
+    if (res.body?.getReader) {
+      const reader = res.body.getReader()
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (ac.signal.aborted) {
+          try { await reader.cancel() } catch {}
+          return
+        }
+        bytes += value.byteLength
+        if (bytes > maxBytes) {
+          try { await reader.cancel() } catch {}
+          return
+        }
+        chunks.push(value)
+      }
+    } else {
+      const buf = await res.arrayBuffer()
+      bytes = buf.byteLength
+      if (bytes > maxBytes) return
+      chunks.push(new Uint8Array(buf))
+    }
+    if (ac.signal.aborted || nextPrefetchInFlightKey !== nextKey) return
+    // 只接受完整文件：半截 blob 拿去起播会在中途断掉
+    if (total > 0 && bytes < total) return
+    if (!bytes) return
+    const ready = {
+      key: nextKey,
+      kind: nextLocal ? 'local' : 'online',
+      quality,
+      sourceApiId: resolvedSourceApiId,
+      url: fetchUrl,
+      blobUrl: URL.createObjectURL(new Blob(chunks, { type: mime })),
+      bytes,
+      at: Date.now(),
+    }
+    if (nextPrefetchReady) revokePrefetchBlob(nextPrefetchReady.blobUrl)
+    nextPrefetchReady = ready
+    logRuntime('info', 'player', 'next track prefetch ready', {
+      key: nextKey,
+      kind: ready.kind,
+      bytes,
+      elapsedMs: Date.now() - startedAt,
+    })
+  } catch (e) {
+    // 跨域 CDN 未放行 CORS 时 fetch 必失败（<audio> 直连不受影响）→ 本会话不再试该 host
+    if (!nextLocal && !ac.signal.aborted && e && e.name === 'TypeError') {
+      markOnlinePrefetchHostBlocked(fetchUrl)
+    }
+  } finally {
+    if (nextPrefetchInFlightKey === nextKey) nextPrefetchInFlightKey = ''
+    if (nextPrefetchAbort === ac) nextPrefetchAbort = null
+  }
+}
+
 /** 临近曲终时预取下一曲播放链，缩短 ended→play 空窗（黑屏连播关键） */
 function maybePrefetchNextPlayUrl() {
   if (nextUrlPrefetchInFlight || dlnaCastingUdn.value) return
@@ -6677,6 +7007,8 @@ function maybePrefetchNextPlayUrl() {
   let resolvedSourceApiId = ''
   resolvePlayUrl(item, source, quality, {
     intent: intentAtStart,
+    // 后台预取绝不弹「换源询问」，失败就安静放弃，交给正式播放时处理
+    nonInteractive: true,
     onResolvedMeta: (meta) => { resolvedSourceApiId = meta.sourceApiId || '' },
   })
     .then((url) => {
@@ -7682,7 +8014,7 @@ async function resolvePlayUrl(item, source, quality = getPlayQuality(), options 
       err.aborted = true
       throw err
     }
-    if (!options._fallbackHandled && isSourceFallbackError(e)) {
+    if (!options._fallbackHandled && !options.nonInteractive && isSourceFallbackError(e)) {
       const offer = getSourceFallbackOffer(e)
       const picked = await askSourceFallback(offer, { item, source, quality })
       if (options.intent != null && options.intent !== playIntentToken) {
@@ -8142,6 +8474,9 @@ function watchPlaybackKickstart({ intent, isLocal, url, item, source }) {
   let recreated = false
   let lastMobilePlayKickAt = 0
   let weakNetSmoothPromptTriedThisTrack = false
+  // 无进展判定：缓冲/就绪状态仍在前进就不算卡死（蜂窝慢启动首秒没数据很常见）
+  let kickProgressSig = ''
+  let kickLastProgressAt = Date.now()
 
   const tick = async () => {
     if (token !== playbackKickToken || intent !== playIntentToken) return
@@ -8182,7 +8517,13 @@ function watchPlaybackKickstart({ intent, isLocal, url, item, source }) {
     }
 
     beginPlaybackBuffer()
+    const kickSigNow = `${Number(audio.readyState) || 0}|${Math.round((Number(readBufferedEndSec(audio)) || 0) * 4)}|${Math.round((Number(audio.currentTime) || 0) * 4)}`
+    if (kickSigNow !== kickProgressSig) {
+      kickProgressSig = kickSigNow
+      kickLastProgressAt = Date.now()
+    }
     const waited = Date.now() - startedAt
+    const noProgressMs = Date.now() - kickLastProgressAt
 
     // 本机/局域网本地：假播放时升到 canplay 再踢一次；外网勿强制 canplay（FLAC 会再卡数秒）
     if (isLocal && isLocalNetworkAccess() && !recovered && waited >= 1600) {
@@ -8314,12 +8655,13 @@ function watchPlaybackKickstart({ intent, isLocal, url, item, source }) {
         : (publicWan
           ? (isConstrainedNetwork() || isTouchMobileDevice() ? 14000 : 12000)
           : (isConstrainedNetwork() || isTouchMobileDevice() ? 12000 : 10000)))
-    // 慢网证据：等待超过 8s 仍未到 canplay，记录被动测速，供弱网判定与转码提示复用
-    if (waited >= 8000 && audio.readyState < 3) {
+    // 慢网证据：等待超过 12s 仍未到 canplay，且缓冲/状态基本没推进，才记录被动测速
+    if (waited >= 12000 && audio.readyState < 3 && noProgressMs >= 6000) {
       noteAudioWaitMs(waited)
       recentSlowEvidenceAt = Date.now()
     }
-    if (waited >= stallLimitMs) {
+    // 总时长与“无进展时长”同时满足才判卡死；有持续进展就继续等（上限 3 倍总时长兜底）
+    if (waited >= stallLimitMs && (noProgressMs >= 8000 || waited >= stallLimitMs * 3)) {
       // 卡住不是终点：先走当前曲自愈（本地曲会弹「是否开启弱网转码」），不直接停播/跳曲
       const retried = await retryCurrentTrackBeforeSkip('stall')
       if (retried) return
@@ -9256,6 +9598,13 @@ export async function playTrackAt(index, {
   // 尽早作废 pointerdown 静音 WAV 解锁，并标 loading，避免 finishUnlock 清掉真实 src
   const intent = ++playIntentToken
   nextUrlPrefetchKey = ''
+  // 切歌：丢弃不属于本次目标曲的预加载结果/任务（是目标曲则保留，交给 tryPlayAtQuality 命中）
+  cancelNextTrackPrefetch({ keepKey: trackKey })
+  // 正在后台预加载的恰好是本次要播的曲目（用户提前点了它）：停掉预取，避免与本次播放抢带宽
+  if (nextPrefetchInFlightKey === trackKey) {
+    try { nextPrefetchAbort?.abort() } catch {}
+    nextPrefetchInFlightKey = ''
+  }
   falseEndedRecoverCount = 0
   loadingPlay.value = item.id
   beginPlaybackBuffer()
@@ -9504,6 +9853,45 @@ export async function playTrackAt(index, {
     const cacheQuality = localUseSmooth ? `${quality}:smooth` : quality
     // 插件化后几乎每次都会带 sourceApiId；不能因此绕过缓存，否则相对内置音源「点了就播」严重倒退
     const bypassCache = forceRefresh || Boolean(skipSourceIds?.length)
+    // 下一首预加载命中：直接从内存 Blob 起播（完整文件），切歌瞬间不等网络
+    if (!bypassCache && isLocalTrack(playItem, playSource) && !forceSmoothLocal && !localUseSmooth) {
+      const preloaded = takePreloadedNextTrack(playKey, buildLocalStreamUrl(playItem, { smooth: false }))
+      if (preloaded) {
+        try {
+          await startPlaybackFromUrl(preloaded.blobUrl, {
+            resumeTime,
+            item: playItem,
+            source: playSource,
+            isLocal: true,
+            quality,
+          })
+          return
+        } catch {}
+      }
+    }
+    // 在线曲下一首预加载命中：整轨已在内存，跳过取链与 CDN 连接直接起播（弱网下切歌即响）
+    if (
+      !bypassCache
+      && !isLocalTrack(playItem, playSource)
+      && !isRadioItem(playItem, playSource)
+      && !isPodcastItem(playItem, playSource)
+    ) {
+      const preloaded = takePreloadedNextTrack(playKey, '')
+      if (preloaded) {
+        if (preloaded.sourceApiId) currentPlaySourceApiId = preloaded.sourceApiId
+        try {
+          await startPlaybackFromUrl(preloaded.blobUrl, {
+            resumeTime,
+            item: playItem,
+            source: playSource,
+            isLocal: false,
+            quality: preloaded.quality || quality,
+            sourceApiId: preloaded.sourceApiId || sourceApiId,
+          })
+          return
+        } catch {}
+      }
+    }
     // 本地磁盘预缓存：音质键必须与本次一致（含 :smooth），避免低音质顶高音质
     if (!bypassCache && audioCacheEnabled.value) {
       try {
@@ -9587,6 +9975,7 @@ export async function playTrackAt(index, {
     updateActiveLyric(audio?.currentTime || 0)
     saveQueueState()
     updateMediaSession()
+    scheduleNextTrackPrefetch()
     try {
       const { isMoodRadioActive, syncMoodRadioFromPlaying } = await import('./moodRadio.js')
       if (isMoodRadioActive()) syncMoodRadioFromPlaying(currentPlaying.value)
@@ -9678,6 +10067,8 @@ export async function playTrackAt(index, {
           } else if (wantSmoothFirst || forceSmoothLocalOnce) {
             scheduleSmoothWarmupNext({ force: true })
           }
+          // 起播稳定后，在后台把下一首整轨拉进内存（不影响当前播放）
+          scheduleNextTrackPrefetch()
           if (weakPaceNotice && (forceSmoothLocalOnce || forceSmoothLocal)) {
             showPlayerNotice(weakPaceNotice, 6000)
             weakPaceNotice = ''
@@ -10194,14 +10585,14 @@ function waitForAudioReady(expectedUrl = '', {
     let softTimer = null
     let slowEvidenceTimer = null
     const metaAt = Date.now()
-    // 开播 8~10s 仍 readyState<3：视为慢网证据，后续触发「是否开启弱网转码」提示
+    // 开播 12s 仍 readyState<3 且缓冲没推进：才视为慢网证据，后续触发「是否开启弱网转码」提示
     slowEvidenceTimer = setTimeout(() => {
       if (settled || !audio) return
-      if (audio.readyState < 3 && !audio.error) {
+      if (audio.readyState < 3 && !audio.error && readBufferedEndSec(audio) < 0.5) {
         noteAudioWaitMs(Date.now() - metaAt)
         recentSlowEvidenceAt = Date.now()
       }
-    }, 8000)
+    }, 12000)
     const isStale = () => {
       if (!expectedUrl || !audio) return false
       if (hlsBound && (radioHls || String(audio.src || '').startsWith('blob:'))) return false
@@ -10252,10 +10643,10 @@ function waitForAudioReady(expectedUrl = '', {
       cleanup()
       syncDurationFromAudio()
       syncBufferedFromAudio()
-      // 开播耗时偏长也记录一次实测（>= 8s 记慢，<= 2.5s 记好），供弱网判定复用
+      // 开播耗时偏长也记录一次实测（>= 12s 记慢，<= 2.5s 记好），供弱网判定复用
       try {
         const took = Date.now() - metaAt
-        if (took >= 8000) noteAudioWaitMs(took)
+        if (took >= 12000) noteAudioWaitMs(took)
         else if (took <= 2500) noteAudioWaitMs(took)
       } catch {}
       resolve()
@@ -11207,6 +11598,9 @@ async function fetchLyric(item, activeSource, { preferWords = false } = {}) {
   const trackKey = getTrackKey(item, source)
   const token = ++lyricFetchToken
   lyricFetchingKey = trackKey
+  try { lyricFetchAbort?.abort() } catch {}
+  const abortController = new AbortController()
+  lyricFetchAbort = abortController
 
   const clearFetching = () => {
     if (lyricFetchingKey === trackKey && token === lyricFetchToken) {
@@ -11243,22 +11637,25 @@ async function fetchLyric(item, activeSource, { preferWords = false } = {}) {
 
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
-      if (token !== lyricFetchToken) return
+      if (token !== lyricFetchToken || abortController.signal.aborted) return
       try {
         const res = await api.play.getLyric({
           ...payload,
           name: attempt === 0 ? payload.name : (nameForSearch || payload.name),
           ...(attempt > 1 && artistForSearch ? { singer: artistForSearch, artist: artistForSearch } : {}),
-        })
+        }, undefined, undefined, { signal: abortController.signal })
         if (res.lyric || res.ylyric) {
           if (applyLyric(res.lyric || '', res.ylyric || '')) return
         }
-      } catch {}
+      } catch (e) {
+        if (e?.aborted || abortController.signal.aborted) return
+      }
       if (attempt < 2) {
         await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)))
       }
     }
   } finally {
+    if (lyricFetchAbort === abortController) lyricFetchAbort = null
     clearFetching()
   }
 }

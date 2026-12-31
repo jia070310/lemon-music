@@ -2,7 +2,7 @@ import { Router } from 'express'
 import fs from 'fs'
 import path from 'path'
 import needle from 'needle'
-import { requestSourceWithMeta, hasActiveSource } from '../sourceManager.js'
+import { requestSourceWithMeta, hasActiveSource, isSourceAbortError } from '../sourceManager.js'
 import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { buildMusicInfo } from '../utils/musicInfo.js'
 import { fetchTrackLyric, fetchTrackCover } from '../utils/trackMeta.js'
@@ -24,6 +24,7 @@ import {
   getCachedPlayUrlEntry,
   getOrFetchPlayUrlEntry,
   clearCachedPlayUrl,
+  setCachedPlayUrl,
   playUrlTtlForSource,
 } from '../utils/playUrlCache.js'
 import { createLimiter, withTimeout } from '../utils/asyncLimit.js'
@@ -67,8 +68,62 @@ export const playRouter = Router()
 
 const playUrlLimiter = createLimiter(8)
 const playMetaLimiter = createLimiter(6)
+/** 封面单独限流：避免列表几十张封面回源把歌词/封面元数据槽位占满 */
+const coverFetchLimiter = createLimiter(4)
+/** 同一 FLAC 文件的后台封面修复去重，避免并发 GET 触发多次整文件重写 */
+const flacCoverRepairInFlight = new Set()
 const PLAY_URL_TIMEOUT_MS = 25000
 const PLAY_META_TIMEOUT_MS = 20000
+
+/** 监听客户端断开：返回 AbortSignal，路由结束调用 release 解除监听 */
+function createClientAbortScope(res) {
+  const controller = new AbortController()
+  const onClose = () => {
+    if (!controller.signal.aborted) controller.abort()
+  }
+  res.on('close', onClose)
+  return {
+    signal: controller.signal,
+    release() {
+      try { res.off?.('close', onClose) } catch {}
+    },
+  }
+}
+
+/**
+ * 给带取消能力的任务加超时：到点同时 abort 内层请求（音源槽位立刻释放），
+ * 客户端断开由 externalSignal 传入，也会一并取消内层。
+ */
+function withAbortableTimeout(run, ms, timeoutMessage, externalSignal) {
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, Math.max(1, Number(ms) || 1))
+  const onExternal = () => {
+    if (!controller.signal.aborted) controller.abort()
+  }
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort()
+    else externalSignal.addEventListener('abort', onExternal, { once: true })
+  }
+  return Promise.resolve()
+    .then(() => run(controller.signal))
+    .catch((e) => {
+      if (timedOut) throw new Error(timeoutMessage)
+      if (externalSignal?.aborted || isSourceAbortError(e)) {
+        const err = new Error('请求已取消')
+        err.code = 'CLIENT_ABORTED'
+        throw err
+      }
+      throw e
+    })
+    .finally(() => {
+      clearTimeout(timer)
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternal)
+    })
+}
 
 function readSettings() {
   const rows = getDB().prepare('SELECT key, value FROM settings').all()
@@ -382,7 +437,7 @@ function resolveVerifiedRadioStation({ station, lookupId, directUrl }) {
  * 解析为未签名的本站流路径（/api/play/local|proxy|…），供试听与 DLNA 共用。
  * @returns {Promise<{ rel: string, extra?: object }>}
  */
-export async function resolvePlayStreamRel(req) {
+export async function resolvePlayStreamRel(req, options = {}) {
   const body = req.body || {}
   const { songId, source, quality, sourceApiId, skipSourceIds, refresh } = body
   const podcastEpisodeId = String(body.podcastEpisodeId || body.episodeId || '').trim()
@@ -493,12 +548,25 @@ export async function resolvePlayStreamRel(req) {
   const type = quality || body.quality || 'original'
   const musicInfo = buildMusicInfo({ ...body, source, quality: type })
   const requestedSourceId = String(sourceApiId || '').trim()
+  const baseCacheKey = buildPlayUrlCacheKey(source, musicInfo.songId, type)
   const cacheKey = buildPlayUrlCacheKey(source, musicInfo.songId, type, requestedSourceId)
   // 指定 sourceApiId 与缓存一致（或未指定）时保留取链缓存；若显式切源且缓存归属为其它音源，视为未命中并重取
   let bypassCache = Boolean(refresh)
     || (Array.isArray(skipSourceIds) && skipSourceIds.length > 0)
   if (refresh) clearCachedPlayUrl(cacheKey)
   let cached = bypassCache ? null : getCachedPlayUrlEntry(cacheKey)
+  if (!bypassCache && requestedSourceId) {
+    // 显式指定音源：同时参考基础缓存键（无 @sourceApiId）；归属同一源直接复用，归属其它源则穿透重取
+    const baseCached = getCachedPlayUrlEntry(baseCacheKey)
+    if (baseCached) {
+      if ((baseCached.sourceId || '') === requestedSourceId) {
+        if (!cached) cached = baseCached
+      } else {
+        cached = null
+        bypassCache = true
+      }
+    }
+  }
   if (cached && requestedSourceId && cached.sourceId && cached.sourceId !== requestedSourceId) {
     cached = null
     bypassCache = true
@@ -515,9 +583,10 @@ export async function resolvePlayStreamRel(req) {
 
   const allowedSourceIds = getStoredActiveSourceIds(req.user?.id)
   const ttlMs = playUrlTtlForSource(source)
-  const fetched = await playUrlLimiter(() => getOrFetchPlayUrlEntry(cacheKey, async () => {
-    const result = await withTimeout(
-      requestSourceWithMeta(source, 'musicUrl', {
+  const clientSignal = options.signal || null
+  const fetched = await playUrlLimiter(() => getOrFetchPlayUrlEntry(cacheKey, async (fetchSignal) => {
+    const result = await withAbortableTimeout(
+      (signal) => requestSourceWithMeta(source, 'musicUrl', {
         type,
         quality: type,
         musicInfo,
@@ -527,9 +596,11 @@ export async function resolvePlayStreamRel(req) {
         skipSourceIds: skipSourceIds || [],
         allowedSourceIds,
         userId: req.user?.id,
+        signal,
       }),
       PLAY_URL_TIMEOUT_MS,
       '获取播放链接超时，请稍后重试',
+      fetchSignal,
     )
     const url = extractMusicUrl(result.data)
     if (!url) throw new Error('获取播放链接失败')
@@ -542,9 +613,20 @@ export async function resolvePlayStreamRel(req) {
       platform: source,
       sourceInfo,
     }
-  }, { bypassCache, ttlMs }))
+  }, { bypassCache, ttlMs, signal: clientSignal }))
 
   if (!fetched?.url) throw new Error('获取播放链接失败')
+  // 显式指定音源取链成功后，同时刷新基础缓存键，后续未指定音源的请求也能直接命中
+  if (requestedSourceId && cacheKey !== baseCacheKey) {
+    try {
+      setCachedPlayUrl(baseCacheKey, fetched.url, {
+        ...(fetched.sourceInfo ? { sourceInfo: fetched.sourceInfo } : {}),
+        sourceId: fetched.sourceId || requestedSourceId,
+        platform: source,
+        ttlMs,
+      })
+    } catch {}
+  }
 
   return await buildOnlinePlayDelivery(fetched.url, source, cacheKey, {
     ...(fetched.cached ? { cached: true } : {}),
@@ -724,8 +806,10 @@ export function buildPlayResolvedPayload(req, { rel = '', extra = {} } = {}) {
 }
 
 playRouter.post('/url', async (req, res) => {
+  const scope = createClientAbortScope(res)
   try {
-    const { rel, extra } = await resolvePlayStreamRel(req)
+    const { rel, extra } = await resolvePlayStreamRel(req, { signal: scope.signal })
+    scope.release()
     const extras = extra && typeof extra === 'object' ? { ...extra } : {}
     const signMaybe = (u) => {
       const s = String(u || '').trim()
@@ -746,6 +830,8 @@ playRouter.post('/url', async (req, res) => {
       void emitPluginEvent('play.resolved', buildPlayResolvedPayload(req, { rel, extra }))
     }
   } catch (e) {
+    scope.release()
+    if (e?.code === 'CLIENT_ABORTED') return
     const offer = buildSourceFallbackOffer(e)
     if (offer) {
       return res.status(409).json({
@@ -934,6 +1020,22 @@ function pipeLocalFile(res, filePath, { start = 0, end } = {}) {
 }
 
 async function localPlayHandler(req, res) {
+  const accessStart = Date.now()
+  // 本地直出访问日志：只在明显偏慢或失败时记录，便于区分「排队/首字节/传输」问题
+  res.on('finish', () => {
+    try {
+      const ms = Date.now() - accessStart
+      if (ms >= 2000 || res.statusCode >= 400) {
+        logRuntime('info', 'play', 'local-stream', {
+          ms,
+          status: res.statusCode,
+          method: req.method,
+          range: String(req.headers.range || '').slice(0, 60),
+          bytes: Number(res.getHeader('Content-Length')) || 0,
+        })
+      }
+    } catch {}
+  })
   try {
     const filePath = resolveStreamLocalFile(req)
     if (!filePath) {
@@ -994,20 +1096,27 @@ async function localPlayHandler(req, res) {
       }
     }
 
-    // FLAC：历史内嵌封面宽高为 0 / WebP 会导致 Chromium 无法 demux，播放前就地修复。
-    // 仅 GET 修复：客户端常并行 HEAD+GET，HEAD 上再修会双倍读盘甚至与 GET 抢写。
-    if (req.method !== 'HEAD' && ext === '.flac') {
-      try {
-        const fix = await ensureFlacCoverSafeForBrowser(exists)
-        if (fix?.repaired) {
-          logRuntime('info', 'play', 'flac-cover-repaired', {
-            filePath: exists,
-            reason: fix.reason,
-          })
-        }
-      } catch (e) {
-        logPlayError('local', req, e, { status: 0, filePath: exists, note: 'flac-cover-repair-skipped' })
-      }
+    // FLAC：历史内嵌封面宽高为 0 / WebP 会导致 Chromium 无法 demux，需要就地修复。
+    // 修复要读 1–4MB 头、必要时整文件重写——绝不能放在首字节之前同步等待，
+    // 否则蜂窝/高延迟下起播多等几秒；改为后台做，下次播放即生效。
+    if (req.method !== 'HEAD' && ext === '.flac' && !flacCoverRepairInFlight.has(exists)) {
+      flacCoverRepairInFlight.add(exists)
+      void Promise.resolve()
+        .then(() => ensureFlacCoverSafeForBrowser(exists))
+        .then((fix) => {
+          if (fix?.repaired) {
+            logRuntime('info', 'play', 'flac-cover-repaired', {
+              filePath: exists,
+              reason: fix.reason,
+            })
+          }
+        })
+        .catch((e) => {
+          logPlayError('local', req, e, { status: 0, filePath: exists, note: 'flac-cover-repair-skipped' })
+        })
+        .finally(() => {
+          flacCoverRepairInFlight.delete(exists)
+        })
     }
 
     const mime = AUDIO_MIME[ext] || 'application/octet-stream'
@@ -1863,6 +1972,7 @@ playRouter.head('/hls', playHlsHandler)
 
 // 核心补全：不检查 online* 插件能力（停用音源包后仍可拉歌词）
 playRouter.post('/lyric', async (req, res) => {
+  const scope = createClientAbortScope(res)
   try {
     const clientLyric = typeof req.body?.lyric === 'string' ? req.body.lyric : ''
     const clientYlyric = typeof req.body?.ylyric === 'string' ? req.body.ylyric : ''
@@ -1888,8 +1998,8 @@ playRouter.post('/lyric', async (req, res) => {
       return res.json({ ok: true, lyric: '', tlyric: '', rlyric: '', ylyric: '' })
     }
 
-    const result = await playMetaLimiter(() => withTimeout(
-      fetchTrackLyric({
+    const result = await playMetaLimiter(() => withAbortableTimeout(
+      (signal) => fetchTrackLyric({
         source: lookupSource,
         songId,
         musicInfo: { ...musicInfo, source: lookupSource || musicInfo.source },
@@ -1897,11 +2007,14 @@ playRouter.post('/lyric', async (req, res) => {
         useOtherSource: true,
         preferWords: Boolean(req.body?.preferWords),
         userId: req.user?.id,
+        signal,
       }),
       PLAY_META_TIMEOUT_MS,
       '获取歌词超时，请稍后重试',
+      scope.signal,
     ))
 
+    if (scope.signal.aborted) return
     if (result?.lyric || result?.ylyric) {
       return res.json({ ok: true, ...result })
     }
@@ -1910,12 +2023,16 @@ playRouter.post('/lyric', async (req, res) => {
     }
     res.json({ ok: true, lyric: '', tlyric: '', rlyric: '', ylyric: '' })
   } catch {
+    if (scope.signal.aborted) return
     res.json({ ok: true, lyric: '', tlyric: '', rlyric: '', ylyric: '' })
+  } finally {
+    scope.release()
   }
 })
 
 // 核心补全：不检查 online* 插件能力（停用音源包后仍可拉封面）
 playRouter.post('/cover', async (req, res) => {
+  const scope = createClientAbortScope(res)
   try {
     if (isUserSourceDisabled(req.user?.id)) {
       return res.json({ ok: true, url: '' })
@@ -1931,21 +2048,27 @@ playRouter.post('/cover', async (req, res) => {
       if (direct) return res.json({ ok: true, url: direct })
     }
 
-    const url = await playMetaLimiter(() => withTimeout(
-      fetchTrackCover({
+    const url = await playMetaLimiter(() => withAbortableTimeout(
+      (signal) => fetchTrackCover({
         source: lookupSource,
         musicInfo: { ...musicInfo, source: lookupSource || musicInfo.source },
         meta: { ...musicInfo, source: lookupSource },
         asBuffer: false,
         useOtherSource: true,
         userId: req.user?.id,
+        signal,
       }),
       PLAY_META_TIMEOUT_MS,
       '获取封面超时，请稍后重试',
+      scope.signal,
     ))
+    if (scope.signal.aborted) return
     res.json({ ok: true, url: url || '' })
   } catch {
+    if (scope.signal.aborted) return
     res.json({ ok: true, url: '' })
+  } finally {
+    scope.release()
   }
 })
 
@@ -1970,7 +2093,7 @@ playRouter.get('/cover-img', async (req, res) => {
       res.setHeader('X-Cover-Cache', 'HIT')
       return res.send(cached.buffer)
     }
-    const buf = await playMetaLimiter(() => withTimeout(
+    const buf = await coverFetchLimiter(() => withTimeout(
       fetchPicBuffer(safeUrl, { size, deadlineMs: 12000 }),
       15000,
       '获取封面超时，请稍后重试',

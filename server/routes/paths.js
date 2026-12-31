@@ -21,6 +21,7 @@ import fs from 'fs'
 import { countCachedTracks } from '../utils/libraryCache.js'
 
 import { requireAdmin } from '../middleware/auth.js'
+import { getConfigNestingReport, cleanupConfigNesting } from '../utils/configSelfHeal.js'
 
 export const pathsRouter = Router()
 
@@ -182,6 +183,25 @@ pathsRouter.delete('/', (req, res) => {
     res.json({ ok: true, data, musicPaths: info.musicPaths, ...info })
   } catch (e) {
     res.status(400).json({ error: e.message })
+  }
+})
+
+/** 存储整理：检测配置目录里历史遗留的递归嵌套副本（config/config/...） */
+pathsRouter.get('/storage-health', requireAdmin, (req, res) => {
+  try {
+    res.json({ ok: true, data: getConfigNestingReport() })
+  } catch (e) {
+    res.status(500).json({ error: e?.message || '检测失败' })
+  }
+})
+
+/** 清理配置目录冗余副本（只删 `<CONFIG_PATH>/config`，保留顶层真实配置） */
+pathsRouter.post('/storage-cleanup', requireAdmin, async (req, res) => {
+  try {
+    const data = await cleanupConfigNesting({ reason: 'manual' })
+    res.json({ ok: true, data })
+  } catch (e) {
+    res.status(500).json({ error: e?.message || '清理失败' })
   }
 })
 

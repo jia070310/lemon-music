@@ -1049,19 +1049,49 @@ function filterHealthyCandidates(candidates, action, platform, { preferredOnly =
   return usable
 }
 
-function acquireSourceSlot() {
+function makeSourceAbortError() {
+  const err = new Error('请求已取消')
+  err.code = 'SOURCE_ABORTED'
+  return err
+}
+
+export function isSourceAbortError(err) {
+  return Boolean(err && (err.code === 'SOURCE_ABORTED' || err.name === 'AbortError'))
+}
+
+function acquireSourceSlot(signal) {
+  if (signal?.aborted) return Promise.reject(makeSourceAbortError())
   if (sourceActiveRequests < MAX_SOURCE_CONCURRENCY) {
     sourceActiveRequests++
     return Promise.resolve()
   }
-  return new Promise((resolve) => { sourceWaitQueue.push(resolve) })
-    .then(() => { sourceActiveRequests++ })
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, signal, onAbort: null }
+    if (signal) {
+      waiter.onAbort = () => {
+        const idx = sourceWaitQueue.indexOf(waiter)
+        if (idx >= 0) sourceWaitQueue.splice(idx, 1)
+        reject(makeSourceAbortError())
+      }
+      signal.addEventListener('abort', waiter.onAbort, { once: true })
+    }
+    sourceWaitQueue.push(waiter)
+  }).then(() => { sourceActiveRequests++ })
 }
 
 function releaseSourceSlot() {
   sourceActiveRequests = Math.max(0, sourceActiveRequests - 1)
-  const next = sourceWaitQueue.shift()
-  if (next) next()
+  // 唤醒下一个仍在等待的请求；已取消的等待者直接跳过，避免槽位空转
+  while (sourceWaitQueue.length) {
+    const next = sourceWaitQueue.shift()
+    if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort)
+    if (next.signal?.aborted) {
+      next.reject(makeSourceAbortError())
+      continue
+    }
+    next.resolve()
+    return
+  }
 }
 
 function handlerCallbackError(err) {
@@ -1078,21 +1108,33 @@ function isImmediateHandlerValue(result) {
   return typeof result === 'string' || typeof result === 'object'
 }
 
-function invokeHandler(entry, payload) {
+function invokeHandler(entry, payload, { signal } = {}) {
+  if (signal?.aborted) return Promise.reject(makeSourceAbortError())
   const aborts = []
   const action = payload?.action || ''
   const platform = payload?.source || ''
   const timeoutMs = handlerTimeoutMs(action)
   const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
-  return acquireSourceSlot()
+  return acquireSourceSlot(signal)
     .then(() => runWithSourceAborts(aborts, () => new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(makeSourceAbortError())
+        return
+      }
       let settled = false
+      const abortLocal = () => {
+        for (const fn of aborts) {
+          try { fn() } catch {}
+        }
+      }
       const finish = (err, data) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        if (signal) signal.removeEventListener('abort', onAbort)
         if (err) {
           abortTrackedSourceRequests()
+          abortLocal()
           if (isTimeoutLikeError(err)) noteHandlerTimeout(entry.id, action, platform)
           reject(err instanceof Error ? err : new Error(String(err)))
         } else {
@@ -1100,10 +1142,15 @@ function invokeHandler(entry, payload) {
           resolve(data)
         }
       }
+      // 客户端切歌/断开：立刻终止 handler 内出站请求并释放槽位；不计为音源故障/超时
+      const onAbort = () => {
+        finish(makeSourceAbortError())
+      }
       const timer = setTimeout(
         () => finish(new Error(`请求超时(${timeoutSec}s)`)),
         timeoutMs,
       )
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
       const callback = (err, data) => {
         const normalized = handlerCallbackError(err)
         if (normalized) finish(normalized)
@@ -1122,10 +1169,10 @@ function invokeHandler(entry, payload) {
       } catch (e) {
         finish(e)
       }
-    })))
+    }))
     .finally(() => {
       releaseSourceSlot()
-    })
+    }))
 }
 
 const sourceNameCache = new Map()
@@ -1219,7 +1266,9 @@ export async function requestSourceWithMeta(source, action, info, options = {}) 
     ? options.allowedSourceIds.map(String).filter(Boolean)
     : null
   const userId = options.userId || null
+  const signal = options.signal || null
 
+  if (signal?.aborted) throw makeSourceAbortError()
   if (!hasActiveSource(allowedSourceIds)) throw new Error('没有激活的音源')
 
   const fallbackMode = options.fallbackMode === 'ask' ? 'ask' : 'auto'
@@ -1266,7 +1315,7 @@ export async function requestSourceWithMeta(source, action, info, options = {}) 
   const budgetDeadline = Date.now() + budgetMs
 
   const runOne = async (entry) => {
-    const data = await invokeHandler(entry, { source, action, info })
+    const data = await invokeHandler(entry, { source, action, info }, { signal })
     if (action === 'musicUrl') assertMusicUrl(data)
     if (action === 'musicUrl') noteLiveMusicUrlOutcome(entry.id, source, null)
     const switched = fallbackMode === 'auto' && entry.id !== primaryId
@@ -1281,6 +1330,7 @@ export async function requestSourceWithMeta(source, action, info, options = {}) 
   }
 
   const logFail = (entry, e) => {
+    if (isSourceAbortError(e)) return
     const msg = String(e?.message || e || '')
     const label = getSourceEntryName(entry.id)
     const tag = label && label !== entry.id ? `${label}(${entry.id})` : entry.id
@@ -1297,6 +1347,7 @@ export async function requestSourceWithMeta(source, action, info, options = {}) 
   const tryList = fallbackMode === 'ask' ? candidates.slice(0, 1) : candidates
 
   for (const entry of tryList) {
+    if (signal?.aborted) throw makeSourceAbortError()
     if (budgetDeadline - Date.now() <= 400) {
       lastErr = lastErr || new Error(`音源总耗时超限(${Math.round(budgetMs / 1000)}s)，已停止继续回退`)
       break
@@ -1304,6 +1355,8 @@ export async function requestSourceWithMeta(source, action, info, options = {}) 
     try {
       return await runOne(entry)
     } catch (e) {
+      // 调用方取消：直接结束，不换源、不记故障、不触发熔断
+      if (isSourceAbortError(e)) throw e
       lastErr = e
       logFail(entry, e)
       if (action === 'musicUrl') noteLiveMusicUrlOutcome(entry.id, source, e)

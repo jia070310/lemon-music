@@ -182,28 +182,49 @@ function normalizeFetchedResult(result) {
   return null
 }
 
+function makeCacheAbortError() {
+  const err = new Error('请求已取消')
+  err.code = 'SOURCE_ABORTED'
+  return err
+}
+
 /**
  * 合并同一首歌的并发取链请求并返回完整缓存条目（含 sourceInfo）。
  * @param {string} key
- * @param {() => Promise<string | { url: string, ttlMs?: number, sourceId?: string, platform?: string, sourceInfo?: CachedSourceInfo|null }>} fetcher 应返回原始 CDN 直链或含元数据对象
- * @param {{ bypassCache?: boolean, ttlMs?: number }} [opts]
+ * @param {(signal?: AbortSignal) => Promise<string | { url: string, ttlMs?: number, sourceId?: string, platform?: string, sourceInfo?: CachedSourceInfo|null }>} fetcher 应返回原始 CDN 直链或含元数据对象
+ * @param {{ bypassCache?: boolean, ttlMs?: number, signal?: AbortSignal }} [opts]
  */
-export async function getOrFetchPlayUrlEntry(key, fetcher, { bypassCache = false, ttlMs } = {}) {
+export async function getOrFetchPlayUrlEntry(key, fetcher, { bypassCache = false, ttlMs, signal } = {}) {
+  if (signal?.aborted) throw makeCacheAbortError()
   if (!bypassCache) {
     const cached = getCachedPlayUrlEntry(key)
     if (cached) return { ...cached, cached: true }
 
     const pending = inflightFetches.get(key)
     if (pending) {
-      const shared = await pending
-      return shared ? { ...cloneEntry(shared), cached: false } : null
+      if (!signal) {
+        const shared = await pending
+        return shared ? { ...cloneEntry(shared), cached: false } : null
+      }
+      // 加入他人已发起的共享取链：我方断开仅停止等待，不打断其他等待者
+      let onAbort = null
+      try {
+        const aborted = new Promise((_, reject) => {
+          onAbort = () => reject(makeCacheAbortError())
+          signal.addEventListener('abort', onAbort, { once: true })
+        })
+        const shared = await Promise.race([pending, aborted])
+        return shared ? { ...cloneEntry(shared), cached: false } : null
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort)
+      }
     }
   }
 
   const fallbackTtlMs = Number(ttlMs) > 0 ? Number(ttlMs) : PLAY_URL_TTL_MS
   const startEpoch = getKeyEpoch(key)
   const promise = Promise.resolve()
-    .then(fetcher)
+    .then(() => fetcher(signal))
     .then((raw) => {
       const normalized = normalizeFetchedResult(raw)
       if (!normalized?.url) return null
