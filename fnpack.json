@@ -36,23 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.33": {
-          "changelog": "本版重点；修复 FPK 启用失败：`shared/pinyinInitial.js` 等未打进包，进程报 `ERR_MODULE_NOT_FOUND`；已并入 `server/shared` 随服务端打包；承接 v1.2.32：搜歌稳定性、插件更新提示、箭头深链修复；安装包",
-          "updated_at": "2026-12-10T19:29:23+08:00",
-          "os_min_version": "1.1.3100",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.33/lemon-music-1.2.33-x86.fpk",
-              "sha256": "d0329a0d515deb52e74266273fa1f4e6111cb8fe6213b2b91336a71d56fa480f",
-              "size": 7229586
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.33/lemon-music-1.2.33-arm.fpk",
-              "sha256": "3ab457454a7b510ebfad6635d3032612f55b88665368a802c02740df84d38275",
-              "size": 7229592
-            }
-          }
-        },
         "1.2.34": {
           "changelog": "本版重点；Subsonic 服务根地址按当前接入环境生成（公网/域名打开即显示公网，局域网即局域网）；OpenSubsonic API Key / 连接密码鉴权与 Bearer 注入更稳；发现页歌手、专辑可点；在线艺人进入本地艺人页并填充网络歌曲/专辑；专辑「0首」隐藏；去掉设置页箭头一键深链（飞牛 App 内无法可靠唤起）；仍可手动复制连接信息到第三方客户端；音源管理顶部排版整理：模式与全员默认合并、切换/监测分区更清晰",
           "updated_at": "2026-12-11T23:31:21+08:00",
@@ -237,6 +220,23 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43-6/lemon-music-1.2.43-6-arm.fpk",
               "sha256": "8b100d320059ecfd940e34e033d2c7819f969ccb49a5bb6f6c2b4241e0cf29f9",
               "size": 7642383
+            }
+          }
+        },
+        "1.2.43-7": {
+          "changelog": "1.2.43 系列热更版：修复部分设备（尤其是 ARM 设备）升级/安装后一直卡在「启用中 / 安装中」的问题。；本版重点；修复：卡「启用中 / 安装中」不动（根因：目录路径被误解析成 `[object Object]`）；飞牛部分版本传给脚本的「访问权限目录」是嵌套对象结构，旧解析逻辑把对象 `String()` 成 `[object Object]` 并当成目录保存进 `paths.conf`。；这个非法相对路径进入 TrimACL 授权函数后，父目录爬升循环 `dirname(\"[object Object]\")` 恒为 `.`，形成死循环并反复调用 `trimacl`，使安装/升级/启用脚本永不返回 → 应用中心一直显示「启用中 / 安装中」。；修复内容：",
+          "updated_at": "2026-12-31T23:40:55+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43-7/lemon-music-1.2.43-7-x86.fpk",
+              "sha256": "502ef9cbcf6772ee52a1875b43d3005aa4d56543191da51ede270b18ceff5f0e",
+              "size": 7643087
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43-7/lemon-music-1.2.43-7-arm.fpk",
+              "sha256": "a436ec4ab85bb3a5f9c3da3fbc95e98fe60222dbbe3a89ad31942d4ab478a461",
+              "size": 7643195
             }
           }
         }
