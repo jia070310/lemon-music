@@ -314,7 +314,7 @@ npm run fpk:build
 
 ## 文档与版本
 
-- 产品介绍站（中英双语）：[在线浏览](https://jia070310.github.io/lemon-muisc/) · 源码 [website/](website/)（本地：`npx serve website`）
+- 产品介绍站（中英双语）：[在线浏览](https://jia070310.github.io/lemon-music/) · 源码 [website/](website/)（本地：`npx serve website`）
 - Docker：[docs/docker.md](docs/docker.md) · 开放 API：[docs/open-api.md](docs/open-api.md) · Subsonic / 播客 / 箭头接口：[docs/subsonic.md](docs/subsonic.md) · 网络电台：[docs/radio.md](docs/radio.md)
 - 插件：[规范](docs/plugin-spec.md) · [教程](docs/plugin-tutorial.md) · [示例](docs/plugin-examples/)
 
