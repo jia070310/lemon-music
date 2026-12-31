@@ -2,7 +2,7 @@
 
 需要已安装 Docker。**不用克隆源码、不用 `--build`**，拉官方镜像即可。
 
-镜像：`ghcr.io/jia070310/lemon-muisc:latest`  
+镜像：`ghcr.io/jia070310/lemon-music:latest`  
 端口：`7983`  
 首次登录：`admin123` / `admin123`（登录后立刻改密）
 
@@ -23,7 +23,7 @@
 ```yaml
 services:
   lemon-music: # 服务名，一般不用改
-    image: ghcr.io/jia070310/lemon-muisc:latest # 镜像；国内可改 ghcr.1ms.run/jia070310/lemon-muisc:latest
+    image: ghcr.io/jia070310/lemon-music:latest # 镜像；国内可改 ghcr.1ms.run/jia070310/lemon-music:latest
     container_name: lemon-music # 容器名
     ports:
       - "7983:7983" # 宿主机端口:容器端口，改左边即可
@@ -63,7 +63,7 @@ docker compose up -d
 ```bash
 mkdir -p data/music data/downloads data/config
 
-docker pull ghcr.io/jia070310/lemon-muisc:latest
+docker pull ghcr.io/jia070310/lemon-music:latest
 
 docker run -d --name lemon-music --restart unless-stopped \
   -p 7983:7983 \
@@ -73,13 +73,13 @@ docker run -d --name lemon-music --restart unless-stopped \
   -v "$PWD/data/music:/music" \
   -v "$PWD/data/downloads:/downloads" \
   -v "$PWD/data/config:/config" \
-  ghcr.io/jia070310/lemon-muisc:latest
+  ghcr.io/jia070310/lemon-music:latest
 ```
 
 更新：
 
 ```bash
-docker pull ghcr.io/jia070310/lemon-muisc:latest
+docker pull ghcr.io/jia070310/lemon-music:latest
 docker rm -f lemon-music
 # 再执行上面同一条 docker run（数据在 data/ 里，不会丢）
 ```
@@ -88,7 +88,7 @@ docker rm -f lemon-music
 
 ## 方式三：国内源拉取（GHCR 慢或失败时）
 
-官方地址是 `ghcr.io/jia070310/lemon-muisc`。国内访问 GitHub Container Registry 经常超时，可把 `ghcr.io` 换成加速域名，**镜像名和 tag 不变**。
+官方地址是 `ghcr.io/jia070310/lemon-music`。国内访问 GitHub Container Registry 经常超时，可把 `ghcr.io` 换成加速域名，**镜像名和 tag 不变**。
 
 下面以 `ghcr.1ms.run` 为例（第三方加速，非本项目运维；失效时换其它 GHCR 加速站即可，写法相同）。
 
@@ -99,7 +99,7 @@ docker rm -f lemon-music
 ```yaml
 services:
   lemon-music: # 服务名，一般不用改
-    image: ghcr.1ms.run/jia070310/lemon-muisc:latest # 国内加速镜像；加速站失效可换其它 GHCR 镜像站
+    image: ghcr.1ms.run/jia070310/lemon-music:latest # 国内加速镜像；加速站失效可换其它 GHCR 镜像站
     container_name: lemon-music # 容器名
     ports:
       - "7983:7983" # 宿主机端口:容器端口，改左边即可
@@ -126,15 +126,15 @@ docker compose up -d
 若 YAML 里还是 `ghcr.io/...`，先从国内源拉下来，打成官方名，再 `up`：
 
 ```bash
-docker pull ghcr.1ms.run/jia070310/lemon-muisc:latest
-docker tag ghcr.1ms.run/jia070310/lemon-muisc:latest ghcr.io/jia070310/lemon-muisc:latest
+docker pull ghcr.1ms.run/jia070310/lemon-music:latest
+docker tag ghcr.1ms.run/jia070310/lemon-music:latest ghcr.io/jia070310/lemon-music:latest
 docker compose up -d
 ```
 
 ### docker run
 
 ```bash
-docker pull ghcr.1ms.run/jia070310/lemon-muisc:latest
+docker pull ghcr.1ms.run/jia070310/lemon-music:latest
 
 docker run -d --name lemon-music --restart unless-stopped \
   -p 7983:7983 \
@@ -144,12 +144,12 @@ docker run -d --name lemon-music --restart unless-stopped \
   -v "$PWD/data/music:/music" \
   -v "$PWD/data/downloads:/downloads" \
   -v "$PWD/data/config:/config" \
-  ghcr.1ms.run/jia070310/lemon-muisc:latest
+  ghcr.1ms.run/jia070310/lemon-music:latest
 ```
 
-更新：再执行一次 `docker pull ghcr.1ms.run/jia070310/lemon-muisc:latest`，然后 `docker compose up -d` 或删掉旧容器后重新 `docker run`。
+更新：再执行一次 `docker pull ghcr.1ms.run/jia070310/lemon-music:latest`，然后 `docker compose up -d` 或删掉旧容器后重新 `docker run`。
 
-加速站挂了时，把 `ghcr.1ms.run` 换成你能用的其它 GHCR 镜像站，路径仍是 `/jia070310/lemon-muisc:latest`。
+加速站挂了时，把 `ghcr.1ms.run` 换成你能用的其它 GHCR 镜像站，路径仍是 `/jia070310/lemon-music:latest`。
 
 ---
 
@@ -210,14 +210,14 @@ mkdir -p /www/wwwroot/lemon-music/{config,music,downloads}
 官方源：
 
 ```bash
-docker pull ghcr.io/jia070310/lemon-muisc:latest
+docker pull ghcr.io/jia070310/lemon-music:latest
 ```
 
 国内拉不动 `ghcr.io` 时（示例加速站，失效可换其它 GHCR 加速）：
 
 ```bash
-docker pull ghcr.1ms.run/jia070310/lemon-muisc:latest
-docker tag ghcr.1ms.run/jia070310/lemon-muisc:latest ghcr.io/jia070310/lemon-muisc:latest
+docker pull ghcr.1ms.run/jia070310/lemon-music:latest
+docker tag ghcr.1ms.run/jia070310/lemon-music:latest ghcr.io/jia070310/lemon-music:latest
 ```
 
 指定版本把 `latest` 换成如 `1.2.17.19`。
@@ -237,14 +237,14 @@ docker run -d --name lemon-music --restart unless-stopped \
   -v /www/wwwroot/lemon-music/config:/config \
   -v /www/wwwroot/lemon-music/music:/music \
   -v /www/wwwroot/lemon-music/downloads:/downloads \
-  ghcr.io/jia070310/lemon-muisc:latest
+  ghcr.io/jia070310/lemon-music:latest
 ```
 
-若上一步只用了加速镜像且未 `docker tag`，把最后一行改成 `ghcr.1ms.run/jia070310/lemon-muisc:latest`。
+若上一步只用了加速镜像且未 `docker tag`，把最后一行改成 `ghcr.1ms.run/jia070310/lemon-music:latest`。
 
 面板里手动创建时对照：
 
-- 镜像：刚拉下来的 `ghcr.io/jia070310/lemon-muisc:latest`（或加速名）
+- 镜像：刚拉下来的 `ghcr.io/jia070310/lemon-music:latest`（或加速名）
 - 端口：`7983` → `7983`
 - 环境变量：`PORT=7983`、`DOWNLOAD_PATH=/downloads`、`CONFIG_PATH=/config`
 - 目录挂载：上表三行
@@ -257,8 +257,8 @@ docker run -d --name lemon-music --restart unless-stopped \
 更新镜像（数据在三个挂载目录里，不会丢）：
 
 ```bash
-docker pull ghcr.io/jia070310/lemon-muisc:latest
-# 国内可改为：docker pull ghcr.1ms.run/jia070310/lemon-muisc:latest && docker tag …
+docker pull ghcr.io/jia070310/lemon-music:latest
+# 国内可改为：docker pull ghcr.1ms.run/jia070310/lemon-music:latest && docker tag …
 docker rm -f lemon-music
 # 再执行上面同一条 docker run
 ```

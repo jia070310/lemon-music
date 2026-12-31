@@ -222,7 +222,7 @@ npm start
 ```yaml
 services:
   lemon-music:
-    image: ghcr.io/jia070310/lemon-muisc:latest # 国内可改 ghcr.1ms.run/jia070310/lemon-muisc:latest
+    image: ghcr.io/jia070310/lemon-music:latest # 国内可改 ghcr.1ms.run/jia070310/lemon-music:latest
     container_name: lemon-music
     ports:
       - "7983:7983"
@@ -240,14 +240,14 @@ services:
 或：
 
 ```bash
-docker pull ghcr.io/jia070310/lemon-muisc:latest
+docker pull ghcr.io/jia070310/lemon-music:latest
 docker run -d --name lemon-music --restart unless-stopped -p 7983:7983 \
   -e PORT=7983 -e DOWNLOAD_PATH=/downloads -e CONFIG_PATH=/config \
   -v "$PWD/data/music:/music" -v "$PWD/data/downloads:/downloads" -v "$PWD/data/config:/config" \
-  ghcr.io/jia070310/lemon-muisc:latest
+  ghcr.io/jia070310/lemon-music:latest
 ```
 
-国内拉不动 `ghcr.io` 时，把 `image` 换成 `ghcr.1ms.run/jia070310/lemon-muisc:latest`（步骤见 [docs/docker.md](docs/docker.md)「国内源拉取」）。
+国内拉不动 `ghcr.io` 时，把 `image` 换成 `ghcr.1ms.run/jia070310/lemon-music:latest`（步骤见 [docs/docker.md](docs/docker.md)「国内源拉取」）。
 
 **宝塔面板**：镜像在 ghcr.io，请用「命令拉取」；默认目录 `/www/wwwroot/lemon-music/{config,music,downloads}`。步骤见 [docs/docker.md](docs/docker.md)「方式四：宝塔面板 Docker」。
 

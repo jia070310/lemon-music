@@ -5,4 +5,4 @@
 services:
   lemon-music:
     build: .
-    image: ghcr.io/jia070310/lemon-muisc:latest
+    image: ghcr.io/jia070310/lemon-music:latest
