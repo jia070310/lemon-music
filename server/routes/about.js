@@ -9,8 +9,10 @@ import { compareVersion, getAppVersion } from '../utils/version.js'
 import { getAppLogInfo, readLogTail } from '../utils/appPaths.js'
 import { peekFpkUpdateDir, getFpkUpdateDir, getInAppInstallStagingDir } from '../utils/fpkUpdatePath.js'
 import {
+  buildDaemonAccessError,
   detectHostArch,
   getBootId,
+  getDaemonAccess,
   installFpkInApp,
   isFnOSHost,
   isInAppUpdateAllowed,
@@ -696,7 +698,19 @@ aboutRouter.get('/', async (_req, res) => {
     /* 用同步回落 */
   }
 
-  const canAutoUpdate = UPDATE_CHECK_ENABLED && isFnOSHost() && isInAppUpdateAllowed()
+  const fnosHost = isFnOSHost()
+  const daemonAccess = fnosHost ? getDaemonAccess() : { ok: false, reason: 'no-socket', socketPath: '' }
+  const canAutoUpdate = UPDATE_CHECK_ENABLED && fnosHost && isInAppUpdateAllowed() && daemonAccess.ok
+  let autoUpdateDisabledReason = ''
+  if (!UPDATE_CHECK_ENABLED) {
+    autoUpdateDisabledReason = '版本检测与应用内更新已关闭。'
+  } else if (!fnosHost) {
+    autoUpdateDisabledReason = '当前环境不支持应用内静默安装（仅飞牛 fnOS 官方签名原生应用可用）；可先保存安装包，再到应用中心手动安装。'
+  } else if (!isInAppUpdateAllowed()) {
+    autoUpdateDisabledReason = '已通过环境变量关闭应用内静默安装；可先保存安装包到「应用中心 → 手动安装」，或去掉 LEMON_ALLOW_INAPP_UPDATE=0。'
+  } else if (!daemonAccess.ok) {
+    autoUpdateDisabledReason = buildDaemonAccessError(daemonAccess)
+  }
 
   res.json({
     name: 'Lemon Music',
@@ -722,13 +736,7 @@ aboutRouter.get('/', async (_req, res) => {
     fpkUpdateDir,
     hostArch: detectHostArch(),
     canAutoUpdate,
-    autoUpdateDisabledReason: !UPDATE_CHECK_ENABLED
-      ? '版本检测与应用内更新已关闭。'
-      : (!isFnOSHost()
-        ? '当前环境不支持应用内静默安装（仅飞牛 fnOS 官方签名原生应用可用）；可先保存安装包，再到应用中心手动安装。'
-        : (isInAppUpdateAllowed()
-          ? ''
-          : '已通过环境变量关闭应用内静默安装；可先保存安装包到「应用中心 → 手动安装」，或去掉 LEMON_ALLOW_INAPP_UPDATE=0。')),
+    autoUpdateDisabledReason,
     lastAutoUpdate: UPDATE_CHECK_ENABLED ? readAutoUpdateState() : null,
     installHints: UPDATE_CHECK_ENABLED && latestVersion ? buildInstallHints(latestVersion, fpkAssets) : null,
     publishedAt,
@@ -898,6 +906,10 @@ aboutRouter.post('/install-update', requireAdmin, async (req, res) => {
       return res.status(400).json({
         error: '应用内静默升级已关闭（LEMON_ALLOW_INAPP_UPDATE=0）。可去掉该环境变量后重试。',
       })
+    }
+    const daemonAccess = getDaemonAccess()
+    if (!daemonAccess.ok) {
+      return res.status(400).json({ error: buildDaemonAccessError(daemonAccess) })
     }
     const arch = detectHostArch()
     if (arch === 'other') return res.status(400).json({ error: '无法识别当前系统架构' })

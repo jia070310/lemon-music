@@ -60,6 +60,33 @@ export function isFnOSHost() {
 }
 
 /**
+ * 检测当前进程是否有权连接应用中心升级通道。
+ * 飞牛把 socket 设为 root:root 0660 + ACL（仅 OfficialAppUsers 组可读写）；
+ * 第三方应用用户不在该组时 connect 会报 EACCES，此时应回退到手动安装。
+ */
+export function getDaemonAccess() {
+  const socketPath = resolveDaemonSocket()
+  if (!socketPath) return { ok: false, reason: 'no-socket', socketPath: '' }
+  try {
+    fs.accessSync(socketPath, fs.constants.W_OK)
+    return { ok: true, reason: '', socketPath }
+  } catch (e) {
+    const code = String(e?.code || '')
+    if (code === 'EACCES' || code === 'EPERM') {
+      return { ok: false, reason: 'eacces', code, socketPath }
+    }
+    return { ok: false, reason: 'unavailable', code, socketPath }
+  }
+}
+
+export function buildDaemonAccessError(access) {
+  if (access?.reason === 'eacces') {
+    return '飞牛未允许本应用访问应用中心升级通道（权限不足，connect EACCES）。请改用「加速保存」下载安装包，再到飞牛应用中心手动安装；如需启用应用内静默更新，需管理员将应用用户加入 OfficialAppUsers 组后重启应用。'
+  }
+  return '飞牛应用中心升级通道暂时不可用。请改用「加速保存」下载安装包，再到飞牛应用中心手动安装。'
+}
+
+/**
  * 应用内静默升级开关。
  * 默认开启；仅当显式设为 0/false/off/no 时关闭。
  */
@@ -238,7 +265,16 @@ function rpcCall(route, body, timeoutMs = RPC_TIMEOUT_MS) {
       req.destroy()
       finish(new Error(`应用中心响应超时（${route}）`))
     })
-    req.on('error', (err) => finish(err))
+    req.on('error', (err) => {
+      const code = String(err?.code || '')
+      if (code === 'EACCES' || code === 'EPERM') {
+        const friendly = new Error(buildDaemonAccessError({ reason: 'eacces', code, socketPath }))
+        friendly.code = code
+        finish(friendly)
+        return
+      }
+      finish(err)
+    })
     req.write(payload)
     req.end()
   })
@@ -552,6 +588,9 @@ export async function installFpkInApp({ fpkPath, version, onStep }) {
   const report = (step) => {
     try { onStep?.(step) } catch {}
   }
+
+  const access = getDaemonAccess()
+  if (!access.ok) throw new Error(buildDaemonAccessError(access))
 
   report('正在暂存安装包…')
   const staged = await stagePackage(fpkPath)

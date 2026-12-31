@@ -82,6 +82,25 @@
               </div>
             </div>
             <p v-if="autoUpdateError" class="fpk-error">{{ autoUpdateError }}</p>
+            <template v-if="autoUpdateError && fpkAssets.length">
+              <div class="fpk-actions fpk-actions-fallback">
+                <template v-for="asset in fpkAssets" :key="`fb-${asset.name}`">
+                  <button
+                    type="button"
+                    class="btn-primary btn-sm fpk-btn fpk-btn-strong"
+                    :disabled="!!fpkDownloading[asset.name]"
+                    title="静默安装不可用时：加速保存到下载目录，再到应用中心手动安装"
+                    @click="downloadFpkToNas(asset, true)"
+                  >
+                    {{ fpkDownloading[asset.name] === 'mirror' ? '加速保存中…' : `${asset.label} 加速保存` }}
+                    <span v-if="asset.sizeLabel && !fpkDownloading[asset.name]" class="fpk-size">{{ asset.sizeLabel }}</span>
+                  </button>
+                </template>
+              </div>
+              <p class="fpk-mirror-hint">
+                静默安装失败，可先「加速保存」安装包到「下载目录/柠檬音乐更新」，再到飞牛应用中心「手动安装」。
+              </p>
+            </template>
           </div>
           <template v-else>
             <p class="update-install-line auto-unavailable">
