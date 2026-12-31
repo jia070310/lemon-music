@@ -36,23 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.34": {
-          "changelog": "本版重点；Subsonic 服务根地址按当前接入环境生成（公网/域名打开即显示公网，局域网即局域网）；OpenSubsonic API Key / 连接密码鉴权与 Bearer 注入更稳；发现页歌手、专辑可点；在线艺人进入本地艺人页并填充网络歌曲/专辑；专辑「0首」隐藏；去掉设置页箭头一键深链（飞牛 App 内无法可靠唤起）；仍可手动复制连接信息到第三方客户端；音源管理顶部排版整理：模式与全员默认合并、切换/监测分区更清晰",
-          "updated_at": "2026-12-11T23:31:21+08:00",
-          "os_min_version": "1.1.3100",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.34/lemon-music-1.2.34-x86.fpk",
-              "sha256": "bf1d4a644be666351c491d4ce8404eeded48c3931c79a3608b7868112b24efa4",
-              "size": 7231046
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.34/lemon-music-1.2.34-arm.fpk",
-              "sha256": "e230a60fe6a7ad054b63dca6273eabf517b8c44eab0925a75320b4899145def7",
-              "size": 7231044
-            }
-          }
-        },
         "1.2.35": {
           "changelog": "本版重点；修复手机黑屏/锁屏连播：不再提前掐尾切歌，取链前保留当前音频以免丢掉自动播放权限；会话短暂失效时不再清空播放队列与插件路由，避免回前台回到首页、播放栏无曲；普通「播放全部」不再误开漫游已播清理；仅漫游入口在真正开播成功后移除已播曲；插件商店访问权限下拉改为统一 AppSelect 样式；安装包",
           "updated_at": "2026-12-15T01:14:23+08:00",
@@ -237,6 +220,23 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43-7/lemon-music-1.2.43-7-arm.fpk",
               "sha256": "a436ec4ab85bb3a5f9c3da3fbc95e98fe60222dbbe3a89ad31942d4ab478a461",
               "size": 7643195
+            }
+          }
+        },
+        "1.2.43-8": {
+          "changelog": "1.2.43 系列修复版：解决应用内静默更新在飞牛应用中心通道无权限时报错 `connect EACCES /var/run/com.trim.app.center.sock` 的问题。；修复内容；**应用内静默更新权限检测**：启动与打开关于页时先检测飞牛应用中心 socket 是否可写；当前应用用户不在 `OfficialAppUsers` 组、无权限连接时，不再显示「应用内静默更新」按钮并尝试升级，而是直接给出原因并展示「加速保存安装包 → 应用中心手动安装」的回退入口。；**更友好的错误提示**：若升级过程中遇到 `EACCES`/`EPERM`，不再原样抛出 Node 原始错误 `connect EACCES ...`，而是提示改用「加速保存」并说明需要管理员将应用用户加入 `OfficialAppUsers` 组。；**失败后可立即回退**：静默安装失败时，关于页更新卡片自动补上各架构安装包的「加速保存」按钮，无需刷新页面即可继续手动安装。；说明",
+          "updated_at": "2027-01-01T00:04:42+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43-8/lemon-music-1.2.43-8-x86.fpk",
+              "sha256": "330dcfe3dc489f59faff0bf4ec66e8f00425e48889d4d3441250478b756c9032",
+              "size": 7642803
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.43-8/lemon-music-1.2.43-8-arm.fpk",
+              "sha256": "a58ac131fddbdfc006ca6a40adeefbf2a005035a95d546a44584b61dd36cc1a2",
+              "size": 7642801
             }
           }
         }
