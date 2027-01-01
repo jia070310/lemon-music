@@ -18,13 +18,12 @@
       <div class="hero-actions">
         <button
           v-if="updateCheckEnabled"
-          class="btn-sm"
-          :class="info?.updateAvailable ? 'btn-primary' : 'btn-ghost'"
+          class="btn-sm btn-ghost"
           type="button"
-          :disabled="loading || autoUpdateBusy"
-          @click="onUpdateEntry"
+          :disabled="loading"
+          @click="loadInfo"
         >
-          {{ headerActionLabel }}
+          {{ loading ? '检测中…' : '检测更新' }}
         </button>
         <a :href="info?.repoUrl || REPO_URL" target="_blank" rel="noopener" class="btn-ghost btn-sm">GitHub</a>
       </div>
@@ -44,7 +43,7 @@
       </div>
     </header>
 
-    <!-- 更新：官方签名包 → 应用内静默下载安装 -->
+    <!-- 更新：仅提示新版本，安装请走飞牛应用中心 / GitHub Release -->
     <section v-if="info?.updateAvailable" ref="updateCardEl" class="update-card card">
       <div class="update-head">
         <div class="update-head-text">
@@ -59,119 +58,12 @@
         </div>
       </div>
 
-      <p v-if="!info.releaseNotes" class="update-notes-empty">暂无正文说明，可到 GitHub Release 查看。</p>
+      <pre v-if="info.releaseNotes" class="update-notes">{{ info.releaseNotes }}</pre>
+      <p v-else class="update-notes-empty">暂无正文说明，可到 GitHub Release 查看。</p>
 
-      <div v-if="info.installHints" class="update-install">
-        <div class="update-install-title">{{ canAutoUpdate ? '应用内静默更新' : '安装更新' }}</div>
-        <template v-if="isAdminUser">
-          <div v-if="canAutoUpdate" class="auto-update-box">
-            <p class="fpk-mirror-hint">
-              官方签名包已支持应用内静默安装。点击「立即更新」将自动选择 <strong>{{ hostArchLabel }}</strong> 安装包、加速下载，并由飞牛应用中心完成覆盖安装与重启，无需再到下载目录手动导入。
-            </p>
-            <div v-if="autoUpdateVisible" class="fpk-progress-card">
-              <div class="fpk-progress-head">
-                <span>{{ autoUpdateTitle }}</span>
-                <span v-if="autoUpdatePct !== null">{{ autoUpdatePct }}%</span>
-              </div>
-              <div v-if="autoUpdatePct !== null" class="fpk-progress-track" role="progressbar" :aria-valuenow="autoUpdatePct" aria-valuemin="0" aria-valuemax="100">
-                <div class="fpk-progress-bar" :style="{ width: `${autoUpdatePct}%` }" />
-              </div>
-              <div class="fpk-progress-meta">
-                <span>{{ autoUpdateMeta }}</span>
-                <span v-if="installJob?.fileName" class="fpk-progress-name" :title="installJob.fileName">{{ installJob.fileName }}</span>
-              </div>
-            </div>
-            <p v-if="autoUpdateError" class="fpk-error">{{ autoUpdateError }}</p>
-            <template v-if="autoUpdateError && fpkAssets.length">
-              <div class="fpk-actions fpk-actions-fallback">
-                <template v-for="asset in fpkAssets" :key="`fb-${asset.name}`">
-                  <button
-                    type="button"
-                    class="btn-primary btn-sm fpk-btn fpk-btn-strong"
-                    :disabled="!!fpkDownloading[asset.name]"
-                    title="静默安装不可用时：加速保存到下载目录，再到应用中心手动安装"
-                    @click="downloadFpkToNas(asset, true)"
-                  >
-                    {{ fpkDownloading[asset.name] === 'mirror' ? '加速保存中…' : `${asset.label} 加速保存` }}
-                    <span v-if="asset.sizeLabel && !fpkDownloading[asset.name]" class="fpk-size">{{ asset.sizeLabel }}</span>
-                  </button>
-                </template>
-              </div>
-              <p class="fpk-mirror-hint">
-                静默安装失败，可先「加速保存」安装包到「下载目录/柠檬音乐更新」，再到飞牛应用中心「手动安装」。
-              </p>
-            </template>
-          </div>
-          <template v-else>
-            <p class="update-install-line auto-unavailable">
-              {{ info.autoUpdateDisabledReason || '当前无法应用内静默安装；可先保存安装包，再到应用中心手动安装。' }}
-            </p>
-            <div v-if="fpkAssets.length" class="fpk-actions">
-              <template v-for="asset in fpkAssets" :key="asset.name">
-                <button
-                  type="button"
-                  class="btn-primary btn-sm fpk-btn fpk-btn-strong"
-                  :disabled="!!fpkDownloading[asset.name]"
-                  title="仅在无法静默安装时使用：加速保存到下载目录，再到应用中心手动安装"
-                  @click="downloadFpkToNas(asset, true)"
-                >
-                  {{ fpkDownloading[asset.name] === 'mirror' ? '加速保存中…' : `${asset.label} 加速保存` }}
-                  <span v-if="asset.sizeLabel && !fpkDownloading[asset.name]" class="fpk-size">{{ asset.sizeLabel }}</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn-primary btn-sm fpk-btn fpk-btn-strong"
-                  :disabled="!!fpkDownloading[asset.name]"
-                  title="直连 GitHub 保存到下载目录（需能访问 GitHub）"
-                  @click="downloadFpkToNas(asset, false)"
-                >
-                  {{ fpkDownloading[asset.name] === 'direct' ? '保存中…' : `直连 ${asset.label}` }}
-                  <span v-if="asset.sizeLabel && !fpkDownloading[asset.name]" class="fpk-size">{{ asset.sizeLabel }}</span>
-                </button>
-              </template>
-            </div>
-            <p v-if="fpkAssets.length" class="fpk-mirror-hint">
-              这是静默安装不可用时的回退方式：「加速保存」会测速拉取到「下载目录/柠檬音乐更新」，再到飞牛应用中心「手动安装」选择该文件。
-            </p>
-            <p v-else class="update-install-line">
-              暂未解析到 FPK 附件，请
-              <a :href="info.releaseUrl || REPO_URL" target="_blank" rel="noopener">打开 Release</a>
-              手动下载后放到下载目录下的 <code>柠檬音乐更新</code>。
-            </p>
-            <p v-if="fpkUpdateDir" class="fpk-save-path" :title="fpkUpdateDir">
-              保存目录：<code>{{ fpkUpdateDir }}</code>
-              <button type="button" class="btn-ghost btn-xs" @click="copyFpkDir">{{ fpkDirCopied ? '已复制' : '复制' }}</button>
-            </p>
-            <div v-if="fpkJob && fpkJob.status === 'downloading' && fpkJob.action !== 'install'" class="fpk-progress-card">
-              <div class="fpk-progress-head">
-                <span>
-                  {{ fpkJob.label || '' }}{{ fpkJob.mirror ? ' 加速' : ' 直连' }}保存中
-                  <template v-if="fpkJob.mirrorHost">（{{ fpkJob.mirrorHost }}）</template>
-                </span>
-                <span>{{ fpkProgressPct }}%</span>
-              </div>
-              <div class="fpk-progress-track" role="progressbar" :aria-valuenow="fpkProgressPct" aria-valuemin="0" aria-valuemax="100">
-                <div class="fpk-progress-bar" :style="{ width: `${fpkProgressPct}%` }" />
-              </div>
-              <div class="fpk-progress-meta">
-                <span>{{ fpkJob.downloadedLabel || '0 KB' }}<template v-if="fpkJob.totalLabel"> / {{ fpkJob.totalLabel }}</template></span>
-                <span v-if="fpkJob.fileName" class="fpk-progress-name" :title="fpkJob.fileName">{{ fpkJob.fileName }}</span>
-              </div>
-            </div>
-            <p v-if="fpkLastSaved" class="fpk-saved-ok">
-              已保存：<code :title="fpkLastSaved.path">{{ fpkLastSaved.fileName }}</code>
-              <span v-if="fpkLastSaved.sizeLabel">（{{ fpkLastSaved.sizeLabel }}）</span>
-            </p>
-            <p v-if="fpkError" class="fpk-error">{{ fpkError }}</p>
-            <p class="fpk-tip">{{ info.installHints.fpkHint }}</p>
-          </template>
-        </template>
-        <p v-else class="update-install-line">
-          请联系管理员在「关于」页使用「立即更新」完成应用内静默安装，或
-          <a :href="info.releaseUrl || REPO_URL" target="_blank" rel="noopener">打开 Release</a>
-          查看发布说明。
-        </p>
-      </div>
+      <p class="update-install-line">
+        本应用不提供应用内自动安装。请到<strong>飞牛应用中心 → 应用更新</strong>升级；或打开 Release 下载安装包，在应用中心「手动安装」选择该文件。
+      </p>
     </section>
 
     <div class="about-connect">
@@ -467,41 +359,6 @@
     </div>
   </div>
 
-  <div v-if="notesOpen && info?.updateAvailable" class="notes-modal-mask" @click.self="notesOpen = false">
-    <div class="notes-modal" role="dialog" aria-modal="true" aria-labelledby="notes-modal-title">
-      <div class="notes-modal-head">
-        <h3 id="notes-modal-title">v{{ info.latestVersion }} 更新内容</h3>
-        <button type="button" class="btn-ghost btn-xs" @click="notesOpen = false">关闭</button>
-      </div>
-      <pre v-if="info.releaseNotes" class="notes-modal-body">{{ info.releaseNotes }}</pre>
-      <p v-else class="notes-modal-empty">本次发布暂无更新说明，可直接更新。</p>
-      <p v-if="canAutoUpdate" class="notes-modal-hint">
-        将静默下载并安装官方签名包，完成后自动重启，无需手动导入。
-      </p>
-      <p v-else-if="!info.fpkAssets?.length" class="notes-modal-warn">
-        该版本尚未上传 FPK 安装包，暂时无法更新，请稍后再试。
-      </p>
-      <p v-else class="notes-modal-warn">
-        {{ info.autoUpdateDisabledReason || '当前无法应用内静默安装；可先保存安装包，再到应用中心手动安装。' }}
-      </p>
-      <div class="notes-modal-foot">
-        <a :href="info.releaseUrl || REPO_URL" target="_blank" rel="noopener" class="btn-ghost btn-sm">打开 Release</a>
-        <button
-          v-if="canAutoUpdate"
-          type="button"
-          class="btn-primary btn-sm"
-          :disabled="!canStartAutoUpdate"
-          @click="confirmUpdate"
-        >
-          {{ autoUpdateBusy ? '更新中…' : '立即更新' }}
-        </button>
-        <button v-else type="button" class="btn-primary btn-sm" @click="notesOpen = false">
-          查看回退安装
-        </button>
-      </div>
-    </div>
-  </div>
-
   <div
     v-if="accountRecoverOpen"
     class="notes-modal-mask"
@@ -595,7 +452,7 @@
 
 <script setup>
 defineOptions({ name: 'About' })
-import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api } from '../api.js'
 import { checkForUpdate, hasUpdate } from '../composables/useUpdateCheck.js'
@@ -604,7 +461,6 @@ import { isAdmin as isAdminUser } from '../utils/auth.js'
 import { copyToClipboard } from '../utils/clipboard.js'
 import { APP_ICON_URL } from '../utils/appIcon.js'
 import { theme } from '../utils/theme.js'
-import { onWS } from '../ws.js'
 import { formatRuntimeLogText, downloadTextFile, logRuntime } from '../utils/runtimeLog.js'
 import { withBase } from '../utils/appBase.js'
 
@@ -679,30 +535,6 @@ let appLogCopyTimer = null
 const toast = ref(null)
 let toastTimer = null
 
-const fpkAssets = computed(() => {
-  const fromHints = info.value?.installHints?.fpkAssets
-  if (Array.isArray(fromHints) && fromHints.length) return fromHints
-  return Array.isArray(info.value?.fpkAssets) ? info.value.fpkAssets : []
-})
-
-const fpkUpdateDir = computed(() => String(info.value?.fpkUpdateDir || '').trim())
-const fpkDownloading = ref({})
-const fpkJob = ref(null)
-const fpkLastSaved = ref(null)
-const fpkError = ref('')
-const fpkDirCopied = ref(false)
-let fpkDirCopyTimer = null
-let fpkPollTimer = null
-let lastFpkToastKey = ''
-const fpkWsUnsubs = []
-
-const fpkProgressPct = computed(() => {
-  const p = Number(fpkJob.value?.progress)
-  if (!Number.isFinite(p) || p < 0) return 0
-  return Math.min(100, Math.round(p * 100))
-})
-
-const notesOpen = ref(false)
 const accountRecoverOpen = ref(false)
 const tipQrOpen = ref(false)
 const copiedCmdKey = ref('')
@@ -723,348 +555,10 @@ async function copyCmd(text, key) {
   copiedCmdTimer = setTimeout(() => { copiedCmdKey.value = '' }, 2000)
 }
 
-const updateCardEl = ref(null)
-const autoUpdateError = ref('')
-const installJob = computed(() => (fpkJob.value?.action === 'install' ? fpkJob.value : null))
-const canAutoUpdate = computed(() => Boolean(
-  isAdminUser.value && info.value?.updateAvailable && info.value?.canAutoUpdate,
-))
-const hostArchLabel = computed(() => {
-  const arch = info.value?.hostArch
-  if (arch === 'arm') return 'ARM'
-  if (arch === 'x86') return 'x86'
-  return '当前平台'
-})
-const autoUpdateVisible = computed(() => {
-  const job = installJob.value
-  // 成功态不常驻：toast 后清掉，进度区只展示进行中
-  if (job) return ['downloading', 'installing'].includes(job.status)
-  return info.value?.lastAutoUpdate?.status === 'installing'
-})
-const autoUpdateBusy = computed(() => {
-  const status = installJob.value?.status
-  return status === 'downloading'
-    || status === 'installing'
-    || info.value?.lastAutoUpdate?.status === 'installing'
-})
-const autoUpdatePct = computed(() => {
-  const job = installJob.value
-  if (!job) return null
-  if (job.status === 'downloading') {
-    const p = Number(job.progress)
-    return Number.isFinite(p) ? Math.min(100, Math.round(p * 100)) : 0
-  }
-  if (job.status === 'installing') return 100
-  return null
-})
-const autoUpdateTitle = computed(() => {
-  const job = installJob.value
-  if (!job) {
-    const last = info.value?.lastAutoUpdate
-    return last?.status === 'installing' ? `正在安装 v${last.version}…` : ''
-  }
-  if (job.status === 'downloading') {
-    const arch = job.arch === 'arm' ? 'ARM' : job.arch === 'x86' ? 'x86' : ''
-    return `静默下载 ${arch} 安装包${job.mirror ? '（加速）' : ''}`
-  }
-  if (job.status === 'installing') return job.installStep || '正在静默安装…'
-  return ''
-})
-const autoUpdateMeta = computed(() => {
-  const job = installJob.value
-  if (!job) {
-    return info.value?.lastAutoUpdate?.status === 'installing'
-      ? '应用中心正在完成安装，稍后会自动恢复访问'
-      : ''
-  }
-  if (job.status === 'downloading') {
-    const size = `${job.downloadedLabel || '0 KB'}${job.totalLabel ? ` / ${job.totalLabel}` : ''}`
-    return job.mirrorHost ? `${size} · ${job.mirrorHost}` : size
-  }
-  if (job.status === 'installing') {
-    return '正在静默安装：应用会短暂停止，完成后自动恢复。若超过约 3 分钟仍停在此，可到飞牛应用中心查看任务。'
-  }
-  return job.fileName || ''
-})
-
-const canStartAutoUpdate = computed(() => Boolean(
-  canAutoUpdate.value
-  && (info.value?.fpkAssets?.length || 0) > 0
-  && !autoUpdateBusy.value,
-))
-const headerActionLabel = computed(() => {
-  if (autoUpdateBusy.value) return '更新中…'
-  if (info.value?.updateAvailable) return '立即更新'
-  return loading.value ? '检测中…' : '检测更新'
-})
-
-function onUpdateEntry() {
-  if (info.value?.updateAvailable) {
-    notesOpen.value = true
-    return
-  }
-  loadInfo()
-}
-
-function confirmUpdate() {
-  if (!canStartAutoUpdate.value) return
-  notesOpen.value = false
-  startAutoUpdate()
-  nextTick(() => {
-    updateCardEl.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  })
-}
-
 function showToast(text, type = 'info') {
   toast.value = { text, type }
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => { toast.value = null }, 3200)
-}
-
-function stopFpkPoll() {
-  if (fpkPollTimer) {
-    clearInterval(fpkPollTimer)
-    clearTimeout(fpkPollTimer)
-    fpkPollTimer = null
-  }
-}
-
-/** 清掉应用内更新进度区，恢复「立即更新」前的初始说明 */
-function clearInstallUi() {
-  stopFpkPoll()
-  if (fpkJob.value?.action === 'install') fpkJob.value = null
-}
-
-/** 应用内更新结束：确认版本并刷新信息 */
-function finishAutoUpdate(version) {
-  stopFpkPoll()
-  autoUpdateError.value = ''
-  const ver = String(version || fpkJob.value?.targetVersion || '')
-  if (ver && autoUpdateAnnouncedVersion === ver) {
-    clearInstallUi()
-    return
-  }
-  if (ver) autoUpdateAnnouncedVersion = ver
-  const current = String(info.value?.currentVersion || '')
-  if (ver && current && ver !== current) {
-    showToast(`已升级到 v${ver}，正在刷新…`, 'success')
-  } else {
-    showToast(`已更新到 v${ver || current}`, 'success')
-  }
-  // 成功后立刻收起进度区，避免下次再出更新卡时仍停在「升级成功」
-  clearInstallUi()
-  loadInfo()
-}
-
-function applyFpkJob(job, { toastOnTerminal = true } = {}) {
-  if (!job) return
-  fpkJob.value = job
-  const key = job.name || job.fileName
-  const isInstall = job.action === 'install'
-  if (job.status === 'downloading' && key) {
-    fpkDownloading.value = {
-      ...fpkDownloading.value,
-      [key]: job.mirror ? 'mirror' : 'direct',
-    }
-  }
-  if (job.status === 'installing') {
-    autoUpdateError.value = ''
-    return
-  }
-  if (job.status === 'done') {
-    if (isInstall) {
-      finishAutoUpdate(job.targetVersion)
-      return
-    }
-    fpkLastSaved.value = {
-      fileName: job.fileName || key,
-      path: job.path || '',
-      sizeLabel: job.sizeLabel || '',
-    }
-    fpkError.value = ''
-    if (job.dir && info.value) {
-      info.value = { ...info.value, fpkUpdateDir: job.dir }
-    }
-    if (key) {
-      const next = { ...fpkDownloading.value }
-      delete next[key]
-      fpkDownloading.value = next
-    }
-    stopFpkPoll()
-    if (toastOnTerminal) {
-      const toastKey = `done:${job.jobKey || key}:${job.finishedAt || job.fileName}`
-      if (toastKey !== lastFpkToastKey) {
-        lastFpkToastKey = toastKey
-        showToast(`已保存：${job.fileName || key}`, 'success')
-      }
-    }
-  }
-  if (job.status === 'error') {
-    if (isInstall) {
-      autoUpdateError.value = job.error || '应用内升级失败'
-      stopFpkPoll()
-      if (toastOnTerminal) {
-        const toastKey = `install-err:${job.jobKey || key}:${job.finishedAt || autoUpdateError.value}`
-        if (toastKey !== lastFpkToastKey) {
-          lastFpkToastKey = toastKey
-          showToast(autoUpdateError.value, 'error')
-        }
-      }
-      return
-    }
-    fpkError.value = job.error || '保存安装包失败'
-    if (key) {
-      const next = { ...fpkDownloading.value }
-      delete next[key]
-      fpkDownloading.value = next
-    }
-    stopFpkPoll()
-    if (toastOnTerminal) {
-      const toastKey = `err:${job.jobKey || key}:${job.finishedAt || fpkError.value}`
-      if (toastKey !== lastFpkToastKey) {
-        lastFpkToastKey = toastKey
-        showToast(fpkError.value, 'error')
-      }
-    }
-  }
-}
-
-function startFpkPoll(asset) {
-  stopFpkPoll()
-  fpkPollTimer = setInterval(async () => {
-    try {
-      const res = await api.about.downloadFpkStatus({
-        name: asset?.name,
-        arch: asset?.arch,
-      })
-      const job = res.data || res
-      if (job) applyFpkJob(job)
-      if (job?.status === 'done' || job?.status === 'error') stopFpkPoll()
-    } catch {}
-  }, 800)
-}
-
-let installPollDeadline = 0
-
-async function startAutoUpdate() {
-  if (!isAdminUser.value) {
-    showToast('仅管理员可执行应用内更新', 'error')
-    return
-  }
-  if (!canAutoUpdate.value || autoUpdateBusy.value) return
-  autoUpdateError.value = ''
-  fpkError.value = ''
-  fpkLastSaved.value = null
-  fpkJob.value = {
-    action: 'install',
-    status: 'downloading',
-    progress: 0,
-    arch: info.value?.hostArch || '',
-    mirror: true,
-    fileName: '',
-    downloadedLabel: '0 KB',
-    totalLabel: '',
-  }
-  try {
-    const res = await api.about.installUpdate({ mirror: true })
-    const data = res.data || res
-    if (data) applyFpkJob(data, { toastOnTerminal: false })
-    startInstallPoll()
-  } catch (e) {
-    autoUpdateError.value = e.message || '启动更新失败'
-    fpkJob.value = null
-    showToast(autoUpdateError.value, 'error')
-  }
-}
-
-function startInstallPoll() {
-  installPollDeadline = Date.now() + 8 * 60 * 1000
-  scheduleInstallPoll(1200)
-}
-
-/** 应用重启期间接口会短暂不可用，这里持续重试直到拿到最终状态 */
-function scheduleInstallPoll(delay) {
-  stopFpkPoll()
-  fpkPollTimer = setTimeout(async () => {
-    let finished = false
-    try {
-      const res = await api.about.installUpdateStatus()
-      const job = res.data || res
-      if (job) {
-        applyFpkJob(job, { toastOnTerminal: true })
-        if (job.status === 'done' || job.status === 'error') finished = true
-      }
-      const last = res.last || null
-      if (!finished && last?.status === 'success' && last.version) {
-        finishAutoUpdate(last.version)
-        finished = true
-      } else if (!finished && last?.status === 'error') {
-        autoUpdateError.value = last.message || '应用内升级失败'
-        finished = true
-      }
-    } catch {
-      // 应用正在重启
-    }
-    if (finished) return
-    if (Date.now() > installPollDeadline) {
-      autoUpdateError.value = '升级耗时较长，请稍后刷新页面确认版本'
-      return
-    }
-    scheduleInstallPoll(2000)
-  }, delay)
-}
-
-async function copyFpkDir() {
-  const dir = fpkUpdateDir.value
-  if (!dir) return
-  const ok = await copyToClipboard(dir)
-  if (!ok) return
-  fpkDirCopied.value = true
-  if (fpkDirCopyTimer) clearTimeout(fpkDirCopyTimer)
-  fpkDirCopyTimer = setTimeout(() => { fpkDirCopied.value = false }, 2000)
-}
-
-async function downloadFpkToNas(asset, useMirror = true) {
-  if (!asset?.name || !isAdminUser.value) {
-    fpkError.value = '仅管理员可将安装包保存到下载目录'
-    showToast(fpkError.value, 'error')
-    return
-  }
-  if (fpkDownloading.value[asset.name]) return
-
-  fpkError.value = ''
-  fpkLastSaved.value = null
-  fpkJob.value = {
-    name: asset.name,
-    fileName: asset.name,
-    label: asset.label,
-    mirror: useMirror,
-    status: 'downloading',
-    progress: 0,
-    downloadedLabel: '0 KB',
-    totalLabel: asset.sizeLabel || '',
-  }
-  fpkDownloading.value = { ...fpkDownloading.value, [asset.name]: useMirror ? 'mirror' : 'direct' }
-  showToast(`${asset.label}${useMirror ? ' 加速' : ' 直连'}开始保存…`, 'info')
-
-  try {
-    const res = await api.about.downloadFpk({
-      name: asset.name,
-      arch: asset.arch,
-      mirror: useMirror,
-    })
-    const data = res.data || res
-    applyFpkJob(data, { toastOnTerminal: false })
-    if (data?.status === 'downloading') startFpkPoll(asset)
-  } catch (e) {
-    fpkError.value = e.message || '保存安装包失败'
-    const next = { ...fpkDownloading.value }
-    delete next[asset.name]
-    fpkDownloading.value = next
-    fpkJob.value = fpkJob.value ? { ...fpkJob.value, status: 'error', error: fpkError.value } : null
-    stopFpkPoll()
-    showToast(fpkError.value, 'error')
-  }
 }
 
 async function copyText(text, onOk) {
@@ -1152,16 +646,12 @@ function onAboutKeydown(e) {
     accountRecoverOpen.value = false
     return
   }
-  if (notesOpen.value) notesOpen.value = false
 }
 
 onMounted(() => {
   loadInfo()
   if (isAdminUser.value) loadServerHealth()
   window.addEventListener('keydown', onAboutKeydown)
-  fpkWsUnsubs.push(onWS('about:fpk-progress', (job) => applyFpkJob(job, { toastOnTerminal: false })))
-  fpkWsUnsubs.push(onWS('about:fpk-done', (job) => applyFpkJob(job)))
-  fpkWsUnsubs.push(onWS('about:fpk-error', (job) => applyFpkJob(job)))
 })
 
 onUnmounted(() => {
@@ -1169,13 +659,8 @@ onUnmounted(() => {
   if (groupCopyTimer) clearTimeout(groupCopyTimer)
   if (logDirCopyTimer) clearTimeout(logDirCopyTimer)
   if (appLogCopyTimer) clearTimeout(appLogCopyTimer)
-  if (fpkDirCopyTimer) clearTimeout(fpkDirCopyTimer)
   if (toastTimer) clearTimeout(toastTimer)
   if (copiedCmdTimer) clearTimeout(copiedCmdTimer)
-  stopFpkPoll()
-  while (fpkWsUnsubs.length) {
-    try { fpkWsUnsubs.pop()?.() } catch {}
-  }
 })
 
 async function loadServerHealth() {
@@ -1208,60 +693,10 @@ function formatUptime(seconds = 0) {
   return `${Math.floor(s / 86400)} 天`
 }
 
-let autoUpdateAnnouncedVersion = ''
-
-/** 页面重开/应用重启后，确认上一次应用内更新的结果 */
-function maybeAnnounceAutoUpdate() {
-  const last = info.value?.lastAutoUpdate
-  const current = String(info.value?.currentVersion || '')
-  const latest = String(info.value?.latestVersion || '')
-  const job = fpkJob.value?.action === 'install' ? fpkJob.value : null
-
-  if (!last?.version) {
-    // 无升级记录却残留成功/安装进度时，直接收起
-    if (job && (job.status === 'done' || job.status === 'installing')) clearInstallUi()
-    return
-  }
-
-  if (last.status === 'success' && current === last.version) {
-    if (autoUpdateAnnouncedVersion !== last.version) {
-      autoUpdateAnnouncedVersion = last.version
-      showToast(`已更新到 v${last.version}`, 'success')
-    }
-    // 已成功安装当前版本：进度区回到初始说明（下次有新版时不会仍显示升级成功）
-    clearInstallUi()
-    return
-  }
-
-  if (last.status === 'error' || last.status === 'unknown') {
-    if (job && job.status !== 'downloading') {
-      if (last.status === 'error' && last.message) autoUpdateError.value = last.message
-      clearInstallUi()
-    }
-    return
-  }
-
-  // 最新要更的版本已变，旧安装进度作废
-  if (
-    job
-    && job.targetVersion
-    && latest
-    && job.targetVersion !== latest
-    && job.status !== 'downloading'
-  ) {
-    clearInstallUi()
-  }
-
-  if (last.status === 'installing' && Date.now() - (Number(last.startedAt) || 0) < 15 * 60 * 1000) {
-    if (isAdminUser.value) startInstallPoll()
-  }
-}
-
 async function loadInfo() {
   loading.value = true
   try {
     info.value = await checkForUpdate()
-    maybeAnnounceAutoUpdate()
   } catch (e) {
     info.value = {
       currentVersion: '—',
@@ -1546,6 +981,21 @@ function formatDate(iso) {
   border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 .auto-unavailable {
+  color: var(--text-secondary);
+}
+.update-notes {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 10px;
+  background: var(--bg-secondary, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.65;
   color: var(--text-secondary);
 }
 .update-notes-empty {

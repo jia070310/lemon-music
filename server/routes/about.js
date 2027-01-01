@@ -60,6 +60,13 @@ const PLAYER_DIAGNOSTIC_EVENTS = new Set([
   'track.fallback.retry',
   'track.fallback.silent-smooth',
   'track.startup.early-progress-preserved',
+  'track.fallback.session-smooth',
+  'track.fallback.session-smooth-clear',
+  'track.weak-pace.detected',
+  'track.ended.detected',
+  'track.auto-skip',
+  'state.persist-failed',
+  'state.restored',
 ])
 const playerDiagnosticBuckets = new Map()
 
@@ -92,7 +99,7 @@ aboutRouter.post('/player-diagnostic', (req, res) => {
     const value = boundedDiagnosticText(body[key])
     if (value) extra[key] = value
   }
-  for (const key of ['sourceDurationSec', 'browserDurationSec', 'currentTimeSec', 'displayDurationSec', 'trackDurationSec', 'mediaExtentSec', 'seekTargetSec', 'actualSec', 'expectedSec', 'verifiedDurationSec', 'resumeAt', 'resumeSec', 'durationSec', 'elapsedMs', 'readyState', 'networkState', 'bufferedEndSec', 'attempt']) {
+  for (const key of ['sourceDurationSec', 'browserDurationSec', 'currentTimeSec', 'displayDurationSec', 'trackDurationSec', 'mediaExtentSec', 'seekTargetSec', 'actualSec', 'expectedSec', 'verifiedDurationSec', 'resumeAt', 'resumeSec', 'durationSec', 'elapsedMs', 'readyState', 'networkState', 'bufferedEndSec', 'attempt', 'bytes']) {
     const value = boundedDiagnosticNumber(body[key], key === 'elapsedMs' ? 3600000 : 86400)
     if (value !== undefined) extra[key] = value
   }
@@ -582,7 +589,7 @@ function buildInstallHints(version, fpkAssets = []) {
   const ver = String(version || '').replace(/^v/i, '')
   if (!ver) return null
   return {
-    fpkHint: '官方签名包支持应用内静默更新：点「立即更新」后自动加速下载并交由飞牛应用中心覆盖安装，无需再到下载目录手动导入。仅当环境不支持自动安装时，才需「加速保存」到「下载目录/柠檬音乐更新」后到应用中心手动安装。',
+    fpkHint: '请到飞牛应用中心 → 应用更新升级，或打开 GitHub Release 下载安装包后在应用中心「手动安装」。',
     fpkAssets,
   }
 }

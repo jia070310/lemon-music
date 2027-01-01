@@ -152,7 +152,35 @@ export function ensureLibraryCacheTable() {
     CREATE INDEX IF NOT EXISTS idx_library_index_mtime ON library_index(mtime DESC);
   `)
   ensureSearchColumns(db)
+  migrateFlacLeadingId3CoverIndex(db)
   tableReady = true
+}
+
+/**
+ * 一次性迁移：旧版 FLAC 元数据解析只认偏移 0 的 fLaC，对「FLAC 前带 ID3v2」的文件
+ * 误判 has_picture=0（列表不显示封面）。把这些记录标成待重扫（mtime 置 0），下次扫描自动纠正。
+ */
+function migrateFlacLeadingId3CoverIndex(db) {
+  const KEY = 'migration.flacLeadingId3.cover.v1'
+  try {
+    const done = db.prepare('SELECT value FROM settings WHERE key = ?').get(KEY)
+    if (done) return
+    const res = db.prepare("UPDATE library_index SET mtime = 0 WHERE has_picture = 0 AND lower(format) = 'flac'").run()
+    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')").run(KEY)
+    if (res?.changes > 0) {
+      console.log(`[library] 已标记 ${res.changes} 个 FLAC 重新校验内嵌封面`)
+      invalidateDerivedLibraryCaches({ bumpSeq: true })
+      // 稍后自动跑一次后台全量比对，把被标记的条目重读（不依赖自动监测开关）
+      const timer = setTimeout(() => {
+        import('./libraryScanJob.js')
+          .then((m) => m.startLibraryScanJob())
+          .catch((e) => console.warn('[library] flac cover recheck scan skipped:', e?.message || e))
+      }, 3000)
+      timer.unref?.()
+    }
+  } catch (e) {
+    console.warn('[library] flac leading-id3 cover migration skipped:', e?.message || e)
+  }
 }
 
 function ensureSearchColumns(db) {

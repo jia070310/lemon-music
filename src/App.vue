@@ -1830,7 +1830,16 @@ watch(
 
 onMounted(() => {
   initPlayer()
-  prefetchMainTabs()
+  // 手机首屏优先：主 Tab 预取延后，避免和首屏主包/数据抢带宽把首屏拖白
+  const isTouchMobile = (() => {
+    try {
+      return window.matchMedia('(pointer: coarse)').matches
+    } catch {
+      return false
+    }
+  })()
+  if (isTouchMobile) setTimeout(() => prefetchMainTabs(), 6000)
+  else prefetchMainTabs()
   ensurePluginUiSync()
   // 未登录不拉需鉴权 bootstrap；登录后由会话 watch 拉路径/设置等
   if (getToken() && isSessionValid.value) {

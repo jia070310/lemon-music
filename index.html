@@ -19,9 +19,54 @@
   <link rel="shortcut icon" href="/favicon.ico?v=orange-tile-2" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=orange-tile-2" />
   <link rel="apple-touch-icon" href="/pwa/icon-192.png?v=orange-tile-2" sizes="192x192" />
+  <!-- 首屏骨架：主包下载/解析期间先显示，避免长时间纯白屏；Vue mount 后自动替换 -->
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; }
+    body { background: #1f1a14; color: #f3e9dc; }
+    @media (prefers-color-scheme: light) { body { background: #e8e0d2; color: #3b2f22; } }
+    .boot-splash {
+      position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 14px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-user-select: none; user-select: none;
+    }
+    .boot-logo {
+      width: 72px; height: 72px; border-radius: 20px;
+      background: radial-gradient(circle at 35% 30%, #ffd36b, #f07018 55%, #c4520c);
+      box-shadow: 0 8px 24px rgba(240, 112, 24, .35);
+      animation: boot-pulse 1.4s ease-in-out infinite;
+    }
+    .boot-title { font-size: 18px; font-weight: 600; letter-spacing: .5px; }
+    .boot-tip { font-size: 13px; opacity: .65; min-height: 18px; }
+    .boot-retry {
+      display: none; margin-top: 8px; padding: 8px 18px; border-radius: 999px; border: 0;
+      background: #f07018; color: #fff; font-size: 14px; font-weight: 600;
+    }
+    .boot-slow .boot-retry { display: inline-block; }
+    @keyframes boot-pulse { 0%, 100% { transform: scale(.94); opacity: .85; } 50% { transform: scale(1); opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .boot-logo { animation: none; } }
+  </style>
 </head>
 <body>
-  <div id="app"></div>
+  <div id="app">
+    <div class="boot-splash" id="boot-splash" aria-busy="true">
+      <div class="boot-logo" aria-hidden="true"></div>
+      <div class="boot-title">柠檬音乐</div>
+      <div class="boot-tip" id="boot-tip">正在加载…</div>
+      <button class="boot-retry" id="boot-retry" type="button">重新加载</button>
+    </div>
+  </div>
+  <script>
+    // 骨架停留超过 8 秒仍未挂载（弱网/资源加载失败）：给出明确提示与重试入口
+    setTimeout(function () {
+      var s = document.getElementById('boot-splash');
+      if (!s) return;
+      s.classList.add('boot-slow');
+      var t = document.getElementById('boot-tip');
+      if (t) t.textContent = '网络较慢，仍在加载…';
+      var b = document.getElementById('boot-retry');
+      if (b) b.addEventListener('click', function () { location.reload(); });
+    }, 8000);
+  </script>
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>

@@ -77,9 +77,15 @@ import {
   writeDesktopProtocolHint,
 } from './utils/httpsConfig.js'
 import { syncListenHostPreferenceToEtc } from './utils/listenHostConfig.js'
+import { createStaticGzip, sendSpaIndex } from './utils/staticGzip.js'
+import { applyOutboundNetDefaults } from './utils/outboundNet.js'
 
 installServerRuntimeLog()
 installSourceFaultHandlers()
+{
+  const outboundNet = applyOutboundNetDefaults()
+  console.log(`[net] 出站优先 IPv4：dns=${outboundNet.ipv4First ? 'ipv4first' : 'default'} autoSelectFamily=${outboundNet.autoSelectFamily} attemptTimeout=${outboundNet.attemptTimeoutMs ?? '-'}ms`)
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PORT = process.env.PORT || 7983
@@ -214,11 +220,21 @@ if (fs.existsSync(publicIndex)) {
     }
     next()
   })
-  app.use(express.static(publicDir))
+  app.use(createStaticGzip(publicDir))
   // SPA 回退须包含 /login 等前端路由；勿排除 login（否则直开后端会 Cannot GET /login）
   // api/ws/rest/abs/share 已由上方路由认领；status/ping 等同理由 abs 等先匹配
-  app.get(/^\/(?!api(?:\/|$)|ws(?:\/|$)|rest(?:\/|$)|abs(?:\/|$)|share(?:\/|$)).*/, (_req, res) => {
-    res.sendFile(publicIndex)
+  app.get(/^\/(?!api(?:\/|$)|ws(?:\/|$)|rest(?:\/|$)|abs(?:\/|$)|share(?:\/|$)).*/, (req, res) => {
+    // 缺失的构建产物返回 404（而不是把 index.html 当 JS/CSS 返回，避免浏览器按 HTML 解析模块）
+    if (/(?:^|\/)assets\//.test(req.path)
+      || /\.(?:js|mjs|css|png|jpe?g|gif|webp|svg|ico|json|map|woff2?|ttf|txt|xml|webmanifest)$/i.test(req.path)) {
+      res.statusCode = 404
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+      res.end('Not Found')
+      return
+    }
+    sendSpaIndex(req, res, publicIndex).catch(() => {
+      if (!res.headersSent) res.status(500).end()
+    })
   })
 } else {
   // 仅起后端、尚未 npm run build 时：避免浏览器只看到光秃的 Cannot GET

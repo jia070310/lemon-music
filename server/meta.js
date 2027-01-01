@@ -349,7 +349,8 @@ function writeMp3Meta(filePath, meta, { atomicReplace = atomicReplaceFile } = {}
 
 async function writeFlacMeta(filePath, meta, { atomicReplace = atomicReplaceFile } = {}) {
   const data = fs.readFileSync(filePath)
-  if (data.slice(0, 4).toString() !== 'fLaC') throw new Error('不是有效的 FLAC 文件')
+  // 允许 FLAC 前带 ID3v2（部分音源/工具会塞封面标签）；重写后输出标准 fLaC 文件并去掉该前缀
+  if (resolveFlacDataOffset(data) < 0) throw new Error('不是有效的 FLAC 文件')
 
   const parsed = parseFlacBlocks(data)
   if (!parsed.audioData?.length) {
@@ -399,12 +400,21 @@ async function writeFlacMeta(filePath, meta, { atomicReplace = atomicReplaceFile
   } else if (!clearPic) {
     // 顺带修复已有「宽高为 0」的封面（历史写入会导致浏览器原格式无法播放）
     const oldPicBlock = parsed.blocks.find((b) => b.type === 6 && b.data?.length > 32)
-    const oldPic = oldPicBlock ? parseFlacPictureBlock(oldPicBlock.data) : null
-    if (oldPic?.buffer?.length && !(oldPic.width > 0 && oldPic.height > 0)) {
-      picEmbed = await prepareFlacEmbedCover(oldPic.buffer)
-      if (!picEmbed?.buffer?.length || !(picEmbed.width > 0 && picEmbed.height > 0)) {
-        console.warn('[meta] skip repairing FLAC cover: still missing image dimensions')
-        picEmbed = null
+    if (oldPicBlock) {
+      const oldPic = parseFlacPictureBlock(oldPicBlock.data)
+      if (oldPic?.buffer?.length && !(oldPic.width > 0 && oldPic.height > 0)) {
+        picEmbed = await prepareFlacEmbedCover(oldPic.buffer)
+        if (!picEmbed?.buffer?.length || !(picEmbed.width > 0 && picEmbed.height > 0)) {
+          console.warn('[meta] skip repairing FLAC cover: still missing image dimensions')
+          picEmbed = null
+        }
+      }
+    } else {
+      // 前置 ID3v2 里带封面、FLAC 自身没有 PICTURE 块：重写会去掉前缀，先把封面搬进 PICTURE 块
+      const id3Pic = readLeadingFlacId3Picture(data)
+      if (id3Pic?.length) {
+        picEmbed = await prepareFlacEmbedCover(id3Pic)
+        if (!picEmbed?.buffer?.length || !(picEmbed.width > 0 && picEmbed.height > 0)) picEmbed = null
       }
     }
   }
@@ -501,8 +511,10 @@ function atomicReplaceFile(filePath, buffer, {
 }
 
 function parseFlacBlocks(data) {
+  const base = resolveFlacDataOffset(data)
+  if (base < 0) throw new Error('不是有效的 FLAC 文件')
   const blocks = []
-  let offset = 4
+  let offset = base + 4
   let isLast = false
 
   while (!isLast && offset + 4 <= data.length) {
@@ -571,11 +583,12 @@ function readFlacMetadataPrefix(filePath, maxBytes = 1024 * 1024) {
 
 /** 解析元数据块；若前缀不够完整返回 incomplete */
 function parseFlacMetadataPrefix(data) {
-  if (!data || data.length < 8 || data.slice(0, 4).toString() !== 'fLaC') {
+  const base = resolveFlacDataOffset(data)
+  if (!data || data.length < 8 || base < 0) {
     throw new Error('不是有效的 FLAC 文件')
   }
   const blocks = []
-  let offset = 4
+  let offset = base + 4
   let isLast = false
   while (!isLast && offset + 4 <= data.length) {
     const header = data[offset]
@@ -875,42 +888,93 @@ function syncsafeSize(buf, start) {
     | (buf[start + 3] & 0x7f)
 }
 
-/** 一次扫描 MP3 ID3 标签，检测 APIC / USLT / SYLT 等帧，并尽量恢复 COMM 描述 */
-function scanMp3Id3Frames(filePath) {
-  const result = { hasApic: false, hasUslt: false, comment: '' }
-  const fd = fs.openSync(filePath, 'r')
+/**
+ * 计算 FLAC 流起始偏移（'fLaC' 魔数位置）。
+ * 部分音源/转换工具会在 FLAC 前塞一个 ID3v2 标签（常见是只含 APIC 封面的 ID3v2.3），
+ * 这不是标准 FLAC 写法，但真实存在；只检查偏移 0 会把这类文件误判成「没有封面」甚至「不是 FLAC」。
+ * @param {Buffer} buf
+ * @returns {number} 'fLaC' 所在偏移；不是 FLAC 返回 -1
+ */
+function resolveFlacDataOffset(buf) {
+  if (!buf || buf.length < 4) return -1
+  let offset = 0
+  // 少数工具会叠加多个 ID3v2 标签，逐个跳过
+  for (let i = 0; i < 4; i += 1) {
+    if (buf.length >= offset + 4 && buf.toString('latin1', offset, offset + 4) === 'fLaC') return offset
+    if (buf.length < offset + 10 || buf.toString('latin1', offset, offset + 3) !== 'ID3') break
+    const major = buf[offset + 3]
+    if (major < 2 || major > 4) break
+    // 尺寸必须为合法 syncsafe，否则视作损坏的 ID3，不再往后跳
+    if ((buf[offset + 6] | buf[offset + 7] | buf[offset + 8] | buf[offset + 9]) & 0x80) break
+    const size = syncsafeSize(buf, offset + 6)
+    const footer = major === 4 && (buf[offset + 5] & 0x10) ? 10 : 0
+    const next = offset + 10 + size + footer
+    if (next <= offset || next > buf.length) return -1
+    offset = next
+  }
+  if (buf.length >= offset + 4 && buf.toString('latin1', offset, offset + 4) === 'fLaC') return offset
+  return -1
+}
+
+/** 读取 FLAC 前置 ID3v2 标签里的封面（仅当标签确实位于 fLaC 之前） */
+function readLeadingFlacId3Picture(buf) {
+  const base = resolveFlacDataOffset(buf)
+  if (base <= 0) return null
   try {
-    const header = Buffer.alloc(10)
-    if (fs.readSync(fd, header, 0, 10, 0) < 10) return result
-    if (header.toString('ascii', 0, 3) !== 'ID3') return result
-    const versionMajor = header[3]
-    const tagSize = syncsafeSize(header, 6)
-    const toRead = Math.min(tagSize, 2 * 1024 * 1024)
-    const tagData = Buffer.alloc(toRead)
-    const read = fs.readSync(fd, tagData, 0, toRead, 10)
-    let offset = 0
-    while (offset + 10 <= read) {
-      const frameId = tagData.toString('ascii', offset, offset + 4)
+    const tags = NodeID3.read(buf.subarray(0, base))
+    const raw = tags?.image?.imageBuffer
+    if (!raw?.length) return null
+    return Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+  } catch {
+    return null
+  }
+}
+
+/** 从缓冲区里的 ID3v2 标签（偏移 0 为 'ID3' 头）扫描 APIC / USLT / COMM 帧 */
+function scanId3FramesFromBuffer(buf) {
+  const result = { hasApic: false, hasUslt: false, comment: '' }
+  if (!buf || buf.length < 10 || buf.toString('ascii', 0, 3) !== 'ID3') return result
+  try {
+    const versionMajor = buf[3]
+    const tagEnd = Math.min(10 + syncsafeSize(buf, 6), buf.length)
+    let offset = 10
+    while (offset + 10 <= tagEnd) {
+      const frameId = buf.toString('ascii', offset, offset + 4)
       if (!/^[A-Z0-9]{4}$/.test(frameId)) break
       const frameSize = versionMajor === 4
-        ? syncsafeSize(tagData, offset + 4)
-        : tagData.readUInt32BE(offset + 4)
+        ? syncsafeSize(buf, offset + 4)
+        : buf.readUInt32BE(offset + 4)
       if (frameId === 'APIC' && frameSize > 0) result.hasApic = true
       if ((frameId === 'USLT' || frameId === 'SYLT') && frameSize > 0) result.hasUslt = true
       if (frameId === 'COMM' && frameSize > 1 && !result.comment) {
-        const body = tagData.subarray(offset + 10, offset + 10 + frameSize)
-        result.comment = decodeId3CommentBody(body)
+        result.comment = decodeId3CommentBody(buf.subarray(offset + 10, Math.min(offset + 10 + frameSize, tagEnd)))
       }
       if (result.hasApic && result.hasUslt && result.comment) break
-      const next = offset + 10 + frameSize
-      if (frameSize <= 0 || next > read) break
-      offset = next
+      if (frameSize <= 0) break
+      offset += 10 + frameSize
     }
-    return result
+  } catch {}
+  return result
+}
+
+/** 一次扫描 MP3 ID3 标签，检测 APIC / USLT / SYLT 等帧，并尽量恢复 COMM 描述 */
+function scanMp3Id3Frames(filePath) {
+  const empty = { hasApic: false, hasUslt: false, comment: '' }
+  let fd
+  try {
+    fd = fs.openSync(filePath, 'r')
+    const header = Buffer.alloc(10)
+    if (fs.readSync(fd, header, 0, 10, 0) < 10) return empty
+    if (header.toString('ascii', 0, 3) !== 'ID3') return empty
+    const toRead = Math.min(syncsafeSize(header, 6), 2 * 1024 * 1024)
+    const tagData = Buffer.alloc(10 + toRead)
+    header.copy(tagData, 0)
+    const read = fs.readSync(fd, tagData, 10, toRead, 10)
+    return scanId3FramesFromBuffer(tagData.subarray(0, 10 + read))
   } catch {
-    return result
+    return empty
   } finally {
-    fs.closeSync(fd)
+    if (fd !== undefined) fs.closeSync(fd)
   }
 }
 
@@ -1035,9 +1099,12 @@ function flacHasPictureBlock(filePath) {
     } finally {
       fs.closeSync(fd)
     }
-    if (data.slice(0, 4).toString() !== 'fLaC') return false
+    if (resolveFlacDataOffset(data) < 0) return false
     const parsed = parseFlacBlocks(data)
-    return parsed.blocks.some((b) => b.type === 6 && b.data.length > 0)
+    if (parsed.blocks.some((b) => b.type === 6 && b.data.length > 0)) return true
+    // FLAC 自身没有 PICTURE 块时，还要看文件头前置的 ID3v2 是否带 APIC
+    const base = resolveFlacDataOffset(data)
+    return base > 0 && scanId3FramesFromBuffer(data.subarray(0, base)).hasApic
   } catch {
     return false
   }
@@ -1196,7 +1263,7 @@ function readFlacNativeTags(filePath) {
     } finally {
       fs.closeSync(fd)
     }
-    if (data.slice(0, 4).toString() !== 'fLaC') return null
+    if (resolveFlacDataOffset(data) < 0) return null
     const parsed = parseFlacBlocks(data)
     const commentBlock = parsed.blocks.find(b => b.type === 4)
     const tags = commentBlock ? parseVorbisCommentBlock(commentBlock.data) : {}
@@ -1215,7 +1282,8 @@ function readFlacNativeTags(filePath) {
       genre: normalizeTagText(Array.isArray(tags.GENRE) ? joinArtists(tags.GENRE) : tags.GENRE),
       comment: normalizeTagText(Array.isArray(tags.COMMENT) ? tags.COMMENT[0] : (tags.COMMENT || tags.DESCRIPTION)),
       lyric,
-      hasPicture: parsed.blocks.some(b => b.type === 6 && b.data.length > 0),
+      hasPicture: parsed.blocks.some(b => b.type === 6 && b.data.length > 0)
+        || (resolveFlacDataOffset(data) > 0 && scanId3FramesFromBuffer(data.subarray(0, resolveFlacDataOffset(data))).hasApic),
       hasLyrics: Boolean(lyric) || hasExternalLrc(filePath),
     }
   } catch {

@@ -11,6 +11,7 @@ import https from 'node:https'
 import net from 'node:net'
 import { Readable } from 'node:stream'
 import zlib from 'node:zlib'
+import { orderIpv4First } from './outboundNet.js'
 
 const PINNED_DNS_SYMBOL = Symbol.for('lemon.safeHttpUrl.pinnedDns')
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
@@ -256,11 +257,14 @@ export async function resolvePublicHttpUrl(raw, { lookupFn } = {}) {
     normalizedRecords.push({ address: addr, family: fam })
   }
 
+  // 双栈域名优先使用 IPv4：部分网络 IPv6 有地址但出口不通，
+  // 固定绑定到 IPv6 会让每次请求都等到超时；IPv4 优先同时保留 IPv6 作为 Happy Eyeballs 回退。
+  const orderedRecords = orderIpv4First(normalizedRecords)
   const pinned = {
     hostname: host,
-    address: normalizedRecords[0].address,
-    family: normalizedRecords[0].family,
-    addresses: normalizedRecords,
+    address: orderedRecords[0].address,
+    family: orderedRecords[0].family,
+    addresses: orderedRecords,
   }
   attachPinnedDnsInfo(u, pinned)
   return { url: u, ...pinned }
@@ -320,12 +324,15 @@ export function createPinnedLookup(pinnedInfo) {
       return
     }
 
+    // 调用方传入的 pinned 列表也统一 IPv4 优先，保证单地址查询与多地址回退都以 IPv4 开头
+    const ordered = orderIpv4First(matched)
+
     if (opts.all) {
-      const allOut = matched.map((row) => ({ address: row.address, family: row.family }))
+      const allOut = ordered.map((row) => ({ address: row.address, family: row.family }))
       process.nextTick(() => cb(null, allOut))
       return
     }
-    process.nextTick(() => cb(null, matched[0].address, matched[0].family))
+    process.nextTick(() => cb(null, ordered[0].address, ordered[0].family))
   }
 }
 
@@ -343,10 +350,11 @@ export function createPinnedAgent(urlOrResolved, { keepAlive = false } = {}) {
   if (!lookup) return undefined
 
   const protocol = urlObj?.protocol || (String(urlOrResolved?.protocol || '').toLowerCase())
+  // 显式开启 Happy Eyeballs：即使运行环境关闭了全局默认，IPv4 连不上时也能回退到已验证的 IPv6 地址
   if (protocol === 'https:') {
-    return new https.Agent({ keepAlive, lookup })
+    return new https.Agent({ keepAlive, lookup, autoSelectFamily: true })
   }
-  return new http.Agent({ keepAlive, lookup })
+  return new http.Agent({ keepAlive, lookup, autoSelectFamily: true })
 }
 
 /** 同步预检（仅字符串/IP 字面量，不做 DNS）；适合快速拒绝明显非法 URL */

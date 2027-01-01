@@ -104,7 +104,7 @@ function logPlayerIssue(level, message, extra = {}) {
       'sourceDurationSec', 'browserDurationSec', 'currentTimeSec', 'displayDurationSec',
       'trackDurationSec', 'mediaExtentSec', 'seekTargetSec', 'actualSec', 'expectedSec',
       'verifiedDurationSec', 'resumeAt', 'resumeSec', 'durationSec', 'elapsedMs',
-      'readyState', 'networkState', 'bufferedEndSec', 'attempt', 'paceRatio',
+      'readyState', 'networkState', 'bufferedEndSec', 'attempt', 'paceRatio', 'bytes',
     ]
     for (const key of textKeys) if (snapshot[key]) diagnostic[key] = String(snapshot[key]).slice(0, 160)
     for (const key of numberKeys) {
@@ -151,6 +151,10 @@ const PLAYER_DIAGNOSTIC_EVENTS = new Set([
   'track.fallback.session-smooth',
   'track.fallback.session-smooth-clear',
   'track.weak-pace.detected',
+  'track.ended.detected',
+  'track.auto-skip',
+  'state.persist-failed',
+  'state.restored',
 ])
 
 export const currentPlaying = ref(null)
@@ -729,7 +733,9 @@ async function tryAutoSmoothRetryLocal(idx, item, source, resumeTime = 0) {
 
 /** 播放卡住/解码错误时恢复当前曲；在线曲再按平台/音源回退。 */
 async function retryCurrentTrackBeforeSkip(reason = 'stall') {
-  if (trackFallbackRetryDepth > 0 || playNextAutoDepth > 0) return false
+  // 自动连播进行中遇到加载错误：交给 playNextAuto 的循环直接继续下一首，
+  // 这里再抢一次 intent 重播同一首会把切歌拖成十几秒无声（stall 仍允许自愈）
+  if (trackFallbackRetryDepth > 0 || playNextAutoDepth > 0 || (autoAdvanceInFlight && reason === 'error')) return false
   const idx = currentQueueIndex.value
   if (idx < 0 || idx >= playQueue.value.length) return false
   const { item, source } = playQueue.value[idx] || {}
@@ -1392,6 +1398,20 @@ export function peekPlaybackTime() {
 }
 let inited = false
 let playerSettingsReadyPromise = null
+let playerSettingsLoaded = false
+/**
+ * 心情电台模块缓存：自动连播链路里不能用 `await import('./moodRadio.js')`，
+ * 后台时动态 chunk 加载可能被挂起，导致 ended 后切歌卡住直到回前台。
+ * 由 initPlayer / 相关入口提前加载，切歌时同步读取。
+ * @type {null | typeof import('./moodRadio.js')}
+ */
+let moodRadioMod = null
+function preloadMoodRadioModule() {
+  if (moodRadioMod) return
+  import('./moodRadio.js')
+    .then((m) => { moodRadioMod = m })
+    .catch(() => {})
+}
 /** 是否已加载可播放的媒体地址（避免 audio.src='' 被解析成页面 URL 误判） */
 let hasMediaSrc = false
 /** 进度跳转进行中：error 时勿立刻弹「链接失效」，交给 commitSeek 恢复 */
@@ -3779,6 +3799,12 @@ function bindAudioElementEvents(el) {
       }
     } catch {}
     if (getPodcastEpisodeId(currentPlaying.value)) flushPodcastProgress({ completed: true })
+    logPlayerIssue('info', 'track ended event received', {
+      event: 'track.ended.detected',
+      hidden: isDocumentHidden(),
+      autoAdvance: Boolean(autoAdvanceInFlight),
+      currentTrackKey: getTrackKey(currentPlaying.value, currentPlayPlatform.value || currentPlaying.value?.source || 'local'),
+    })
     onTrackEnded()
   })
   el.addEventListener('error', () => {
@@ -3797,6 +3823,9 @@ function bindAudioElementEvents(el) {
     loadingPlay.value = null
     logPlayerIssue('error', raw, { event: 'audio.error' })
     if (dlnaCastingUdn.value) return
+    // 自动连播（ended → playNextAuto）进行中：失败由 playNextAuto 的循环直接继续到下一首，
+    // 不能再走 350ms 后的独立重试流程去抢 intent/重播同一首（后台会多卡十几秒无声）。
+    if (autoAdvanceInFlight) return
     // 电台：单台也要走重连；多台才可能切下一台（勿直接当歌曲跳曲）
     if ((isLiveRadioPlaying() || queueSource.value === 'radio') && !mediaErrorAutoSkipInFlight) {
       scheduleMediaErrorAutoSkip(raw)
@@ -4800,27 +4829,159 @@ function pickItemFields(item, queueKey = '') {
 let saveQueueTimer = null
 /** 未从 localStorage 恢复前禁止写回，避免 HMR/首屏竞态用空队列覆盖 */
 let queueStateHydrated = false
+/**
+ * 队列持久化体积上限（字符数）。
+ * 长队列 + 多首歌词（尤其逐字/翻译歌词）会把 localStorage 配额写满：
+ * 写入抛错后 session（上次播放歌曲）不再更新，再次进入永远停在旧的某一首。
+ * 超过上限时只保留当前曲前后一段窗口；非当前曲歌词一律剔除（可重新拉取）。
+ */
+const QUEUE_PERSIST_MAX_CHARS = 1.5 * 1024 * 1024
+const QUEUE_PERSIST_TRIM_BEFORE = 80
+const QUEUE_PERSIST_TRIM_AFTER = 240
+let lastPersistFailureLogAt = 0
+
+function slimQueueEntryForStorage(entry, { keepLyrics = false } = {}) {
+  const item = pickItemFields(entry?.item, entry?.key)
+  if (!item) return null
+  if (!keepLyrics) {
+    item.lyric = ''
+    item.ylyric = ''
+    item.lyricManual = false
+  }
+  return { key: entry.key, source: entry.source, item }
+}
+
+function buildQueuePersistPayload() {
+  const cur = currentQueueIndex.value
+  return {
+    queue: playQueue.value.map((e, i) => slimQueueEntryForStorage(e, { keepLyrics: i === cur })),
+    currentIndex: cur,
+    playMode: playMode.value,
+    queueSource: queueSource.value,
+    activeDynamicList: activeDynamicList.value,
+  }
+}
+
+/** 配额兜底：只保留当前曲前后窗口，下标同步平移 */
+function trimQueuePersistPayload(payload) {
+  const list = Array.isArray(payload?.queue) ? payload.queue : []
+  if (!list.length) return payload
+  const idx = Math.max(0, Math.min(list.length - 1, Number(payload.currentIndex) || 0))
+  const start = Math.max(0, idx - QUEUE_PERSIST_TRIM_BEFORE)
+  const end = Math.min(list.length, idx + 1 + QUEUE_PERSIST_TRIM_AFTER)
+  return {
+    ...payload,
+    queue: list.slice(start, end),
+    currentIndex: idx - start,
+  }
+}
+
+function reportStatePersistFailure(stage, bytes, err) {
+  const now = Date.now()
+  if (now - lastPersistFailureLogAt < 30000) return
+  lastPersistFailureLogAt = now
+  const reason = String(err?.name || err?.message || 'Error').slice(0, 40)
+  logPlayerIssue('warn', 'player state persist failed', {
+    event: 'state.persist-failed',
+    stage: `${stage}:${reason}`,
+    bytes: Number(bytes) || 0,
+  })
+}
+
+/**
+ * localStorage 被其它可重建缓存占满时（手机端实测连 2KB 的 session 都写不进去），
+ * 清掉这些展示类缓存再重试，别让「上次播到哪」这种关键状态永远写不进。
+ * 只删下方白名单前缀，不动队列/会话、登录态、收藏、听歌统计与设置。
+ */
+const DISCARDABLE_STORAGE_PREFIXES = [
+  'lemon-library-snapshot-v1',
+  'lemon-library-browse-v1',
+  'lemon-mix-index-v1',
+  'lemon-discover-home-v1',
+  'lemon-podcasts-home-v1',
+  'lemon-radio-stations-v1',
+  'lemon-radio-catalog-v2',
+  'lemon-play-audio-index-v1',
+]
+let lastStoragePurgeAt = 0
+
+function purgeDiscardableLocalStorage(minIntervalMs = 5000) {
+  const now = Date.now()
+  if (now - lastStoragePurgeAt < minIntervalMs) return 0
+  lastStoragePurgeAt = now
+  let freed = 0
+  try {
+    const doomed = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (!key) continue
+      if (DISCARDABLE_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))) doomed.push(key)
+    }
+    for (const key of doomed) {
+      try {
+        freed += (localStorage.getItem(key) || '').length
+        localStorage.removeItem(key)
+      } catch {}
+    }
+  } catch {}
+  return freed
+}
 
 function persistQueueState() {
   if (!queueStateHydrated) return
+  // 上次播放曲目/进度先独立写入：体积小，是「再次进入恢复上次歌曲」的关键，
+  // 绝不能因为队列过大（配额不足）被同一个 try 连累而停更。
   try {
-    localStorage.setItem(queueStorageKey(), JSON.stringify({
-      queue: playQueue.value.map(e => ({
-        key: e.key,
-        source: e.source,
-        item: pickItemFields(e.item, e.key),
-      })),
-      currentIndex: currentQueueIndex.value,
-      playMode: playMode.value,
-      queueSource: queueSource.value,
-      activeDynamicList: activeDynamicList.value,
-    }))
-    localStorage.setItem(sessionStorageKey(), JSON.stringify({
+    const sessionRaw = JSON.stringify({
       currentPlaying: currentPlaying.value ? pickItemFields(currentPlaying.value) : null,
       isPaused: isPaused.value,
       currentTime: currentTime.value,
-    }))
+    })
+    try {
+      localStorage.setItem(sessionStorageKey(), sessionRaw)
+    } catch (err) {
+      if (purgeDiscardableLocalStorage() > 0) {
+        try {
+          localStorage.setItem(sessionStorageKey(), sessionRaw)
+        } catch (err2) {
+          reportStatePersistFailure('session', sessionRaw.length, err2)
+        }
+      } else {
+        reportStatePersistFailure('session', sessionRaw.length, err)
+      }
+    }
   } catch {}
+  // 队列单独 try：超限/配额不足时先剔除冗余再窗口截断重试
+  let queueRaw = ''
+  try {
+    let payload = buildQueuePersistPayload()
+    queueRaw = JSON.stringify(payload)
+    if (queueRaw.length > QUEUE_PERSIST_MAX_CHARS) {
+      payload = trimQueuePersistPayload(payload)
+      queueRaw = JSON.stringify(payload)
+    }
+    try {
+      localStorage.setItem(queueStorageKey(), queueRaw)
+    } catch (err) {
+      payload = trimQueuePersistPayload(payload)
+      queueRaw = JSON.stringify(payload)
+      try {
+        localStorage.setItem(queueStorageKey(), queueRaw)
+      } catch (err2) {
+        if (purgeDiscardableLocalStorage() > 0) {
+          try {
+            localStorage.setItem(queueStorageKey(), queueRaw)
+          } catch (err3) {
+            reportStatePersistFailure('queue', queueRaw.length, err3)
+          }
+        } else {
+          reportStatePersistFailure('queue', queueRaw.length, err2)
+        }
+      }
+    }
+  } catch (err) {
+    reportStatePersistFailure('queue', queueRaw.length, err)
+  }
 }
 
 function saveQueueState({ immediate = false } = {}) {
@@ -4879,12 +5040,24 @@ function restoreSessionState() {
         suppressMediaSessionUntilPlay = true
         clearMediaSession()
         // 同步队列下标，避免 currentPlaying 有值但 index=-1 导致按钮无效
-        const key = getTrackKey(currentPlaying.value, currentPlaying.value.source)
+        const cp = currentPlaying.value
+        const key = getTrackKey(cp, cp.source)
         const idx = playQueue.value.findIndex(q => q.key === key)
-        if (idx >= 0) currentQueueIndex.value = idx
-        else if (currentQueueIndex.value < 0 && playQueue.value.length) {
+        if (idx >= 0) {
+          currentQueueIndex.value = idx
+          // 队列持久化时剔除了歌词；把会话里的当前曲歌词回填进队列条目，
+          // 恢复后直接点播放无需再等歌词接口
+          const entry = playQueue.value[idx]
+          if (entry && (cp.lyric || cp.ylyric)) {
+            playQueue.value[idx] = {
+              ...entry,
+              item: { ...entry.item, lyric: cp.lyric || '', ylyric: cp.ylyric || '', lyricManual: Boolean(cp.lyricManual) },
+            }
+          }
+        } else if (currentQueueIndex.value < 0 && playQueue.value.length) {
           currentQueueIndex.value = 0
         }
+        logPlayerIssue('info', 'player session restored', { event: 'state.restored', stage: 'session' })
         return
       }
     }
@@ -4894,12 +5067,14 @@ function restoreSessionState() {
     syncCurrentPlayingFromQueue(true)
     suppressMediaSessionUntilPlay = true
     clearMediaSession()
+    logPlayerIssue('info', 'player session restored', { event: 'state.restored', stage: 'queue-index' })
   } else if (playQueue.value.length && !currentPlaying.value) {
     // 历史 stop 曾把 index 写成 -1：仍有队列时恢复第一首信息，避免栏/列表空白
     currentQueueIndex.value = 0
     syncCurrentPlayingFromQueue(true)
     suppressMediaSessionUntilPlay = true
     clearMediaSession()
+    logPlayerIssue('info', 'player session restored', { event: 'state.restored', stage: 'queue-first' })
   }
 }
 
@@ -4939,17 +5114,19 @@ function loadQueueState() {
   }
 }
 
-// 队列恢复放到首帧后，避免 localStorage 大 JSON 解析堵开页样式
+// 队列恢复放到首帧后，避免 localStorage 大 JSON 解析堵开页样式。
+// 已由 initPlayer 同步恢复过（queueStateHydrated=true）时不再重复读：
+// 否则会把 restoreSessionState 刚校正的当前下标/当前曲覆盖回旧的持久化值。
+const deferLoadQueueIfNeeded = () => {
+  if (queueStateHydrated) return
+  try { loadQueueState() } catch {}
+}
 if (typeof requestAnimationFrame === 'function') {
   requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      try { loadQueueState() } catch {}
-    })
+    requestAnimationFrame(deferLoadQueueIfNeeded)
   })
 } else {
-  setTimeout(() => {
-    try { loadQueueState() } catch {}
-  }, 0)
+  setTimeout(deferLoadQueueIfNeeded, 0)
 }
 
 export const currentLyricText = computed(() => {
@@ -7052,6 +7229,8 @@ export function initPlayer() {
     }
   } catch {}
   clearMediaAudioCache()
+  // 前台启动即预载心情电台模块，自动连播路径不再动态 import（后台加载 chunk 可能被挂起）
+  preloadMoodRadioModule()
 
   audio = createAudioElement()
   bindAudioSessionInterruption()
@@ -7082,6 +7261,13 @@ export function initPlayer() {
     try { loadQueueState() } catch { queueStateHydrated = true }
   }
   restoreSessionState()
+  // 自愈：旧版可能因队列/歌词写满 localStorage 配额导致「上次播放曲目」停更；
+  // 启动后按新格式重写一次（剔除队列歌词、超限截断），释放空间并恢复更新。
+  setTimeout(() => {
+    try {
+      if (currentPlaying.value || playQueue.value.length) saveQueueState({ immediate: true })
+    } catch {}
+  }, 1200)
   ensurePlayerSettingsReady()
 
   window.addEventListener('beforeunload', () => {
@@ -7372,9 +7558,9 @@ function maybeRefillRoamQueue() {
 
 function scheduleMediaErrorAutoSkip(reason = '') {
   if (mediaErrorAutoSkipTimer) clearTimeout(mediaErrorAutoSkipTimer)
-  mediaErrorAutoSkipTimer = setTimeout(() => {
+  const execute = () => {
     mediaErrorAutoSkipTimer = null
-    if (seekInProgress || mediaErrorAutoSkipInFlight) return
+    if (seekInProgress || mediaErrorAutoSkipInFlight || autoAdvanceInFlight) return
     if (!playQueue.value.length) {
       isPaused.value = true
       return
@@ -7414,16 +7600,23 @@ function scheduleMediaErrorAutoSkip(reason = '') {
     run()
       .catch(() => { isPaused.value = true })
       .finally(() => { mediaErrorAutoSkipInFlight = false })
-  }, 350)
+  }
+  // 锁屏/后台的 setTimeout 会被系统严重节流（iOS 可推迟十几秒才跑），
+  // 换源失败时不能在后台干等这 350ms 才去重试/跳过：隐藏态直接执行。
+  if (isDocumentHidden()) {
+    execute()
+    return
+  }
+  mediaErrorAutoSkipTimer = setTimeout(execute, 350)
 }
 
 async function playNextAuto() {
   autoAdvanceInFlight = true
   try {
     try {
-      const { isMoodRadioActive, playMoodRadioNext } = await import('./moodRadio.js')
-      if (isMoodRadioActive()) {
-        const ok = await playMoodRadioNext()
+      // 用已预加载的模块缓存（后台不可 await 动态 chunk 加载）
+      if (moodRadioMod?.isMoodRadioActive?.()) {
+        const ok = await moodRadioMod.playMoodRadioNext()
         if (ok) return
       }
     } catch {}
@@ -7491,6 +7684,13 @@ async function playNextAuto() {
         return
       }
       skipCount += 1
+      // 自动连播跳过诊断：第几次候选、哪一首、失败类型（hidden 反映是否黑屏）
+      logPlayerIssue('warn', 'auto advance skipped unplayable track', {
+        event: 'track.auto-skip',
+        stage: `try-${i + 1}:${String(e?.name || e?.code || 'error').slice(0, 24)}`,
+        hidden: isDocumentHidden(),
+        autoAdvance: true,
+      })
       // 自动连播时跳过无法播放的曲目，继续下一首
       if (i === 0) {
         const tip = String(e?.message || '')
@@ -7701,7 +7901,9 @@ export { formatCacheBytes }
 /** 启动时只拉一次 /settings，再分发到封面/频谱/音质/转码/缓存 */
 function ensurePlayerSettingsReady() {
   if (!playerSettingsReadyPromise) {
-    playerSettingsReadyPromise = loadPlayerSettings().catch(() => {})
+    playerSettingsReadyPromise = loadPlayerSettings()
+      .catch(() => {})
+      .then(() => { playerSettingsLoaded = true })
   }
   return playerSettingsReadyPromise
 }
@@ -8345,11 +8547,23 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
         const err = new Error('浏览器拦截了自动播放，请再点一次播放')
         err.name = 'NotAllowedError'
         err.autoplayBlocked = true
+        logPlayerIssue('warn', 'autoplay fake-success (still paused)', {
+          event: 'audio.autoplay-blocked',
+          stage: 'fake-success',
+          hidden: isDocumentHidden(),
+          autoAdvance: Boolean(autoAdvanceInFlight),
+        })
         throw err
       }
     } catch (playErr) {
       if (!stillCurrentIntent()) return
       if (isAutoplayBlockedError(playErr)) {
+        logPlayerIssue('info', 'autoplay blocked; waiting for foreground resume', {
+          event: 'audio.autoplay-blocked',
+          stage: 'wait-foreground',
+          hidden: isDocumentHidden(),
+          autoAdvance: Boolean(autoAdvanceInFlight),
+        })
         // 媒体已就绪：挂起等待续播，勿写红字；独立保活撑锁屏
         beginPlaybackBuffer()
         isPaused.value = true
@@ -9560,7 +9774,8 @@ export async function playTrackAt(index, {
   fromAutoAdvance = false,
 } = {}) {
   if (index < 0 || index >= playQueue.value.length) return
-  await ensurePlayerSettingsReady()
+  // 自动连播（尤其后台/锁屏）：设置已就绪直接过；未就绪也别让 /settings 网络等待卡住切歌
+  if (!playerSettingsLoaded && !fromAutoAdvance) await ensurePlayerSettingsReady()
   if (index < 0 || index >= playQueue.value.length) return
 
   flushPlayStatSession({ fromAudio: true })
@@ -9977,8 +10192,7 @@ export async function playTrackAt(index, {
     updateMediaSession()
     scheduleNextTrackPrefetch()
     try {
-      const { isMoodRadioActive, syncMoodRadioFromPlaying } = await import('./moodRadio.js')
-      if (isMoodRadioActive()) syncMoodRadioFromPlaying(currentPlaying.value)
+      if (moodRadioMod?.isMoodRadioActive?.()) moodRadioMod.syncMoodRadioFromPlaying(currentPlaying.value)
     } catch {}
     await handoffToDlnaIfCasting()
     if (getPodcastEpisodeId(cleaned)) {
@@ -10330,6 +10544,12 @@ export async function playTrackAt(index, {
       if (e.aborted) return
       // 缓冲已就绪但被浏览器拦 play：保留媒体与缓冲态；切勿重建
       if (isAutoplayBlockedError(e)) {
+        logPlayerIssue('info', 'autoplay blocked; waiting for foreground resume', {
+          event: 'audio.autoplay-blocked',
+          stage: 'ready-wait',
+          hidden: isDocumentHidden(),
+          autoAdvance: Boolean(autoAdvanceInFlight),
+        })
         beginPlaybackBuffer()
         isPaused.value = true
         // 一律挂起等待续播：可见态也一样。
@@ -10721,9 +10941,8 @@ function waitForAudioReady(expectedUrl = '', {
 
 export async function playNext() {
   try {
-    const { isMoodRadioActive, playMoodRadioNext } = await import('./moodRadio.js')
-    if (isMoodRadioActive()) {
-      const ok = await playMoodRadioNext()
+    if (moodRadioMod?.isMoodRadioActive?.()) {
+      const ok = await moodRadioMod.playMoodRadioNext()
       if (ok) return
     }
   } catch {}

@@ -1,5 +1,5 @@
 /* 柠檬音乐：仅缓存前端壳，不缓存 /api、/ws 与音频流
- * 多域名各自独立注册 SW；导航与 assets 均网络优先，避免旧壳引用已失效的 hash 资源导致白屏。
+ * 导航网络优先（确保升级后取到新壳）；带 hash 的 /assets/* 缓存优先（内容不变，避免重复下载大包）。
  */
 const CACHE = 'lemon-shell-v1.2.17.28.4-icons'
 
@@ -68,18 +68,20 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  // 构建产物：网络优先，失败再回退缓存（避免一直用旧 hash 文件）
-  if (url.pathname.startsWith('/assets/')) {
+  // 构建产物（文件名带内容 hash，内容不变）：缓存优先，命中直接返回，
+  // 避免弱网/每次打开都要重新回源下载 1MB+ 主包；未命中再走网络并回写缓存。
+  if (/(?:^|\/)assets\//.test(url.pathname)) {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
+      caches.match(req).then((cached) => {
+        if (cached) return cached
+        return fetch(req).then((res) => {
           if (res && res.ok) {
             const copy = res.clone()
             caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {})
           }
           return res
         })
-        .catch(() => caches.match(req)),
+      }),
     )
     return
   }
